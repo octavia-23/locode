@@ -25,7 +25,9 @@ export async function resolveSandboxWrapper(
 ): Promise<SandboxResolution> {
   if (process.platform === 'linux') {
     try {
-      await execa('which', ['bwrap']);
+      await execa('which', ['bwrap'], { timeout: 2000 });
+      // Probe that user namespaces are actually permitted (e.g. not blocked by container/AppArmor).
+      await execa('bwrap', ['--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--', 'true'], { timeout: 2000 });
       const args = [
         '--ro-bind', '/', '/',
         '--bind', cwd, cwd,
@@ -196,11 +198,14 @@ export const runCommandTool: ToolDefinition = {
         FORCE_COLOR: '0'
       };
 
-      // Spawn child process with stdin: 'ignore' to prevent interactive stalls
+      // Spawn child process with stdin: 'ignore' to prevent interactive stalls.
+      // On POSIX, `detached: true` makes child the process group leader so `killProcessTree`
+      // (`process.kill(-pid, 'SIGKILL')`) terminates the entire tree instead of leaving orphaned grandchildren.
       const child = sandbox.isSandboxed && sandbox.file && sandbox.args
         ? execa(sandbox.file, sandbox.args, {
             cwd: effectiveCwd,
             shell: false,
+            detached: !isWindows,
             stdin: 'ignore',
             reject: false,
             all: true,
@@ -209,6 +214,7 @@ export const runCommandTool: ToolDefinition = {
         : execa(args.command, {
             cwd: effectiveCwd,
             shell: shellExecutable,
+            detached: !isWindows,
             stdin: 'ignore',
             reject: false,
             all: true,

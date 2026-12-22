@@ -13,6 +13,7 @@ import {
   normalizeEngineConfig,
   parseExtraArgs,
   recommend,
+  recommendedKvCache,
   resolveContext,
   resolveThinking,
 } from '../desktop/catalog.js';
@@ -23,6 +24,30 @@ test('recommendations distinguish shared memory from available dedicated VRAM', 
   assert.equal(recommend(16000, 2000, 1024).recommended, 'lfm');
   assert.deepEqual(recommend(16000, 7000, 0), { recommended: 'spark', context: 8192 });
   assert.deepEqual(recommend(16000, 4000, 5000), { recommended: 'spark', context: 16384 });
+});
+
+test('recommendedKvCache enables q8_0 only on constrained dedicated GPUs at >= 16K context', () => {
+  // CPU / shared memory (0 MiB dedicated) and invalid values stay on default f16.
+  assert.equal(recommendedKvCache(0, 8192), undefined);
+  assert.equal(recommendedKvCache(0, 16384), undefined);
+  assert.equal(recommendedKvCache(0, 65536), undefined);
+  assert.equal(recommendedKvCache(-1024, 65536), undefined);
+  assert.equal(recommendedKvCache(Number.NaN, 65536), undefined);
+  assert.equal(recommendedKvCache(Number.POSITIVE_INFINITY, 65536), undefined);
+  assert.equal(recommendedKvCache(6144, Number.NaN), undefined);
+
+  // 6144 MiB (e.g. RTX 4050 6 GB) across context presets.
+  assert.equal(recommendedKvCache(6144, 8192), undefined);
+  assert.equal(recommendedKvCache(6144, 16383), undefined);
+  assert.equal(recommendedKvCache(6144, 16384), 'q8_0');
+  assert.equal(recommendedKvCache(6144, 32768), 'q8_0');
+  assert.equal(recommendedKvCache(6144, 65536), 'q8_0');
+
+  // Inclusive 8 GiB threshold vs spacious GPUs.
+  assert.equal(recommendedKvCache(8192, 16384), 'q8_0');
+  assert.equal(recommendedKvCache(8192, 65536), 'q8_0');
+  assert.equal(recommendedKvCache(8193, 65536), undefined);
+  assert.equal(recommendedKvCache(12288, 65536), undefined);
 });
 
 const bytes = Buffer.from('GGUF\x03\0\0\0example');

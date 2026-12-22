@@ -6,7 +6,7 @@ Locode is a local-first AI coding agent available as both a **Windows desktop ap
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.0+-blue.svg)](https://www.typescriptlang.org/)
 [![Rust](https://img.shields.io/badge/Tauri%20%2B%20Rust-Desktop-orange.svg)](https://tauri.app/)
 [![Tests: 288 Passing](https://img.shields.io/badge/Tests-288%20Passing-brightgreen.svg)](#testing)
-[![License: Non--Commercial](https://img.shields.io/badge/License-Non--Commercial-orange.svg)](#license)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 <p align="center">
   <img src="docs/screenshots/desktop-dark-home.png" alt="Locode Desktop in espresso dark mode with Spark X2.6 4B loaded at 64K context" width="900">
@@ -265,4 +265,4 @@ npm run tauri -- build --no-bundle # builds locode-desktop.exe
 
 ## License
 
-Source-Available Non-Commercial License. Copyright (c) 2026 Akshat Yadav. All rights reserved. Free for personal, educational, research, and non-commercial development. Commercial use, redistribution, or deployment requires explicit permission (see [LICENSE](LICENSE)).
+MIT License. Copyright (c) 2026 Akshat Yadav (see [LICENSE](LICENSE)).

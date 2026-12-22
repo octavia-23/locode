@@ -25,7 +25,7 @@
     "coding-agent"
   ],
   "author": "Akshat Yadav",
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "MIT",
   "dependencies": {
     "@inquirer/prompts": "^8.7.2",
     "@modelcontextprotocol/sdk": "^1.30.1",

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { LlamaCppTurboQuantProvider } from '../src/providers/llama-cpp.js';
 import { LlamaCppRuntime } from '../src/runtime/manager.js';
+import { TurnExecutor } from '../src/engine/turn-executor.js';
+import { ContextEngine } from '../src/agent/context.js';
 import { ToolDefinition } from '../src/types.js';
 
 test('LlamaCppTurboQuantProvider - e2e simulated server handles chat, streaming, and tool calls', async () => {
@@ -159,6 +161,158 @@ test('LlamaCppTurboQuantProvider - e2e simulated server handles chat, streaming,
 
     const turn2Result = await provider.chat(multiTurnMessages, [dummyTool]);
     assert.ok(turn2Result);
+  } finally {
+    server.close();
+  }
+});
+
+test('LlamaCppTurboQuantProvider - extracts prefill and generate speeds from server timings without fabricating on cache hit', async () => {
+  let mode: 'full' | 'cache-hit' | 'non-stream' = 'full';
+  const server = http.createServer((req, res) => {
+    if (req.url === '/v1/chat/completions' && req.method === 'POST') {
+      req.resume();
+      req.on('end', () => {
+        if (mode === 'non-stream') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            choices: [{ message: { content: 'Done' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 120, completion_tokens: 40, total_tokens: 160 },
+            timings: {
+              prompt_per_second: 215.44,
+              prompt_ms: 556.9,
+              predicted_per_second: 48.27,
+              predicted_ms: 828.6
+            }
+          }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Hello' } }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({
+          usage: { prompt_tokens: 150, completion_tokens: 25, total_tokens: 175 },
+          timings: mode === 'full'
+            ? { prompt_per_second: 184.26, prompt_ms: 814.1, predicted_per_second: 42.63, predicted_ms: 586.4 }
+            : { prompt_per_second: 0, prompt_ms: 0, predicted_per_second: 51.05, predicted_ms: 489.7 }
+        })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+  const port = (server.address() as any).port;
+
+  try {
+    const runtime = new LlamaCppRuntime({ port, autoStart: false, modelAlias: 'spark' });
+    const provider = new LlamaCppTurboQuantProvider(runtime, 'spark', 16384);
+
+    mode = 'full';
+    const full = await provider.chat([{ role: 'user', content: 'Hi' }], [], () => {});
+    assert.equal(full.usage?.prefillTokensPerSecond, 184.3);
+    assert.equal(full.usage?.tokensPerSecond, 42.6);
+    assert.equal(full.usage?.promptMs, 814);
+    assert.equal(full.usage?.predictedMs, 586);
+
+    mode = 'cache-hit';
+    const cached = await provider.chat([{ role: 'user', content: 'Hi again' }], [], () => {});
+    assert.equal(cached.usage?.prefillTokensPerSecond, undefined);
+    assert.equal(cached.usage?.tokensPerSecond, 51.1);
+    assert.equal(cached.usage?.predictedMs, 490);
+
+    mode = 'non-stream';
+    const nonStream = await provider.chat([{ role: 'user', content: 'Hi' }], []);
+    assert.equal(nonStream.usage?.prefillTokensPerSecond, 215.4);
+    assert.equal(nonStream.usage?.tokensPerSecond, 48.3);
+    assert.equal(nonStream.usage?.promptMs, 557);
+    assert.equal(nonStream.usage?.predictedMs, 829);
+  } finally {
+    server.close();
+  }
+});
+
+test('LlamaCppTurboQuantProvider - captures reasoning_content when length limit is hit without visible content', async () => {
+  const server = http.createServer((req, res) => {
+    if (req.url === '/v1/chat/completions' && req.method === 'POST') {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'Let me inspect ' } }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'all files carefully...' }, finish_reason: 'length' }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({
+          usage: { prompt_tokens: 500, completion_tokens: 4096, total_tokens: 4596 },
+          timings: { prompt_per_second: 1200, predicted_per_second: 115 }
+        })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+  const port = (server.address() as any).port;
+
+  try {
+    const runtime = new LlamaCppRuntime({ port, autoStart: false, modelAlias: 'lfm' });
+    const provider = new LlamaCppTurboQuantProvider(runtime, 'lfm', 16384);
+    const res = await provider.chat([{ role: 'user', content: 'Find bugs' }], [], () => {});
+    assert.equal(res.content, '');
+    assert.equal(res.reasoningContent, 'Let me inspect all files carefully...');
+    assert.equal(res.stopReason, 'length');
+
+    const normalized = TurnExecutor.normalizeResponse(res);
+    assert.equal(normalized.type, 'EMPTY_RESPONSE');
+    assert.equal(normalized.stopReason, 'length');
+    assert.equal(normalized.reasoningContent, 'Let me inspect all files carefully...');
+  } finally {
+    server.close();
+  }
+});
+
+test('LlamaCppTurboQuantProvider - formats image attachments as OpenAI multimodal content parts', async () => {
+  let capturedBody: any;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/v1/chat/completions' && req.method === 'POST') {
+      let body = '';
+      req.on('data', chunk => body += chunk);
+      req.on('end', () => {
+        capturedBody = JSON.parse(body);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          choices: [{ message: { content: 'Looks good' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 800, completion_tokens: 5, total_tokens: 805 }
+        }));
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+  const port = (server.address() as any).port;
+  const imgUrl = 'data:image/png;base64,iVBORw0KGgo=';
+
+  try {
+    const runtime = new LlamaCppRuntime({ port, autoStart: false, modelAlias: 'locode-gguf' });
+    const provider = new LlamaCppTurboQuantProvider(runtime, 'locode-gguf', 16384);
+    const messages = [{ role: 'user' as const, content: 'Describe this', images: [{ url: imgUrl, name: 'shot.png' }] }];
+    await provider.chat(messages, []);
+    assert.deepEqual(capturedBody.messages[0].content, [
+      { type: 'text', text: 'Describe this' },
+      { type: 'image_url', image_url: { url: imgUrl } }
+    ]);
+
+    const engine = new ContextEngine(16384, process.cwd());
+    const textOnly = engine.estimateMessagesTokens([{ role: 'user', content: 'Describe this' }]);
+    const withImage = engine.estimateMessagesTokens(messages);
+    assert.equal(withImage - textOnly, 768);
   } finally {
     server.close();
   }

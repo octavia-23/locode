@@ -59,11 +59,18 @@ test('Search Operations - list_dir and search_code', async () => {
   };
 
   await fs.writeFile(path.join(tmpDir, 'app.ts'), 'export const SECRET_KEY = "XYZ123";\n', 'utf8');
+  await fs.mkdir(path.join(tmpDir, 'sub', 'nested'), { recursive: true });
+  await fs.writeFile(path.join(tmpDir, 'sub', 'nested', 'item.ts'), 'export const x = 1;\n', 'utf8');
 
   // list_dir
   const listRes = await listDirTool.execute({ path: '.' }, ctx);
   assert.equal(listRes.isError, undefined);
   assert.match(listRes.result, /app\.ts/);
+
+  // list_dir on subdirectory returns workspace-relative paths
+  const subListRes = await listDirTool.execute({ path: 'sub/nested' }, ctx);
+  assert.equal(subListRes.isError, undefined);
+  assert.match(subListRes.result, /sub\/nested\/item\.ts/);
 
   // search_code
   const searchRes = await searchCodeTool.execute({ pattern: 'SECRET_KEY' }, ctx);
@@ -159,6 +166,12 @@ test('File Operations - batch_read_files inspects multiple files in one call', a
   assert.match(res.result, /export const a = 1;/);
   assert.match(res.result, /fileB\.ts/);
   assert.match(res.result, /export const b = 2;/);
+
+  const missing = await batchReadFilesTool.execute({
+    paths: ['does-not-exist.ts', 'C:\\\faketree\\test.txt']
+  }, ctx);
+  assert.equal(missing.isError, true, 'batch_read_files must mark isError when every file fails');
+  assert.match(missing.result, /list_dir or search_code/);
 
   await fs.rm(tmpDir, { recursive: true, force: true });
 });

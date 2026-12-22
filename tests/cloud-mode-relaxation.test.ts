@@ -31,8 +31,9 @@ test('Prompt Profile - Cloud vs Local differentiation', async () => {
   const localPrompt = await buildSystemPrompt(process.cwd(), false);
   const cloudPrompt = await buildSystemPrompt(process.cwd(), true);
 
-  // Local prompt must enforce the tight action-first clamp
-  assert.ok(localPrompt.includes('STRICT ACTION-FIRST PRINCIPLE (MAX 2 READS BEFORE EDITING)'));
+  // Local prompt must encourage grounded exploration with real workspace paths
+  assert.ok(localPrompt.includes('BALANCED EXPLORATION & ACTION'));
+  assert.ok(localPrompt.includes('never invent placeholder paths'));
   assert.ok(localPrompt.includes('Local Quantized'));
 
   // Cloud prompt must loosen constraints and invite deep architectural reasoning

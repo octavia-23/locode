@@ -118,6 +118,8 @@ test('LlamaCppTurboQuantProvider - e2e simulated server handles chat, streaming,
       { presencePenalty: 0.15 }
     );
     assert.equal(capturedBodies[0].presence_penalty, 0.15, 'Streaming request must forward the configured presence penalty');
+    assert.equal(capturedBodies[0].repeat_penalty, 1.0, 'Default repeat_penalty must not penalize repeating code/file paths');
+    assert.equal(capturedBodies[0].frequency_penalty, 0.0, 'Default frequency_penalty must not penalize repeating code/file paths');
 
     assert.equal(streamedTokens, 'I am reading ');
     assert.equal(streamResult.content, 'I am reading ');

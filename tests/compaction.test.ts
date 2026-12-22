@@ -404,3 +404,80 @@ test('Context Compaction - compactMessages does not duplicate initialUser prompt
   const userMessages = compacted.filter(m => m.role === 'user' && m.content === initialPrompt);
   assert.equal(userMessages.length, 1, 'Initial user prompt should appear exactly once in compacted history');
 });
+
+test('Context Compaction - pruneStaleToolOutputs preserves disjoint and partially overlapping snake_case slices', () => {
+  const cm = new ContextManager(32768);
+  const slice1 = 'File: windows/src/core/protocol.cpp (lines 1-265 of 443)\n' + '   1: // part 1\n'.repeat(20);
+  const slice2 = 'File: windows/src/core/protocol.cpp (lines 266-443 of 443)\n' + ' 266: // part 2\n'.repeat(20);
+  const slice3 = 'File: windows/src/core/protocol.cpp (lines 260-443 of 443)\n' + ' 260: // partial overlap\n'.repeat(20);
+
+  const messages: any[] = [
+    { role: 'system', content: 'System' },
+    { role: 'user', content: 'Review protocol.cpp' },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'tc1', function: { name: 'view_file', arguments: { path: 'windows/src/core/protocol.cpp', start_line: 1, end_line: 265 } } }] },
+    { role: 'tool', tool_call_id: 'tc1', content: slice1 },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'tc2', function: { name: 'view_file', arguments: { path: 'windows/src/core/protocol.cpp', start_line: 266, end_line: 443 } } }] },
+    { role: 'tool', tool_call_id: 'tc2', content: slice2 },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'tc3', function: { name: 'view_file', arguments: { path: 'windows/src/core/protocol.cpp', start_line: 260, end_line: 443 } } }] },
+    { role: 'tool', tool_call_id: 'tc3', content: slice3 }
+  ];
+
+  cm.pruneStaleToolOutputs(messages);
+
+  assert.equal(messages[3].content, slice1, 'Disjoint slice 1-265 must NOT be superseded by 266-443 or 260-443');
+  assert.ok(messages[5].content.startsWith('[Superseded view_file of windows/src/core/protocol.cpp; latest state is in turn #3]'), 'Slice 266-443 IS fully covered by 260-443 and may be superseded');
+  assert.equal(messages[7].content, slice3, 'Latest slice 260-443 must remain intact');
+});
+
+test('Context Compaction - pruneStaleToolOutputs handles parallel tool_call batches accurately', () => {
+  const cm = new ContextManager(32768);
+  const aRead = 'File: a.ts (lines 1-50 of 50)\nconst a = 1;\n';
+  const bRead = 'File: b.ts (lines 1-50 of 50)\nconst b = 2;\n';
+
+  const messages: any[] = [
+    { role: 'system', content: 'System' },
+    { role: 'user', content: 'Read a.ts and b.ts, then edit a.ts' },
+    {
+      role: 'assistant',
+      content: '',
+      tool_calls: [
+        { id: 'c1', function: { name: 'view_file', arguments: { path: 'a.ts', start_line: 1, end_line: 50 } } },
+        { id: 'c2', function: { name: 'view_file', arguments: { path: 'b.ts', start_line: 1, end_line: 50 } } }
+      ]
+    },
+    { role: 'tool', tool_call_id: 'c1', content: aRead },
+    { role: 'tool', tool_call_id: 'c2', content: bRead },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'c3', function: { name: 'edit_file', arguments: { path: 'a.ts' } } }] },
+    { role: 'tool', tool_call_id: 'c3', content: '✓ Successfully updated a.ts' }
+  ];
+
+  cm.pruneStaleToolOutputs(messages);
+
+  assert.ok(messages[3].content.startsWith('[Superseded view_file of a.ts'), 'Edited a.ts read must be superseded');
+  assert.equal(messages[4].content, bRead, 'Unedited b.ts read in same parallel batch must remain intact');
+});
+
+test('Context Compaction - truncateFileOutput preserves contiguous prefix without collapsing middle lines', () => {
+  const cm = new ContextManager(32768);
+  const lines = ['File: src/protocol.cpp (lines 1-200 of 200)'];
+  for (let i = 1; i <= 200; i++) {
+    lines.push(`${String(i).padStart(4, ' ')}: int handle_error_${i}(bool fail) { return fail ? -1 : 0; } // warning check`);
+  }
+  const source = lines.join('\n');
+
+  const truncated = cm.truncateFileOutput(source, 2500, 'view_file');
+  assert.ok(truncated.length <= 2500, `truncated length ${truncated.length} must fit within 2500`);
+  assert.ok(!truncated.includes('lines collapsed'), 'source files must never have middle lines collapsed');
+  assert.ok(truncated.includes('handle_error_1('), 'prefix must start intact at line 1');
+  assert.match(truncated, /Call view_file with start_line=\d+ to continue reading\./);
+});
+
+test('Context Compaction - compactToolOutput stays bounded even when every line matches critical pattern', () => {
+  const cm = new ContextManager(32768);
+  const noisyErrors = Array.from({ length: 120 }, (_, i) => `ERROR line ${i}: something failed in module_${i}`).join('\n');
+  const maxLen = 900;
+  const compacted = cm.compactToolOutput(noisyErrors, maxLen);
+  assert.ok(compacted.length < noisyErrors.length);
+  assert.ok(compacted.length <= maxLen + 160, `compacted length ${compacted.length} should stay bounded near ${maxLen}`);
+  assert.ok(compacted.includes('ERROR line 0'), 'first critical error must survive compaction');
+});

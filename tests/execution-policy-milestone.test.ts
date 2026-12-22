@@ -144,9 +144,9 @@ test('Execution Policy - Disabling network access blocks every applicable web to
 // 4. Execution profile budgets and parameters
 // ============================================================================
 test('Execution Policy - Each profile exploration and step budgets affect actual configuration', () => {
-  assert.equal(LOCAL_CONSERVATIVE_PROFILE.safetyCeiling, 45);
-  assert.equal(LOCAL_CONSERVATIVE_PROFILE.maxExplorationReads, 2);
-  assert.equal(LOCAL_CONSERVATIVE_PROFILE.forceMutationAfterReads, true);
+  assert.equal(LOCAL_CONSERVATIVE_PROFILE.safetyCeiling, 60);
+  assert.equal(LOCAL_CONSERVATIVE_PROFILE.maxExplorationReads, 12);
+  assert.equal(LOCAL_CONSERVATIVE_PROFILE.forceMutationAfterReads, false);
   assert.equal(LOCAL_CONSERVATIVE_PROFILE.allowParallelTools, false);
 
   assert.equal(LOCAL_TURBO_PROFILE.safetyCeiling, 60);

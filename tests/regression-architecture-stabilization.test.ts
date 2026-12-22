@@ -249,8 +249,8 @@ test('Stabilization Engine: PermissionEngine enforces read-only mode, containmen
 test('Stabilization DEF-08: Execution Profiles distinguish local conservative vs cloud frontier', () => {
   const localProfile = resolveExecutionProfile(false);
   assert.equal(localProfile.mode, 'local');
-  assert.equal(localProfile.safetyCeiling, 45);
-  assert.equal(localProfile.maxExplorationReads, 2);
+  assert.equal(localProfile.safetyCeiling, 60);
+  assert.equal(localProfile.maxExplorationReads, 12);
   assert.equal(localProfile.privacyPolicy.allowFullRepoContext, true, 'Local profiles safely allow full local repo context');
 
   const cloudProfile = resolveExecutionProfile(true);

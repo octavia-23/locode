@@ -344,6 +344,11 @@ test('Agent Loop - Autonomous Action Gate blocks passive read tools after 2 read
 
     const renderer = new TerminalRenderer();
     const agent = new AgentLoop(context, renderer, mockProvider);
+    await agent.setExecutionProfile({
+      ...agent.getExecutionProfile(),
+      maxExplorationReads: 2,
+      forceMutationAfterReads: true
+    });
     await agent.init();
 
     await agent.run('Update app.js to say hello autonomous world');
@@ -520,12 +525,66 @@ test('Agent Loop Reliability - shell commands and no-op writes cannot bypass the
 
     const mockProvider = new MockTestProvider(responses);
     const agent = new AgentLoop(context, new TerminalRenderer(), mockProvider);
+    await agent.setExecutionProfile({
+      ...agent.getExecutionProfile(),
+      maxExplorationReads: 8,
+      forceMutationAfterReads: true
+    });
     await agent.init();
     await agent.run('Fix result.txt after inspecting the project');
 
     assert.equal(actionGateBlockedShell, true, 'The shell command should be blocked after 8 inspections and a no-op write');
     assert.equal(await fs.readFile(path.join(tmpDir, 'result.txt'), 'utf8'), 'after', 'A real file change should be allowed to reset the gate');
     await assert.rejects(fs.access(path.join(tmpDir, 'shell-ran.txt')), 'Blocked shell command must not execute');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('Agent Loop Reliability - reasoning token exhaustion disables thinking for the recovery turn', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'locode-reason-recovery-'));
+  try {
+    const seenThinking: any[] = [];
+    let callIdx = 0;
+    const recordingProvider: ILLMProvider = {
+      getModel: () => 'spark-mock',
+      setModel: () => {},
+      isHealthy: async () => true,
+      getAvailableModels: async () => ['spark-mock'],
+      getNumCtx: () => 32768,
+      async chat(_messages, _tools, _onToken, options) {
+        seenThinking.push(options?.thinking);
+        callIdx++;
+        if (callIdx === 1) {
+          return {
+            content: '',
+            reasoningContent: 'Analyzing carefully...'.repeat(20),
+            stopReason: 'length',
+            usage: { promptTokens: 100, completionTokens: 4096, totalTokens: 4196 }
+          };
+        }
+        return { content: 'Concise answer delivered without restarting reasoning.', stopReason: 'stop' };
+      }
+    };
+
+    const agent = new AgentLoop({
+      cwd: tmpDir,
+      autoApprove: true,
+      model: 'spark-mock',
+      provider: 'llamacpp',
+      thinkingLevel: 'low',
+      maxOutputTokens: 4096
+    }, new TerminalRenderer(), recordingProvider);
+
+    await agent.init();
+    await agent.run('Find one bug');
+
+    assert.equal(seenThinking.length, 2);
+    assert.equal(seenThinking[0]?.type, 'enabled');
+    assert.equal(seenThinking[0]?.effort, 'low');
+    assert.equal(seenThinking[1]?.type, 'disabled', 'Recovery turn must disable thinking after reasoning hit output limit');
+    assert.equal(agent.getStats().totalTokens, 4196);
+    assert.equal(agent.getContextEngine().getMaxTokens(), 32768, 'AgentLoop must inherit provider.getNumCtx()');
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }

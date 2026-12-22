@@ -1,10 +1,10 @@
 # Locode Desktop
 
-The Tauri app uses the same agent loop as the CLI. On Windows x64 it ships with Node and a pinned Vulkan build of llama.cpp. The model weights are downloaded separately.
+The Tauri desktop app shares the same core agent loop as the CLI. On Windows x64 it ships with Node and a pinned Vulkan build of `llama.cpp` (`b13598`). Model weights are downloaded separately or loaded from any local `.gguf` file.
 
 ## Run from source
 
-Use Node 22.12 or later, npm, Rust with the MSVC toolchain, Visual Studio C++ build tools, WebView2 and Windows tar. From the repository root run
+Requires Node 22.12+, npm, Rust with the MSVC toolchain, Visual Studio C++ build tools, WebView2, and Windows `tar`.
 
 ```powershell
 npm ci
@@ -13,17 +13,16 @@ npm ci
 npm run tauri -- dev
 ```
 
-For a release build run `npm run tauri -- build --no-bundle` inside this directory. Keep `src-tauri/target/release/locode-desktop.exe` next to its generated `agent` directory. The first build downloads and verifies the pinned llama.cpp archive. Later builds can reuse the cached archive.
+For a release binary, run `npm run tauri -- build --no-bundle` inside `desktop/`. Keep `src-tauri/target/release/locode-desktop.exe` next to its generated `agent` directory. The first build downloads and verifies the pinned `llama.cpp` archive; later builds reuse the cached archive.
 
-## Run a local model
+## Features
 
-Open **Models** to see the hardware detected at startup. A machine with at least 8,000 MiB RAM and 4,608 MiB free dedicated GPU memory gets a Spark X2.6 4B recommendation. A machine with at least 12,000 MiB RAM and 6,500 MiB available RAM also qualifies. Smaller budgets favor LFM3 1.7B. These estimates do not guarantee performance or that a particular file will fit.
-
-- **Download** fetches the Q4_K_M file from Hugging Face, verifies its SHA-256 checksum and starts the model. **Resume** continues a partial download. Files are stored in `%LOCALAPPDATA%\dev.locode.desktop\models`.
-- **Open GGUF** runs a compatible local text model in place. Keep the file at that path for automatic startup. Use trusted sources. A valid GGUF header alone cannot guarantee support for its architecture, chat template or tool calls.
-- **Ready** means the server reports the selected alias. Select a project and send a message. Locode uses a loopback port starting at 8081 and retries on CPU if GPU startup fails.
-- **Unload** stops the server and releases memory. The selection is remembered for the next message or app launch. Closing the app stops its server. **Other providers** opens the existing provider settings.
+- **Models & Vision:** Open **Models** to see detected CPU, RAM, GPU, and recommended context size. Download catalog models (`LFM3 1.7B`, `Spark X2.6 4B`) with SHA-256 verification and resume support into `%LOCALAPPDATA%\dev.locode.desktop\models`, or click **Open GGUF** to load a compatible local model in place. Attach a matching `mmproj*.gguf` vision projector for multimodal prompts.
+- **Context & Thinking Levels:** Pick `Auto`, `4K`, `8K`, `16K`, `32K`, `64K`, or `128K` context windows. Thinking levels (`Off`, `Min`, `Low`, `Med`, `High`, `XHigh`, `Max`) adapt to `llama-server`'s `/props` (`chat_template_caps`) and switch per request without reloading the model.
+- **Inference Engine Settings:** Click the bottom-left engine button (`llama.cpp`) to swap the server binary (e.g. a CUDA `llama.cpp` build or **Strata**), point at an external OpenAI-compatible server URL, or tune device, GPU layers (`-ngl`), KV cache (`f16`/`q8_0`/`q4_0`), threads (`-t`), reasoning ceiling, and extra flags.
+- **Hardware Monitor:** Click **Hardware** in the sidebar to view live CPU, RAM, system-wide GPU dedicated VRAM (Windows PDH), and per-process RAM/VRAM usage for `Locode`, `Agent`, and `llama-server`. Updates every 1.5s only while open.
+- **Appearance:** Supports warm-paper light mode and espresso-ink dark mode (follows system preference by default, configurable in **Settings**).
 
 ## Verify
 
-Run `npm test` from the repository root for the agent and model tests. The model download tests use tiny fixtures. For a live check, load each catalog model, ask for a short reply in an empty project and confirm the selection survives a restart. Check that the server exits after unloading.
+Run `npm test` from the repository root (284 tests covering agent loop, context slicing, thinking recovery, sampling defaults, tool guards, and model loading).

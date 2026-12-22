@@ -1,121 +1,143 @@
 # Locode
 
-Locode is an extensible terminal coding agent supporting both frontier cloud APIs and local quantized LLM runtimes. It provides an automated development loop with repository indexing, multi-strategy file editing, integrated compiler/test verification, and file rollback capabilities.
+Locode is a local-first AI coding agent available as both a **Windows desktop app** (Tauri + Rust + bundled Vulkan `llama.cpp`) and a **terminal CLI**. It runs quantized `.gguf` models directly on your machine or connects to frontier cloud APIs, with multi-strategy file editing, approval gates, pre-edit rollback snapshots, automated verification, and live hardware telemetry.
 
+[![Release](https://img.shields.io/github/v/release/octavia-23/locode?color=ed6231&label=Desktop)](https://github.com/octavia-23/locode/releases/tag/v0.1.0)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.0+-blue.svg)](https://www.typescriptlang.org/)
-[![Node.js](https://img.shields.io/badge/Node.js-20%2B-green.svg)](https://nodejs.org/)
-[![Tests: 122 Passing](https://img.shields.io/badge/Tests-122%20Passing-brightgreen.svg)](#testing)
+[![Rust](https://img.shields.io/badge/Tauri%20%2B%20Rust-Desktop-orange.svg)](https://tauri.app/)
+[![Tests: 284 Passing](https://img.shields.io/badge/Tests-284%20Passing-brightgreen.svg)](#testing)
 [![License: Non--Commercial](https://img.shields.io/badge/License-Non--Commercial-orange.svg)](#license)
+
+<p align="center">
+  <img src="docs/screenshots/desktop-dark-home.png" alt="Locode Desktop in espresso dark mode with Spark X2.6 4B loaded at 64K context" width="900">
+</p>
 
 ---
 
-## Overview
+## Screenshots
 
-Coding agents frequently encounter failure modes that reduce reliability:
+### Writing & verifying code with a local 4B model
+Running `Spark X2.6 4B` locally on an RTX 4050 Laptop GPU (`Vulkan`, `64K` context) inspecting and fixing `windows/src/core/protocol.cpp` (`parseNumber()` handling `nan`, `inf`, and overflow + adding `<cerrno>` / `<cmath>`), with collapsible reasoning, approval-gated `edit_file` calls, and live prefill/generation speed metrics (**1392.9 tok/s prefill · 48.1 tok/s gen**):
 
-- **Prompt prefill timeouts:** Heavy multi-file contexts can cause standard HTTP client sockets to time out during prefill on local inference engines.
-- **Repetitive read loops:** Smaller or local models can become trapped in passive file inspection without applying code changes.
-- **Unchecked errors:** Agentic loops that do not run project linters or test suites often report success while leaving syntax errors, broken imports, or failing tests.
-- **Workspace risks:** Shell commands run without path restrictions can modify files outside the intended project tree or introduce destructive changes.
+<p align="center">
+  <img src="docs/screenshots/desktop-dark-coding.png" alt="Locode Desktop live coding session with Spark X2.6 4B showing reasoning, tool calls, and token speeds" width="900">
+</p>
 
-Locode addresses these issues through:
+### Light mode (warm paper)
+<p align="center">
+  <img src="docs/screenshots/desktop-light-home.png" alt="Locode Desktop in warm-paper light mode" width="900">
+</p>
 
-1. **Adaptive Loop Profiles:** Differentiates between cloud and local models. Cloud providers (Claude, Gemini, Groq, OpenAI) receive expanded step budgets and deep context inspection, while local runtimes (llama.cpp, Ollama) enforce strict action gates and cycle detection to prevent resource thrashing.
-2. **Multi-Strategy File Editing:** A multi-tier patching engine that falls back from exact matching to whitespace-tolerant matching, contextual line anchors, and unified diff application. Preserves CRLF line endings on Windows.
-3. **Automated Verification Feedback:** Integrates directly with project build systems (`tsc`, `npm test`, `pytest`, `py_compile`, `cargo check`). Captures compiler error outputs, filters out unrelated project errors, and injects actionable diagnostics into the next turn for autonomous correction.
-4. **Sandboxed Workspace Operations:** Enforces path containment to prevent directory traversal outside the repository root, blocks destructive commands, and creates atomic file snapshots before each modification.
-5. **Prompt Caching & Streaming:** Utilizes Server-Sent Events (SSE) and vendor prompt caching (e.g. Anthropic prompt caching, Gemini context reuse) to minimize latency and token expenditure.
+### Local models, native hardware monitor & custom inference engine
+| Local Models & Vision (`mmproj`) | Hardware Monitor (Rust + Windows PDH) |
+| :---: | :---: |
+| <img src="docs/screenshots/desktop-models.png" alt="Locode Models panel with hardware detection, context switcher, and mmproj vision support" width="440"> | <img src="docs/screenshots/desktop-hardware.png" alt="Locode native Rust Hardware Monitor showing live CPU, RAM, RTX 4050 VRAM, and llama-server process VRAM" width="440"> |
+
+<p align="center">
+  <img src="docs/screenshots/desktop-engine.png" alt="Locode Inference Engine settings modal for llama.cpp, CUDA builds, Strata, KV cache, GPU layers, and extra flags" width="600">
+</p>
+
+---
+
+## What's Inside
+
+- **Zero-setup local desktop app (Windows x64):** Download [`Locode_0.1.0_x64-setup.exe`](https://github.com/octavia-23/locode/releases/tag/v0.1.0) — ships with Node and a pinned Vulkan `llama.cpp` (`b13598`) runtime. No Ollama required.
+- **One-click GGUF models & BYO weights:** Download verified catalog models (`LFM3 1.7B`, `Spark X2.6 4B`) with SHA-256 checking and resumable downloads, or click **Open GGUF** to load any compatible `.gguf` file directly.
+- **Vision projector support (`mmproj`):** Auto-detects matching `mmproj*.gguf` files or lets you attach one manually for multimodal prompts in chat.
+- **Adaptive thinking levels:** Queries `llama-server`'s `/props` (`chat_template_caps`) and switches per-request `enable_thinking` and `reasoning_effort` (`Off`, `Min`, `Low`, `Med`, `High`, `XHigh`, `Max`) with zero server reload. Streams live reasoning cleanly and automatically disables thinking for one recovery turn if a model exhausts its output budget inside reasoning.
+- **Context window & speed telemetry:** Switch between `Auto`, `4K`, `8K`, `16K`, `32K`, `64K`, and `128K` context windows and inspect per-turn **prefill** and **generation** speeds (`tok/s`).
+- **Custom inference engines:** Swap the bundled `llama.cpp` binary for a CUDA build, **Strata**, or any OpenAI-compatible server URL, and tune device, GPU layers (`-ngl`), KV cache (`f16`/`q8_0`/`q4_0`), threads (`-t`), reasoning ceiling, and extra CLI flags.
+- **Lightweight Rust hardware monitor:** Tracks host CPU, RAM, system-wide GPU dedicated VRAM (via Windows PDH), and exact per-process VRAM/RAM for `Locode`, `Agent`, and `llama-server`. Polls only while open.
+- **Warm-paper light & espresso-ink dark themes:** Respects system preference or toggles between light and dark palettes.
+- **Reliable agent harness:**
+  - **Multi-strategy editing:** Exact, whitespace-tolerant, contextual line-anchor, and unified-diff fallbacks while preserving CRLF line endings on Windows.
+  - **Line-range-aware context engine:** Tracks snake_case `start_line`/`end_line` slices and parallel tool batches so disjoint reads are never falsely marked `[Superseded]`, and truncates oversized source files cleanly on line boundaries without collapsing middle lines.
+  - **Approval gates & rollback:** Enforces `Ask first` confirmation before file edits and risky shell commands, with workspace path containment and pre-edit snapshots for `/undo`.
+  - **Automated verification:** Integrates with `tsc`, `npm test`, `pytest`, `py_compile`, and `cargo check`, feeding filtered diagnostics back into the next turn.
 
 ---
 
 ## Architecture
 
 ```text
-                           USER OBJECTIVE / TASK
-                                     │
-                                     ▼
-                    ┌──────────────────────────────────┐
-                    │  Provider & Environment Config   │
-                    │  (Cloud API or Local Runtime)    │
-                    └────────────────┬─────────────────┘
-                                     │
-                                     ▼
-                    ┌──────────────────────────────────┐
-                    │      Context Engine & Memory     │
-                    │   (Repository Map, Task State)   │
-                    └────────────────┬─────────────────┘
-                                     │
-                                     ▼
-                    ┌──────────────────────────────────┐
-                    │       Active LLM Streaming       │
-                    │  (Groq / Gemini / Claude / etc)  │
-                    └────────────────┬─────────────────┘
-                                     │
-                        Tool Calls Requested?
-                                     │
-                      ┌──────────────┴──────────────┐
-                      │                             │
-                 [Tool Calls]                  [Text Response]
-                      │                             │
-                      ▼                             ▼
-     ┌──────────────────────────────────┐   ┌───────────────────┐
-     │  Stagnation & Cycle Guard        │   │ Session Memory    │
-     │  (Detects repetitive patterns)   │   │ Persisted         │
-     └────────────────┬─────────────────┘   └───────────────────┘
-                      │
+                       Locode Desktop (Tauri / Rust / React)
+                        ├── Native Hardware Monitor (PDH VRAM)
+                        └── Node Agent Sidecar (managed llama.cpp)
+                                      │
+                           ┌──────────┴──────────┐
+                           │   Core Agent Loop   │   ◄── Terminal CLI (`locode`)
+                           └──────────┬──────────┘
+                                      │
+                    ┌─────────────────┴─────────────────┐
+                    │  Context Engine & Memory          │
+                    │  (repo map, slice-aware pruning,  │
+                    │   line-boundary file truncation)  │
+                    └─────────────────┬─────────────────┘
+                                      │
+                    ┌─────────────────┴─────────────────┐
+                    │  LLM Streaming & Thinking Control │
+                    │  (llama.cpp / Groq / Gemini /     │
+                    │   Claude / OpenAI / OpenRouter)   │
+                    └─────────────────┬─────────────────┘
+                                      │
+                         Tool Calls Requested?
+                          ┌───────────┴───────────┐
+                        [Yes]                    [No]
+                          │                       │
+                          ▼                       ▼
+     ┌────────────────────────────────┐  ┌──────────────────┐
+     │ Stagnation & Recovery Guard    │  │ Session Memory   │
+     │ (cycle detection, thinking     │  │ & Journal Saved  │
+     │  budget fallback on length)    │  └──────────────────┘
+     └────────────────┬───────────────┘
                       ▼
-     ┌──────────────────────────────────┐
-     │  Sandboxed Execution Pipeline    │
-     │  - Path containment check        │
-     │  - Pre-edit snapshot recorded    │
-     │  - Dangerous command filter      │
-     └────────────────┬─────────────────┘
-                      │
+     ┌────────────────────────────────┐
+     │ Permission & Sandbox Pipeline  │
+     │ - Path containment check       │
+     │ - Ask first / Auto approve     │
+     │ - Pre-edit snapshot recorded   │
+     └────────────────┬───────────────┘
                       ▼
-     ┌──────────────────────────────────┐
-     │  Verification & Fast-Lint Gate   │
-     │  (tsc, npm test, pytest, cargo)  │
-     └────────────────┬─────────────────┘
-                      │
-                Checks Pass?
-                ┌─────┴─────┐
-                │           │
-              [Yes]        [No]
-                │           │
-                ▼           ▼
-     ┌────────────────┐   ┌─────────────────────────────┐
-     │ Turn Finalized │   │ Feed Compiler Error Trace   │
-     │ or Next Action │   │ Directly Into Next Turn     │
-     └────────────────┘   └─────────────────────────────┘
+     ┌────────────────────────────────┐
+     │ Verification & Fast-Lint Gate  │
+     │ (tsc, npm test, pytest, cargo) │
+     └────────────────────────────────┘
 ```
 
 ---
 
 ## Supported Providers
 
-Locode supports both managed cloud endpoints and locally hosted engines:
-
 | Provider | Type | Default Model | Context Support | Key Features |
 | :--- | :--- | :--- | :--- | :--- |
+| **llama.cpp** | Local | Managed `.gguf` (`Spark X2.6 4B`, `LFM3 1.7B`, or any GGUF) | Up to 262k tokens | Bundled Vulkan server, custom binary/flags, `mmproj` vision, `/props` thinking levels |
 | **Groq** | Cloud | `qwen/qwen3.8-27b` | Up to 131k tokens | Fast token generation speed |
 | **Google Gemini** | Cloud | `gemini-3.8-flash` | Up to 1M+ tokens | Thought signature preservation, native tools |
 | **Anthropic** | Cloud | `claude-3-7-sonnet-20250219` | Up to 200k tokens | Structured prompt caching, tool use |
 | **OpenAI** | Cloud | `gpt-4o` | Up to 128k tokens | Streaming function calling |
 | **OpenRouter** | Cloud | Configurable | Varies by model | Unified gateway for open & closed models |
-| **llama.cpp** | Local | Configurable (`.gguf`) | Up to 262k tokens | Custom KV-cache profiles, zero timeout |
-| **Ollama** | Local | `qwen2.5-coder:7b` | Varies | Local inference via Ollama server |
+| **Ollama** | Local | `qwen2.5-coder:7b` | Varies | External local inference server |
 
 ---
 
 ## Getting Started
 
-### Prerequisites
+### Desktop App (Windows x64)
 
-- [Node.js](https://nodejs.org/) v20 or higher
-- An API key for cloud providers, or a running local runtime (such as Ollama or llama.cpp)
+Download the pre-built installer from [GitHub Releases (`v0.1.0`)](https://github.com/octavia-23/locode/releases/tag/v0.1.0):
 
-### Installation
+- **Installer:** `Locode_0.1.0_x64-setup.exe` (`44.99 MiB`)
+- **SHA-256:** `82DCFF6AAA3E36B598B088CD2352B90AADE7F9397F520AF496C0273C789D6B9B`
 
+See [desktop/README.md](desktop/README.md) for building the desktop app from source.
+
+### CLI from Source
+
+#### Prerequisites
+- [Node.js](https://nodejs.org/) v20 or higher (v22.12+ recommended for desktop builds)
+- An API key for cloud providers, or a local `.gguf` / `llama-server` / Ollama runtime
+
+#### Install & Build
 ```bash
 git clone https://github.com/octavia-23/locode.git
 cd locode
@@ -123,30 +145,18 @@ npm install
 npm run build
 ```
 
-### Configuration
-
-Create a `.env` file in the project directory or in your home directory (`~/.locode/.env`):
+#### Configuration
+Create a `.env` file in the workspace or `~/.locode/.env`:
 
 ```bash
 cp .env.example .env
 ```
 
-Add your API keys to the `.env` file:
-
 ```env
-# Google Gemini
 GEMINI_API_KEY="your-gemini-key"
-
-# Anthropic Claude
 ANTHROPIC_API_KEY="your-anthropic-key"
-
-# Groq
 GROQ_API_KEY="your-groq-key"
-
-# OpenAI
 OPENAI_API_KEY="your-openai-key"
-
-# OpenRouter
 OPENROUTER_API_KEY="your-openrouter-key"
 
 # Optional defaults
@@ -154,30 +164,19 @@ LOCODE_PROVIDER="groq"
 LOCODE_MODEL="qwen/qwen3.8-27b"
 ```
 
-Locode loads environment variables in the following order:
-1. Workspace `.env`
-2. Global configuration in `~/.locode/.env`
-3. System environment variables
+Environment loading order: workspace `.env` → `~/.locode/.env` → system environment variables.
 
 ---
 
-## Usage
-
-### Interactive Mode
-
-Start the interactive terminal interface:
+## CLI Usage
 
 ```bash
+# Interactive mode
 npm start
-# or after running npm run build:
+# or:
 node dist/cli.js
-```
 
-### Autonomous / Non-Interactive Mode
-
-Execute a specific task directly from the command line without interactive approval prompts:
-
-```bash
+# Autonomous / non-interactive mode
 node dist/cli.js --auto "Fix failing tests in tests/auth.test.ts"
 ```
 
@@ -207,18 +206,16 @@ Options:
 
 ### REPL Commands
 
-Within interactive mode, use slash commands to inspect state or modify settings on the fly:
-
 | Command | Description |
 | :--- | :--- |
 | `/key [key]` | Configure API key with automatic provider identification & model discovery |
-| `/provider [name]` | Switch provider with interactive arrow-key provider and model selection |
-| `/model [name]` | Change active model (interactive arrow-key selection when run without args) |
-| `/auto` | Toggle permissionless auto-approval mode |
+| `/provider [name]` | Switch provider interactively |
+| `/model [name]` | Change active model |
+| `/auto` | Toggle auto-approval mode |
 | `/verify [cmd]` | Run project linters or test commands |
 | `/undo` | Roll back workspace changes to the state before the last agent turn |
 | `/diff` | Display uncommitted git changes generated by the agent |
-| `/commit [msg]` | Stage changes and create a git commit (auto-generates conventional message if omitted) |
+| `/commit [msg]` | Stage changes and create a git commit |
 | `/stats` | View token usage, duration, and generation speed metrics |
 | `/context [size]` | Set context window limit (e.g. `16k`, `64k`, `128k`) |
 | `/profile [name]` | Switch local inference profile (`ultra-context`, `performance`, `balanced`) |
@@ -234,28 +231,33 @@ Within interactive mode, use slash commands to inspect state or modify settings 
 
 ## Security Model
 
-Locode runs commands and modifies files with the permissions of the current shell user. To mitigate unintended changes, the agent applies several containment mechanisms:
-
-- **Path Containment:** File tools check paths using `resolveSafePath`, preventing read or write access outside the active workspace directory.
-- **Pre-Execution Snapshots:** The checkpoint manager records file states prior to any write or edit, allowing clean rollback via `/undo`.
-- **Command Filtering:** Detects and blocks known destructive system commands (e.g., recursive root deletions, format utilities).
-- **Network Validation:** Web-fetching tools validate target URLs against private network ranges, loopback addresses, and cloud instance metadata addresses (`169.254.169.254`) to prevent Server-Side Request Forgery (SSRF).
+- **Path Containment:** File tools validate paths via `resolveSafePath`, blocking reads or writes outside the workspace root and rejecting paths containing control characters.
+- **Approval Gates:** Mutating tools (`edit_file`, `write_file`, `multi_edit_file`) and high-risk shell commands require explicit approval unless `Auto approve` / `--auto` is enabled.
+- **Pre-Execution Snapshots:** Records file states before edits so changes can be rolled back with `/undo`.
+- **Command Filtering:** Blocks unconditionally dangerous commands (e.g., recursive root deletions, format utilities).
+- **Network Validation:** Web tools validate target URLs against private networks, loopback addresses, and cloud metadata endpoints (`169.254.169.254`) to prevent SSRF.
 
 ---
 
 ## Testing
 
-Locode contains an automated test suite verifying providers, parsing, file operations, error isolation, and circuit breakers:
-
 ```bash
-# Run unit and integration tests (122 tests)
+# Run full unit and integration test suite (284 tests)
 npm test
 
-# Run TypeScript typecheck
+# Typecheck core package
 npm run typecheck
 
-# Build distribution bundle
+# Build CLI distribution bundle
 npm run build
+```
+
+For desktop development and bundling:
+
+```powershell
+Set-Location desktop
+npm run build                      # tsc --noEmit && vite build
+npm run tauri -- build --no-bundle # builds locode-desktop.exe
 ```
 
 ---

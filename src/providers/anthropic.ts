@@ -220,8 +220,20 @@ export class AnthropicProvider implements ILLMProvider {
       if (toolChoice) payload.tool_choice = toolChoice;
     }
 
-    if (options?.thinking) {
-      payload.thinking = options.thinking;
+    if (options?.thinking !== undefined) {
+      if (options.thinking === false) {
+        payload.thinking = { type: 'disabled' };
+      } else if (options.thinking === true) {
+        payload.thinking = { type: 'enabled', budget_tokens: 2048 };
+      } else if (options.thinking.type === 'disabled' || options.thinking.budget_tokens === 0) {
+        payload.thinking = { type: 'disabled' };
+      } else if (options.thinking.type === 'enabled') {
+        const budget = Math.max(1024, options.thinking.budget_tokens || 2048);
+        payload.thinking = { type: 'enabled', budget_tokens: budget };
+        if (payload.max_tokens <= budget) {
+          payload.max_tokens = budget + 4096;
+        }
+      }
     }
 
     const headers: Record<string, string> = {

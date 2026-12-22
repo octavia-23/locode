@@ -171,14 +171,33 @@ export class LlamaCppRuntime {
    */
   buildArgs(flags: BinaryFlagSupport): string[] {
     if (this.config.managed) {
-      const { modelPath, modelAlias, host, port, contextSize, nGpuLayers, mmprojPath } = this.config;
-      const cpu = nGpuLayers === 0 || !this.config.device;
+      const { modelPath, modelAlias, host, port, contextSize, nGpuLayers, mmprojPath, threads, cacheTypeK, cacheTypeV, extraArgs } = this.config;
+      const cpu = nGpuLayers === 0 || !this.config.device || this.config.device === 'cpu';
+      // Keep a generous server-side ceiling so runaway thinking can never hang,
+      // while per-request chat_template_kwargs / reasoning_effort switch levels with zero reload.
+      const budget = this.config.reasoningBudget ?? 4096;
+      const reasoningArgs =
+        this.config.reasoning === 'off' || budget === 0
+          ? ['--reasoning', 'off', '--reasoning-budget', '0']
+          : budget < 0
+            ? ['--reasoning', 'on', '--reasoning-budget', '-1']
+            : ['--reasoning-budget', String(budget), '--reasoning-budget-message', 'Let me give my response now.'];
+      const kvArgs: string[] = [];
+      if (cacheTypeK && cacheTypeK !== 'f16') kvArgs.push('--cache-type-k', cacheTypeK);
+      if (cacheTypeV && cacheTypeV !== 'f16') kvArgs.push('--cache-type-v', cacheTypeV);
+      if (kvArgs.length > 0 && !extraArgs?.some(a => a === '-fa' || a === '--flash-attn')) {
+        kvArgs.push('-fa', 'on');
+      }
       return ['-m', modelPath, '--alias', modelAlias, '--host', host, '--port', String(port),
         '-c', String(contextSize), '-np', '1', '--jinja', '--no-webui', '--offline',
-        '--reasoning-budget', '1024',
-        '--reasoning-budget-message', 'Let me give my response now.',
+        ...reasoningArgs,
+        ...kvArgs,
+        ...(threads && threads > 0 ? ['-t', String(threads)] : []),
         ...(mmprojPath ? ['--mmproj', mmprojPath, ...(cpu ? ['--no-mmproj-offload'] : [])] : []),
-        ...(cpu ? ['--device', 'none', '-ngl', '0'] : ['--device', this.config.device!])];
+        ...(cpu
+          ? ['--device', 'none', '-ngl', '0']
+          : ['--device', this.config.device!, ...(typeof nGpuLayers === 'number' && nGpuLayers >= 0 ? ['-ngl', String(nGpuLayers)] : [])]),
+        ...(extraArgs && extraArgs.length > 0 ? extraArgs : [])];
     }
     const args: string[] = [
       '-m', this.config.modelPath,
@@ -447,5 +466,43 @@ export class LlamaCppRuntime {
       this.process = null;
       this.isOwnedProcess = false;
     }
+  }
+
+  /**
+   * Stops the owned llama-server process and waits for it to exit so VRAM is released
+   * before spawning a replacement instance.
+   */
+  async stopAndWait(timeoutMs = 5000): Promise<void> {
+    this.existingServerActive = false;
+    const proc = this.process;
+    if (!proc || !this.isOwnedProcess) {
+      this.process = null;
+      this.isOwnedProcess = false;
+      return;
+    }
+    this.process = null;
+    this.isOwnedProcess = false;
+    if (proc.exitCode !== null || proc.signalCode !== null) return;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(killTimer);
+        clearTimeout(maxTimer);
+        resolve();
+      };
+      proc.once('exit', done);
+      proc.once('close', done);
+      const killTimer = setTimeout(() => {
+        try { proc.kill('SIGKILL'); } catch {}
+      }, Math.min(1500, timeoutMs));
+      const maxTimer = setTimeout(done, timeoutMs);
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        done();
+      }
+    });
   }
 }

@@ -351,6 +351,13 @@ export function createLLMProvider(context: AgentContext): ILLMProvider {
   }
 
   if (provider === 'llamacpp' || (provider as string) === 'llama.cpp') {
+    if (context.apiBase && /^https?:\/\//i.test(context.apiBase.trim())) {
+      const model = context.model || 'local-model';
+      const apiBase = context.apiBase.trim();
+      const apiKey = context.apiKey || 'not-needed';
+      const numCtx = context.numCtx || 32768;
+      return new OpenAICompatibleProvider(model, apiBase, apiKey, numCtx);
+    }
     const runtime = getSharedLlamaRuntime(context);
     const ctx = context.numCtx || runtime.getConfig().contextSize;
     return new LlamaCppTurboQuantProvider(runtime, context.model, ctx);

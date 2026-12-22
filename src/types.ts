@@ -67,12 +67,16 @@ export type ProviderType =
   | 'nvidia'
   | 'apinex';
 
+export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'on';
+
 export interface AgentContext {
   sessionDir?: string;
   fileCheckpointsOnly?: boolean;
   onToken?: (token: string) => void;
+  onReasoning?: (token: string) => void;
   onUsage?: (usage: NonNullable<ChatProviderResponse['usage']>) => void;
   confirmTool?: (name: string, args: Record<string, unknown>, reason?: string) => Promise<boolean>;
+  thinkingLevel?: ThinkingLevel;
   cwd: string;
   autoApprove: boolean;
   allowTestEdits?: boolean;

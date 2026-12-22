@@ -791,15 +791,34 @@ export class AgentLoop {
       const modelCaps = getModelCapabilities(this.provider);
       const chatOpts: import('../providers/types.js').ChatOptions = {
         signal: effectiveSignal,
-        timeoutMs: Math.min(profileTimeoutMs || 120000, 120000)
+        timeoutMs: Math.min(profileTimeoutMs || 120000, 120000),
+        ...(this.context.onReasoning ? { onReasoning: this.context.onReasoning } : {})
       };
       if (this.context.maxOutputTokens) {
         chatOpts.maxTokens = this.context.maxOutputTokens;
       }
       if (lastVerifPassed) chatOpts.toolChoice = 'none';
 
-      // enableThinking: map to supported provider options only when the selected model supports them
-      if (this.executionProfile.enableThinking && modelCaps.supportsThinking) {
+      // Explicit thinkingLevel always overrides the profile default (including 'off' and 'max').
+      const explicitLevel = this.context.thinkingLevel;
+      if (explicitLevel === 'off') {
+        chatOpts.thinking = { type: 'disabled', budget_tokens: 0, effort: 'none' };
+      } else if (explicitLevel) {
+        const levelBudgets: Record<string, number> = {
+          minimal: 256,
+          low: 512,
+          medium: 1024,
+          high: 4096,
+          xhigh: 8192,
+          on: this.context.reasoningBudget || 2048
+        };
+        const budget = explicitLevel === 'max' ? -1 : (levelBudgets[explicitLevel] ?? 1024);
+        chatOpts.thinking = {
+          type: 'enabled',
+          ...(explicitLevel !== 'on' ? { effort: explicitLevel } : {}),
+          ...(budget > 0 ? { budget_tokens: budget } : {})
+        };
+      } else if (this.executionProfile.enableThinking && modelCaps.supportsThinking) {
         chatOpts.thinking = { type: 'enabled', budget_tokens: this.context.reasoningBudget || 2048 };
       }
 

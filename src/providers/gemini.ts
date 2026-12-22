@@ -311,6 +311,19 @@ export class GeminiProvider implements ILLMProvider {
         maxOutputTokens: options?.maxTokens || 8192
       }
     };
+    if (options?.thinking !== undefined) {
+      if (options.thinking === false || (typeof options.thinking === 'object' && (options.thinking.type === 'disabled' || options.thinking.budget_tokens === 0))) {
+        requestBody.generationConfig.thinkingConfig = { thinkingBudget: 0 };
+      } else if (options.thinking === true) {
+        requestBody.generationConfig.thinkingConfig = { thinkingBudget: -1 };
+      } else if (options.thinking.type === 'enabled') {
+        requestBody.generationConfig.thinkingConfig = {
+          thinkingBudget: options.thinking.budget_tokens && options.thinking.budget_tokens > 0
+            ? options.thinking.budget_tokens
+            : -1
+        };
+      }
+    }
 
     if (systemText) {
       requestBody.systemInstruction = {
@@ -372,6 +385,10 @@ export class GeminiProvider implements ILLMProvider {
 
               const parts = candidate?.content?.parts || [];
               for (const p of parts) {
+                if (p.thought && p.text) {
+                  options?.onReasoning?.(p.text);
+                  continue;
+                }
                 if (p.text) {
                   fullContent += p.text;
                   onToken(p.text);

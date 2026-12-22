@@ -117,11 +117,18 @@ export class OllamaProvider implements ILLMProvider {
     // If streaming callback provided
     if (onToken) {
       try {
+        const thinkFlag =
+          options?.thinking === false || (typeof options?.thinking === 'object' && (options.thinking.type === 'disabled' || options.thinking.budget_tokens === 0))
+            ? false
+            : options?.thinking === true || (typeof options?.thinking === 'object' && options.thinking.type === 'enabled')
+              ? true
+              : undefined;
         const stream = await this.client.chat({
           model: this.model,
           messages: ollamaMessages,
           tools: formattedTools.length > 0 ? formattedTools : undefined,
           stream: true,
+          ...(thinkFlag !== undefined ? { think: thinkFlag } : {}),
           options: {
             num_ctx: this.numCtx,
             temperature: options?.temperature ?? 0.1,
@@ -213,11 +220,18 @@ export class OllamaProvider implements ILLMProvider {
     startTime: number,
     options?: ChatOptions
   ): Promise<ChatProviderResponse> {
+    const thinkFlag =
+      options?.thinking === false || (typeof options?.thinking === 'object' && (options.thinking.type === 'disabled' || options.thinking.budget_tokens === 0))
+        ? false
+        : options?.thinking === true || (typeof options?.thinking === 'object' && options.thinking.type === 'enabled')
+          ? true
+          : undefined;
     const response = await this.client.chat({
       model: this.model,
       messages: messages,
       tools: tools.length > 0 ? tools : undefined,
       stream: false,
+      ...(thinkFlag !== undefined ? { think: thinkFlag } : {}),
       options: {
         num_ctx: this.numCtx,
         temperature: options?.temperature ?? 0.1,

@@ -250,6 +250,16 @@ export class OpenAICompatibleProvider implements ILLMProvider {
       temperature: options?.temperature ?? 0.2,
       max_tokens: options?.maxTokens || (this.isLocal() ? 4096 : 8192)
     };
+    if (options?.thinking !== undefined) {
+      if (
+        options.thinking === false ||
+        (typeof options.thinking === 'object' && (options.thinking.type === 'disabled' || options.thinking.budget_tokens === 0 || options.thinking.effort === 'none'))
+      ) {
+        payload.reasoning_effort = 'none';
+      } else if (typeof options.thinking === 'object' && options.thinking.effort) {
+        payload.reasoning_effort = options.thinking.effort;
+      }
+    }
 
     const requestTimeout = options?.timeoutMs || 120000;
     const fetchSignal = options?.signal
@@ -329,6 +339,7 @@ export class OpenAICompatibleProvider implements ILLMProvider {
               if (delta?.reasoning_content) {
                 if (!firstTokenTime) firstTokenTime = Date.now();
                 reasoningContent += delta.reasoning_content;
+                options?.onReasoning?.(delta.reasoning_content);
               }
               if (delta?.content) {
                 if (!firstTokenTime) firstTokenTime = Date.now();

@@ -23,6 +23,12 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
   private apiBase: string;
   private runtime: LlamaCppRuntime;
   private numCtx: number;
+  private cachedPropsBase?: string;
+  private cachedThinkingCaps?: {
+    supportsReasoningEffort: boolean;
+    effortLevels: string[];
+    supportsEnableThinking: boolean;
+  };
 
   constructor(runtime: LlamaCppRuntime, modelAlias: string = 'locode-qwen35b-a3b', numCtx: number = 262144) {
     this.runtime = runtime;
@@ -90,6 +96,72 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
     }
   }
 
+  private async getThinkingCaps(): Promise<{
+    supportsReasoningEffort: boolean;
+    effortLevels: string[];
+    supportsEnableThinking: boolean;
+  } | undefined> {
+    const apiBase = this.runtime.getApiBase();
+    if (this.cachedPropsBase === apiBase && this.cachedThinkingCaps) {
+      return this.cachedThinkingCaps;
+    }
+    try {
+      const base = apiBase.replace(/\/v1\/?$/, '');
+      const res = await fetch(`${base}/props`, { signal: AbortSignal.timeout(1500) });
+      if (!res.ok) return undefined;
+      const props: any = await res.json();
+      const caps = props?.chat_template_caps || {};
+      const tpl = typeof props?.chat_template === 'string' ? props.chat_template : '';
+      const effortLevels = Array.isArray(caps.reasoning_effort_levels)
+        ? caps.reasoning_effort_levels.filter((x: any): x is string => typeof x === 'string')
+        : [];
+      const info = {
+        supportsReasoningEffort: Boolean(caps.supports_reasoning_effort) && effortLevels.length > 0,
+        effortLevels,
+        supportsEnableThinking:
+          tpl.includes('enable_thinking') ||
+          tpl.includes('<think>') ||
+          Boolean(caps.supports_preserve_reasoning) ||
+          effortLevels.length > 0
+      };
+      this.cachedPropsBase = apiBase;
+      this.cachedThinkingCaps = info;
+      return info;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async buildThinkingPayload(thinking?: import('./types.js').ChatOptions['thinking']): Promise<Record<string, any>> {
+    if (thinking === undefined) return {};
+    const caps = await this.getThinkingCaps();
+    const disabled =
+      thinking === false ||
+      (typeof thinking === 'object' && (thinking.type === 'disabled' || thinking.budget_tokens === 0 || thinking.effort === 'none'));
+    if (disabled) {
+      return caps === undefined || caps.supportsEnableThinking
+        ? { chat_template_kwargs: { enable_thinking: false } }
+        : {};
+    }
+    const payload: Record<string, any> = {};
+    if (caps === undefined || caps.supportsEnableThinking) {
+      payload.chat_template_kwargs = { enable_thinking: true };
+    }
+    const requestedEffort = typeof thinking === 'object' ? thinking.effort : undefined;
+    if (requestedEffort && caps?.supportsReasoningEffort) {
+      if (caps.effortLevels.includes(requestedEffort)) {
+        payload.reasoning_effort = requestedEffort;
+      } else if (requestedEffort === 'max' && caps.effortLevels.includes('high')) {
+        payload.reasoning_effort = 'high';
+      } else if (requestedEffort === 'minimal' && caps.effortLevels.includes('low')) {
+        payload.reasoning_effort = 'low';
+      } else if (requestedEffort === 'medium' && caps.effortLevels.includes('low')) {
+        payload.reasoning_effort = caps.effortLevels.includes('high') ? 'low' : caps.effortLevels[0];
+      }
+    }
+    return payload;
+  }
+
   async chat(
     messages: ChatMessage[],
     tools: ToolDefinition[],
@@ -121,6 +193,7 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
 
     const startTime = Date.now();
     const endpoint = `${this.runtime.getApiBase()}/chat/completions`;
+    const thinkingFields = await this.buildThinkingPayload(options?.thinking);
     const requestTimeout = options?.timeoutMs || 180000;
     const fetchSignal = options?.signal
       ? AbortSignal.any([options.signal, AbortSignal.timeout(requestTimeout)])
@@ -144,6 +217,7 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
             frequency_penalty: options?.frequencyPenalty ?? 0.1,
             repeat_penalty: options?.repeatPenalty ?? 1.1,
             max_tokens: options?.maxTokens || 4096,
+            ...thinkingFields,
             stream: true,
             stream_options: { include_usage: true }
           }),
@@ -201,6 +275,7 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
                     firstTokenTime = Date.now();
                   }
                   reasoningContent += delta.reasoning_content;
+                  options?.onReasoning?.(delta.reasoning_content);
                 }
                 if (delta?.content) {
                   if (!firstTokenTime) {
@@ -339,7 +414,8 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
         presence_penalty: options?.presencePenalty ?? 0.0,
         frequency_penalty: options?.frequencyPenalty ?? 0.1,
         repeat_penalty: options?.repeatPenalty ?? 1.1,
-        max_tokens: options?.maxTokens || 4096
+        max_tokens: options?.maxTokens || 4096,
+        ...thinkingFields
       }),
       signal: fetchSignal
     });

@@ -35,7 +35,8 @@ export interface ChatOptions {
   temperature?: number;
   signal?: AbortSignal;
   timeoutMs?: number;
-  thinking?: { type?: string; budget_tokens?: number } | boolean;
+  onReasoning?: (token: string) => void;
+  thinking?: { type?: string; budget_tokens?: number; effort?: string } | boolean;
 }
 
 export interface ModelCapabilities {

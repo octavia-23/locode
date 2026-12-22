@@ -16,6 +16,9 @@ export interface LlamaRuntimeConfig {
   managed?: boolean; // Private desktop instance, never attach to another server.
   device?: string;
   mmprojPath?: string;
+  reasoning?: 'on' | 'off' | 'auto';
+  reasoningBudget?: number;
+  extraArgs?: string[];
   contextSize: number;
   nCpuMoe: number;
   nGpuLayers: number; // -ngl (e.g. 999)

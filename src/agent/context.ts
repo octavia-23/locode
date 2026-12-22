@@ -63,6 +63,23 @@ export interface TaskState {
     custom?: VerificationEntry;
   };
   relevantFiles: string[];
+  recentEdits?: string[];
+}
+
+export interface ContextBudgetBreakdown {
+  maxTokens: number;
+  responseReserveTokens: number;
+  safetySlackTokens: number;
+  systemTokens: number;
+  toolsTokens: number;
+  historyTokens: number;
+  workingSetTokens: number;
+  usedTokens: number;
+  freeBudgetTokens: number;
+  availableForConversation: number;
+  utilization: number;
+  overBudget: boolean;
+  shouldCompact: boolean;
 }
 
 export interface ContextStats {
@@ -231,6 +248,22 @@ export class ContextEngine {
   }
 
   /**
+   * Records a completed file modification so it stays preserved in checkpoints and working set.
+   */
+  recordFileEdit(filePath: string) {
+    const norm = this.normalizePath(filePath);
+    this.invalidateFile(filePath);
+    if (!this.taskState.recentEdits) {
+      this.taskState.recentEdits = [];
+    }
+    this.taskState.recentEdits = this.taskState.recentEdits.filter(f => f !== norm);
+    this.taskState.recentEdits.push(norm);
+    if (this.taskState.recentEdits.length > 20) {
+      this.taskState.recentEdits = this.taskState.recentEdits.slice(-20);
+    }
+  }
+
+  /**
    * Tracks file reads in cache with content hashing.
    */
   recordFileRead(filePath: string, content: string) {
@@ -253,18 +286,123 @@ export class ContextEngine {
   }
 
   /**
-   * Accurate token estimation calibrated against code & markdown.
-   * Prose: ~3.8 chars per token.
-   * Code / JSON / AST / paths: ~2.0 chars per token (pessimistic 1.8-2.2 range).
+   * Accurate O(n) token estimation calibrated against prose, code/JSON, and multibyte Unicode.
+   * Prose: ~3.6 chars/token. Code/JSON/diffs: ~2.2 chars/token. Non-ASCII/CJK: ~1.3 chars/token.
    */
   estimateTokens(text: string): number {
-    if (!text) return 0;
-    // Check if snippet contains heavy code/syntax characters
-    const codePunctuation = (text.match(/[{}[\]()<>;:=/\\`"'_|&%^$#@!*~]/g) || []).length;
-    const ratio = codePunctuation / text.length;
-    // If heavily punctuated or indented (code/diff/json), use pessimistic 2.2 chars/tok
-    const charsPerToken = ratio > 0.08 ? 2.2 : 3.6;
-    return Math.ceil(text.length / charsPerToken);
+    if (!text || typeof text !== 'string') return 0;
+    const len = text.length;
+    if (len === 0) return 0;
+
+    // Sample up to 64k chars in O(1) bounded time for very large inputs
+    const step = len > 65536 ? Math.ceil(len / 65536) : 1;
+    let codePunct = 0;
+    let nonAscii = 0;
+    let sampled = 0;
+    for (let i = 0; i < len; i += step) {
+      const code = text.charCodeAt(i);
+      sampled++;
+      if (code > 127) {
+        nonAscii++;
+      } else if (
+        (code >= 33 && code <= 47 && code !== 46 && code !== 44) ||
+        (code >= 58 && code <= 64) ||
+        (code >= 91 && code <= 96) ||
+        (code >= 123 && code <= 126)
+      ) {
+        codePunct++;
+      }
+    }
+
+    const nonAsciiRatio = nonAscii / sampled;
+    const punctRatio = codePunct / sampled;
+    const nonAsciiChars = nonAsciiRatio * len;
+    const asciiChars = len - nonAsciiChars;
+    const asciiCharsPerToken = punctRatio > 0.08 ? 2.2 : 3.6;
+    return Math.ceil(asciiChars / asciiCharsPerToken + nonAsciiChars / 1.3);
+  }
+
+  private getReserves(): { responseReserveTokens: number; safetySlackTokens: number } {
+    if (this.maxTokens <= 1000) {
+      const totalReserve = this.maxTokens - Math.floor(this.maxTokens * 0.75);
+      return {
+        responseReserveTokens: Math.floor(totalReserve * 0.75),
+        safetySlackTokens: totalReserve - Math.floor(totalReserve * 0.75)
+      };
+    }
+    if (this.maxTokens <= 8192) {
+      const totalReserve = this.maxTokens - Math.floor(this.maxTokens * 0.75);
+      return {
+        responseReserveTokens: Math.floor(totalReserve * 0.75),
+        safetySlackTokens: totalReserve - Math.floor(totalReserve * 0.75)
+      };
+    }
+    return {
+      responseReserveTokens: Math.min(4096, Math.floor(this.maxTokens * 0.15)),
+      safetySlackTokens: Math.min(2048, Math.floor(this.maxTokens * 0.05))
+    };
+  }
+
+  /**
+   * Computes exact per-bucket context budget accounting for system prompt, tool schemas,
+   * working-set file observations/edits, conversation history, and remaining free budget.
+   */
+  getBudgetBreakdown(
+    messages: ChatMessage[],
+    tools?: any[],
+    systemPromptOverride?: string
+  ): ContextBudgetBreakdown {
+    const { responseReserveTokens, safetySlackTokens } = this.getReserves();
+    const toolsTokens = this.estimateToolsTokens(tools);
+    let systemTokens = systemPromptOverride !== undefined ? this.estimateTokens(systemPromptOverride) : 0;
+    let workingSetTokens = 0;
+    let historyTokens = 0;
+
+    for (const msg of messages || []) {
+      let msgTokens = this.estimateTokens(msg.content);
+      if (msg.images?.length) msgTokens += msg.images.length * 768;
+      if (msg.tool_calls) msgTokens += this.estimateTokens(JSON.stringify(msg.tool_calls));
+
+      if (msg.role === 'system') {
+        if (systemPromptOverride === undefined) {
+          systemTokens += msgTokens;
+        }
+      } else if (
+        msg.role === 'tool' &&
+        msg.content &&
+        !msg.content.startsWith('[Superseded ') &&
+        !msg.content.startsWith('[File inspection:') &&
+        (/^File:\s+\S+/.test(msg.content.trim()) ||
+          /^(?:✓\s+)?Successfully\s+(?:updated|wrote)/i.test(msg.content.trim()))
+      ) {
+        workingSetTokens += msgTokens;
+      } else {
+        historyTokens += msgTokens;
+      }
+    }
+
+    const usedTokens = systemTokens + toolsTokens + historyTokens + workingSetTokens;
+    const usableTotal = Math.max(0, this.maxTokens - responseReserveTokens - safetySlackTokens);
+    const freeBudgetTokens = Math.max(0, usableTotal - usedTokens);
+    const availableForConversation = this.getAvailableContextBudget(toolsTokens);
+    const conversationTokens = systemTokens + historyTokens + workingSetTokens;
+    const utilization = usableTotal > 0 ? usedTokens / usableTotal : 1;
+
+    return {
+      maxTokens: this.maxTokens,
+      responseReserveTokens,
+      safetySlackTokens,
+      systemTokens,
+      toolsTokens,
+      historyTokens,
+      workingSetTokens,
+      usedTokens,
+      freeBudgetTokens,
+      availableForConversation,
+      utilization,
+      overBudget: usedTokens > usableTotal,
+      shouldCompact: conversationTokens >= availableForConversation
+    };
   }
 
   estimateMessagesTokens(messages: ChatMessage[]): number {
@@ -817,12 +955,16 @@ export class ContextEngine {
       parts.push('Verification Status: Not run');
     }
 
-    // 3. Working Set Files
+    // 3. Working Set Files & Recent Edits
     parts.push('\n### Working Set Files');
     if (this.taskState.relevantFiles && this.taskState.relevantFiles.length > 0) {
       this.taskState.relevantFiles.forEach(file => parts.push(`- ${file}`));
     } else {
       parts.push('- None');
+    }
+    if (this.taskState.recentEdits && this.taskState.recentEdits.length > 0) {
+      parts.push('Recent Edits:');
+      this.taskState.recentEdits.forEach(file => parts.push(`- edited: ${file}`));
     }
 
     // 4. Key Decisions & Rejected Approaches
@@ -862,16 +1004,44 @@ export class ContextEngine {
    */
   compact(
     messages: ChatMessage[],
-    options?: { keepRecentMessages?: number; synthesizedFindings?: string }
+    options?: {
+      keepRecentMessages?: number;
+      synthesizedFindings?: string;
+      toolOverhead?: number;
+      activeGoal?: string;
+      preserveRecentEdits?: boolean;
+    }
   ): ChatMessage[] {
+    if (!messages || messages.length === 0) return messages;
     const keepRecent = options?.keepRecentMessages ?? 8;
     const synthesizedFindings = options?.synthesizedFindings;
+    const preserveRecentEdits = options?.preserveRecentEdits ?? true;
 
-    const budget = this.getAvailableContextBudget();
+    if (options?.activeGoal) {
+      this.setObjective(options.activeGoal);
+    }
+
+    const budget = this.getAvailableContextBudget(options?.toolOverhead ?? 2500);
     this.stats.budgetTokens = budget;
 
     // Step 0: Tier 1 Stale tool output pruning
     this.pruneStaleToolOutputs(messages);
+
+    // Track recent edits automatically before folding so they survive in <context_checkpoint>
+    if (preserveRecentEdits) {
+      for (const m of messages) {
+        if (m.role === 'tool' && m.content) {
+          const editMatch = /^(?:✓\s+)?Successfully\s+(?:updated|wrote(?:\s+\d+\s+characters\s+to)?)\s+([^\s\n]+)/i.exec(m.content.trim());
+          if (editMatch) {
+            const norm = this.normalizePath(editMatch[1]);
+            if (!this.taskState.recentEdits) this.taskState.recentEdits = [];
+            if (!this.taskState.recentEdits.includes(norm)) {
+              this.taskState.recentEdits.push(norm);
+            }
+          }
+        }
+      }
+    }
 
     const totalTokens = this.estimateMessagesTokens(messages);
     this.stats.totalTokensEstimated = totalTokens;
@@ -986,14 +1156,45 @@ export class ContextEngine {
     }
 
     // Step 4: Emergency ceiling guard
-    // If messages are still exceeding budget (e.g. short conversation but massive single turn),
-    // clamp all non-system message contents to fit safely within budget.
+    // If messages are still exceeding budget (e.g. short conversation or massive single turn),
+    // iteratively clamp non-system messages (preserving initial goal lead) until total fits <= budget.
     currentTokens = this.estimateMessagesTokens(compacted);
     if (currentTokens > budget) {
       const perMsgCap = Math.max(400, Math.floor((budget * 2) / Math.max(1, compacted.length)));
       for (let i = 1; i < compacted.length; i++) {
         if (compacted[i].content && compacted[i].content.length > perMsgCap) {
           compacted[i].content = this.compactToolOutput(compacted[i].content, perMsgCap);
+        }
+      }
+
+      // Second hard-convergence pass: if compactToolOutput headers kept us over budget,
+      // trim longest non-system messages (starting from oldest non-goal messages) cleanly.
+      currentTokens = this.estimateMessagesTokens(compacted);
+      if (currentTokens > budget) {
+        const marker = ' [... truncated for budget]';
+        const candidates = compacted
+          .map((m, idx) => ({ m, idx }))
+          .filter(({ idx, m }) => idx > 0 && m.role !== 'system' && m.content.length > marker.length + 16)
+          .sort((a, b) => {
+            // Preserve the initial user goal longer than bulky middle tool outputs
+            const aGoal = a.idx === 1 && a.m.role === 'user' ? 1 : 0;
+            const bGoal = b.idx === 1 && b.m.role === 'user' ? 1 : 0;
+            if (aGoal !== bGoal) return aGoal - bGoal;
+            return b.m.content.length - a.m.content.length;
+          });
+
+        for (const { m } of candidates) {
+          currentTokens = this.estimateMessagesTokens(compacted);
+          if (currentTokens <= budget) break;
+          const excessTokens = currentTokens - budget;
+          const minKeep = Math.min(m.content.length, 60);
+          const charsToCut = Math.min(m.content.length - minKeep, Math.max(64, Math.ceil(excessTokens * 3.0)));
+          if (charsToCut <= 0) continue;
+          const keepLen = Math.max(0, m.content.length - charsToCut - marker.length);
+          const before = this.estimateTokens(m.content);
+          m.content = m.content.slice(0, keepLen).trimEnd() + marker;
+          const saved = before - this.estimateTokens(m.content);
+          if (saved > 0) this.stats.tokensSavedByCompression += saved;
         }
       }
     }

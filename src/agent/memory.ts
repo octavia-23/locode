@@ -1,6 +1,403 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
 import { ChatMessage } from '../types.js';
+
+export const PROJECT_INSTRUCTION_FILES = ['LOCODE.md', 'AGENTS.md', 'CLAUDE.md', '.locoderules'] as const;
+export const EDITABLE_INSTRUCTION_FILES = ['LOCODE.md', 'AGENTS.md'] as const;
+export type EditableInstructionFile = (typeof EDITABLE_INSTRUCTION_FILES)[number];
+
+export interface InstructionFileInfo {
+  filename: string;
+  path: string;
+  source: string;
+  scope: 'global' | 'project';
+  content: string;
+  truncated: boolean;
+}
+
+export type ProjectMemoryKind = 'command' | 'convention' | 'note' | 'fact';
+export type ProjectCommandCategory = 'build' | 'test' | 'lint' | 'typecheck' | 'dev';
+
+export interface ProjectMemoryEntry {
+  id: string;
+  kind: ProjectMemoryKind;
+  key: string;
+  value: string;
+  source: 'user' | 'learned' | 'auto';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectMemoryStore {
+  version: number;
+  projectId: string;
+  cwd: string;
+  updatedAt: string;
+  commands: Partial<Record<ProjectCommandCategory, string[]>>;
+  conventions: string[];
+  entries: ProjectMemoryEntry[];
+}
+
+function canonicalProjectPath(cwd: string): string {
+  const resolved = path.resolve(cwd);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+export function computeProjectId(cwd: string): string {
+  return crypto.createHash('sha256').update(canonicalProjectPath(cwd)).digest('hex').slice(0, 16);
+}
+
+function sanitizeSessionId(sessionId: string): string {
+  const cleaned = sessionId.trim().replace(/[^a-zA-Z0-9._-]/g, '_');
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    throw new Error(`Invalid session id: ${sessionId}`);
+  }
+  return cleaned;
+}
+
+function assertContainedInDir(baseDir: string, targetPath: string): string {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(targetPath);
+  const rel = path.relative(resolvedBase, resolvedTarget);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`Path escapes allowed directory: ${targetPath}`);
+  }
+  return resolvedTarget;
+}
+
+/**
+ * Loads project and global instruction files (LOCODE.md, AGENTS.md, CLAUDE.md, .locoderules).
+ * Walks upward from `cwd`, preserves both LOCODE.md and AGENTS.md when present at the same
+ * directory level (unless `firstMatchOnly: true`), deduplicates identical files, and enforces
+ * character budgets so huge rule files never crowd out small-model context.
+ */
+export async function loadInstructionFiles(
+  cwd: string,
+  options?: {
+    includeGlobal?: boolean;
+    globalDirs?: string[];
+    firstMatchOnly?: boolean;
+    maxDepth?: number;
+    maxCharsPerFile?: number;
+    maxTotalChars?: number;
+  }
+): Promise<InstructionFileInfo[]> {
+  const includeGlobal = options?.includeGlobal ?? true;
+  const firstMatchOnly = options?.firstMatchOnly ?? false;
+  const maxDepth = options?.maxDepth ?? 16;
+  const maxCharsPerFile = options?.maxCharsPerFile ?? 8000;
+  const maxTotalChars = options?.maxTotalChars ?? 16000;
+
+  const loaded: InstructionFileInfo[] = [];
+  const seenFiles = new Set<string>();
+  let usedChars = 0;
+
+  const tryLoad = async (fullPath: string, filename: string, source: string, scope: 'global' | 'project'): Promise<boolean> => {
+    if (usedChars >= maxTotalChars) return false;
+    try {
+      const real = await fs.realpath(fullPath);
+      const dedupeKey = process.platform === 'win32' ? real.toLowerCase() : real;
+      if (seenFiles.has(dedupeKey)) return false;
+
+      const raw = await fs.readFile(fullPath, 'utf8');
+      const trimmed = raw.trim();
+      if (!trimmed) return false;
+
+      seenFiles.add(dedupeKey);
+      const remaining = Math.max(0, maxTotalChars - usedChars);
+      const limit = Math.min(maxCharsPerFile, remaining);
+      let content = trimmed;
+      let truncated = false;
+      if (content.length > limit) {
+        if (limit < 64) return false;
+        content = content.slice(0, limit - 48).trimEnd() + '\n... [instruction file truncated for budget]';
+        truncated = true;
+      }
+
+      loaded.push({ filename, path: fullPath, source, scope, content, truncated });
+      usedChars += content.length;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  if (includeGlobal) {
+    const globalDirs = options?.globalDirs ?? [
+      path.join(os.homedir(), '.locode'),
+      path.join(os.homedir(), '.config', 'opencode')
+    ];
+    for (const gDir of globalDirs) {
+      for (const filename of PROJECT_INSTRUCTION_FILES) {
+        const fullPath = path.join(gDir, filename);
+        const found = await tryLoad(fullPath, filename, `Global (${fullPath})`, 'global');
+        if (found && firstMatchOnly) break;
+      }
+    }
+  }
+
+  const visitedDirs = new Set<string>();
+  let currentDir = path.resolve(cwd);
+  let depth = 0;
+
+  while (currentDir && depth <= maxDepth) {
+    const normDir = process.platform === 'win32' ? currentDir.toLowerCase() : currentDir;
+    if (visitedDirs.has(normDir)) break;
+    visitedDirs.add(normDir);
+
+    for (const filename of PROJECT_INSTRUCTION_FILES) {
+      const fullPath = path.join(currentDir, filename);
+      const rel = path.relative(cwd, fullPath) || filename;
+      const found = await tryLoad(fullPath, filename, rel, 'project');
+      if (found && firstMatchOnly) break;
+    }
+
+    const parentDir = path.dirname(currentDir);
+    if (parentDir === currentDir) break;
+    currentDir = parentDir;
+    depth++;
+  }
+
+  return loaded;
+}
+
+/**
+ * Safely writes a user-editable project instruction file (LOCODE.md or AGENTS.md) inside `cwd`.
+ */
+export async function saveInstructionFile(
+  cwd: string,
+  filename: EditableInstructionFile,
+  content: string
+): Promise<string> {
+  if (!(EDITABLE_INSTRUCTION_FILES as readonly string[]).includes(filename)) {
+    throw new Error(`Unsupported instruction file: ${filename}`);
+  }
+  const target = assertContainedInDir(cwd, path.join(cwd, filename));
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await fs.writeFile(target, content, 'utf8');
+  return target;
+}
+
+/**
+ * Safely deletes a user-editable project instruction file (LOCODE.md or AGENTS.md) inside `cwd`.
+ */
+export async function deleteInstructionFile(
+  cwd: string,
+  filename: EditableInstructionFile
+): Promise<boolean> {
+  if (!(EDITABLE_INSTRUCTION_FILES as readonly string[]).includes(filename)) {
+    throw new Error(`Unsupported instruction file: ${filename}`);
+  }
+  const target = assertContainedInDir(cwd, path.join(cwd, filename));
+  try {
+    await fs.unlink(target);
+    return true;
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+/**
+ * Project-isolated persistent memory for learned build/test commands, conventions, and user notes.
+ * Guarantees strict project isolation via canonical cwd + SHA-256 projectId validation.
+ */
+export class ProjectMemory {
+  private readonly cwd: string;
+  private readonly projectId: string;
+  private readonly memoryFile: string;
+
+  constructor(cwd: string, options?: { storageDir?: string }) {
+    this.cwd = path.resolve(cwd);
+    this.projectId = computeProjectId(this.cwd);
+    if (options?.storageDir) {
+      const projectsDir = path.join(path.resolve(options.storageDir), 'projects');
+      this.memoryFile = assertContainedInDir(projectsDir, path.join(projectsDir, `${this.projectId}.json`));
+    } else {
+      const locodeDir = path.join(this.cwd, '.locode');
+      this.memoryFile = assertContainedInDir(locodeDir, path.join(locodeDir, 'project-memory.json'));
+    }
+  }
+
+  getProjectId(): string {
+    return this.projectId;
+  }
+
+  getMemoryFilePath(): string {
+    return this.memoryFile;
+  }
+
+  private emptyStore(): ProjectMemoryStore {
+    return {
+      version: 1,
+      projectId: this.projectId,
+      cwd: this.cwd,
+      updatedAt: new Date().toISOString(),
+      commands: {},
+      conventions: [],
+      entries: []
+    };
+  }
+
+  async load(): Promise<ProjectMemoryStore> {
+    try {
+      const raw = await fs.readFile(this.memoryFile, 'utf8');
+      const parsed = JSON.parse(raw) as ProjectMemoryStore;
+      if (!parsed || typeof parsed !== 'object') return this.emptyStore();
+
+      // Strict project-isolation guard: refuse to load memory belonging to a different project
+      if (parsed.projectId && parsed.projectId !== this.projectId) {
+        return this.emptyStore();
+      }
+      if (parsed.cwd && canonicalProjectPath(parsed.cwd) !== canonicalProjectPath(this.cwd)) {
+        return this.emptyStore();
+      }
+
+      return {
+        version: 1,
+        projectId: this.projectId,
+        cwd: this.cwd,
+        updatedAt: parsed.updatedAt || new Date().toISOString(),
+        commands: parsed.commands && typeof parsed.commands === 'object' ? parsed.commands : {},
+        conventions: Array.isArray(parsed.conventions) ? parsed.conventions.filter(c => typeof c === 'string') : [],
+        entries: Array.isArray(parsed.entries) ? parsed.entries : []
+      };
+    } catch {
+      return this.emptyStore();
+    }
+  }
+
+  private async write(store: ProjectMemoryStore): Promise<void> {
+    store.projectId = this.projectId;
+    store.cwd = this.cwd;
+    store.updatedAt = new Date().toISOString();
+    // Re-derive commands & conventions from entries so CRUD stays consistent
+    const commands: Partial<Record<ProjectCommandCategory, string[]>> = {};
+    const conventions: string[] = [];
+    for (const entry of store.entries) {
+      if (entry.kind === 'command') {
+        const cat = entry.key as ProjectCommandCategory;
+        const list = commands[cat] || (commands[cat] = []);
+        if (!list.includes(entry.value)) list.push(entry.value);
+      } else if (entry.kind === 'convention') {
+        if (!conventions.includes(entry.value)) conventions.push(entry.value);
+      }
+    }
+    store.commands = commands;
+    store.conventions = conventions;
+
+    await fs.mkdir(path.dirname(this.memoryFile), { recursive: true });
+    await fs.writeFile(this.memoryFile, JSON.stringify(store, null, 2), 'utf8');
+  }
+
+  async saveEntry(input: {
+    id?: string;
+    kind: ProjectMemoryKind;
+    key: string;
+    value: string;
+    source?: 'user' | 'learned' | 'auto';
+  }): Promise<ProjectMemoryEntry> {
+    const key = input.key.trim();
+    const value = input.value.trim();
+    if (!key || !value) {
+      throw new Error('Project memory entry requires non-empty key and value.');
+    }
+    const store = await this.load();
+    const now = new Date().toISOString();
+
+    const existing = store.entries.find(e =>
+      (input.id && e.id === input.id) ||
+      (e.kind === input.kind && e.key === key && (input.kind !== 'convention' && input.kind !== 'command' || e.value === value))
+    );
+
+    if (existing) {
+      existing.value = value;
+      existing.source = input.source ?? existing.source;
+      existing.updatedAt = now;
+      await this.write(store);
+      return existing;
+    }
+
+    const entry: ProjectMemoryEntry = {
+      id: input.id || `mem_${crypto.randomBytes(6).toString('hex')}`,
+      kind: input.kind,
+      key,
+      value,
+      source: input.source ?? 'user',
+      createdAt: now,
+      updatedAt: now
+    };
+    store.entries.push(entry);
+    await this.write(store);
+    return entry;
+  }
+
+  async deleteEntry(idOrKey: string): Promise<boolean> {
+    const store = await this.load();
+    const query = idOrKey.trim();
+    const before = store.entries.length;
+    store.entries = store.entries.filter(e => e.id !== query && e.key !== query);
+    if (store.entries.length === before) return false;
+    await this.write(store);
+    return true;
+  }
+
+  async recordCommand(
+    category: ProjectCommandCategory,
+    command: string,
+    source: 'user' | 'learned' | 'auto' = 'learned'
+  ): Promise<ProjectMemoryEntry> {
+    return this.saveEntry({ kind: 'command', key: category, value: command, source });
+  }
+
+  async addConvention(
+    convention: string,
+    source: 'user' | 'learned' | 'auto' = 'user'
+  ): Promise<ProjectMemoryEntry> {
+    const key = crypto.createHash('sha1').update(convention.trim().toLowerCase()).digest('hex').slice(0, 10);
+    return this.saveEntry({ kind: 'convention', key: `conv_${key}`, value: convention, source });
+  }
+
+  async clear(options?: { keepUserEntries?: boolean }): Promise<void> {
+    if (options?.keepUserEntries) {
+      const store = await this.load();
+      store.entries = store.entries.filter(e => e.source === 'user');
+      await this.write(store);
+      return;
+    }
+    try {
+      await fs.unlink(this.memoryFile);
+    } catch (err: any) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+  }
+
+  async formatForPrompt(maxChars: number = 800): Promise<string> {
+    const store = await this.load();
+    if (store.entries.length === 0) return '';
+
+    const lines: string[] = ['## Project Memory:'];
+    for (const [cat, cmds] of Object.entries(store.commands)) {
+      if (cmds && cmds.length > 0) {
+        lines.push(`- ${cat}: ${cmds.join(' | ')}`);
+      }
+    }
+    for (const conv of store.conventions) {
+      lines.push(`- convention: ${conv}`);
+    }
+    for (const entry of store.entries) {
+      if (entry.kind === 'note' || entry.kind === 'fact') {
+        lines.push(`- ${entry.key}: ${entry.value}`);
+      }
+    }
+
+    const joined = lines.join('\n');
+    if (joined.length <= maxChars) return joined;
+    return joined.slice(0, Math.max(40, maxChars - 30)).trimEnd() + '\n... [memory truncated]';
+  }
+}
 
 export interface SessionMetadata {
   id: string;
@@ -72,7 +469,8 @@ export class SessionMemory {
   }
 
   private getSessionFilePath(sessionId: string): string {
-    return path.join(this.sessionsDir, `${sessionId}.json`);
+    const safeId = sanitizeSessionId(sessionId);
+    return assertContainedInDir(this.sessionsDir, path.join(this.sessionsDir, `${safeId}.json`));
   }
 
   async hasPreviousSession(): Promise<boolean> {

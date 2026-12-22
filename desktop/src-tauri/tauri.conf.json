@@ -26,7 +26,29 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "publisher": "Akshat Yadav",
+    "category": "DeveloperTool",
+    "license": "MIT",
+    "licenseFile": "../../LICENSE",
+    "shortDescription": "Local-first AI coding assistant",
+    "longDescription": "Local-first desktop coding workspace powered by local GGUF models (llama.cpp), Ollama, and optional cloud providers.",
     "resources": ["agent/"],
-    "icon": ["icons/icon.ico"]
+    "icon": ["icons/icon.ico", "icons/icon.png"],
+    "windows": {
+      "allowDowngrades": false,
+      "bundleVCRuntime": true,
+      "webviewInstallMode": {
+        "type": "embedBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "displayLanguageSelector": false,
+        "compression": "lzma",
+        "startMenuFolder": "Locode"
+      }
+    }
   }
 }

@@ -6,12 +6,14 @@ import {
   Cpu,
   Download,
   FilePlus2,
+  FolderSearch,
   HardDrive,
   ImagePlus,
   Monitor,
   Square,
   X,
 } from 'lucide-react'
+import { discoveryApi } from './bridge'
 import './library.css'
 
 export type QuantFit = 'gpu' | 'tight' | 'ram' | 'heavy'
@@ -39,6 +41,21 @@ type Model = {
   path: string
   installed: boolean
   partial: number
+  license?: string
+  tools?: boolean
+}
+
+type DiscoveredItem = {
+  path: string
+  fileName: string
+  source: string
+  totalSize: number
+  architecture?: string
+  name?: string
+  contextLength?: number
+  isDuplicateOf?: string
+  missingShards?: string[]
+  fit?: QuantFit
 }
 
 export type LibraryData = {
@@ -128,6 +145,14 @@ const EMBLEMS: Record<string, string> = {
   'qwen4-35b-a3b': 'Q',
 }
 
+const SOURCE_LABELS: Record<string, string> = {
+  locode: 'Locode',
+  lmstudio: 'LM Studio',
+  huggingface: 'Hugging Face',
+  ollama: 'Ollama',
+  custom: 'Custom',
+}
+
 export function Library({
   library,
   state,
@@ -139,6 +164,13 @@ export function Library({
   providers,
 }: Props) {
   const [chosenQuants, setChosenQuants] = useState<Record<string, string>>({})
+  const [scanning, setScanning] = useState(false)
+  const [scanError, setScanError] = useState('')
+  const [discovered, setDiscovered] = useState<{
+    models: DiscoveredItem[]
+    skippedCount: number
+    ollamaCount: number
+  } | null>(null)
   const pc = library?.hardware
   const loading = state.loading
   const loaded = loading ? undefined : state.path
@@ -167,6 +199,24 @@ export function Library({
       filters: [{ name: 'Vision projector (GGUF)', extensions: ['gguf'] }],
     })
     if (path) onMmprojChange(loaded, path)
+  }
+
+  async function scanLocalModels() {
+    if (scanning) return
+    setScanning(true)
+    setScanError('')
+    try {
+      const res = await discoveryApi.scan()
+      setDiscovered({
+        models: Array.isArray(res?.models) ? res.models : [],
+        skippedCount: Array.isArray(res?.skipped) ? res.skipped.length : 0,
+        ollamaCount: Array.isArray(res?.ollamaHints) ? res.ollamaHints.length : 0,
+      })
+    } catch (err) {
+      setScanError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setScanning(false)
+    }
   }
 
   return (
@@ -216,11 +266,77 @@ export function Library({
       </div>
       <div className="groupTitle">
         Local models
-        <button onClick={browse} disabled={loading}>
-          <FilePlus2 />
-          Open GGUF
-        </button>
+        <div className="groupActions">
+          <button type="button" onClick={() => void scanLocalModels()} disabled={loading || scanning}>
+            <FolderSearch />
+            {scanning ? 'Scanning…' : 'Scan local'}
+          </button>
+          <button onClick={browse} disabled={loading}>
+            <FilePlus2 />
+            Open GGUF
+          </button>
+        </div>
       </div>
+      {scanError && <div className="localError">{scanError}</div>}
+      {discovered && (
+        <div className="discoveredBox">
+          <div className="discoveredHead">
+            <span>
+              Found {discovered.models.length} local model{discovered.models.length === 1 ? '' : 's'}
+              {discovered.skippedCount ? ` · ${discovered.skippedCount} skipped` : ''}
+              {discovered.ollamaCount ? ` · ${discovered.ollamaCount} Ollama manifest${discovered.ollamaCount === 1 ? '' : 's'}` : ''}
+            </span>
+            <button type="button" title="Dismiss scan results" onClick={() => setDiscovered(null)}>
+              <X />
+            </button>
+          </div>
+          {discovered.models.length > 0 ? (
+            discovered.models.map((d) => {
+              const isReady = loaded === d.path
+              const missing = Boolean(d.missingShards && d.missingShards.length > 0)
+              return (
+                <div className="entry discoveredEntry" key={d.path}>
+                  <HardDrive className="discIcon" />
+                  <div className="entryMeta">
+                    <strong title={d.path}>
+                      {d.name || d.fileName}
+                      <span className="modelTag">{SOURCE_LABELS[d.source] || d.source}</span>
+                      {d.isDuplicateOf && <span className="modelTag">Duplicate</span>}
+                    </strong>
+                    <small>
+                      {d.architecture ? `${d.architecture} · ` : ''}
+                      {gbBytes(d.totalSize)}
+                      {d.fit ? ' · ' : ''}
+                      {d.fit && <span className={'fit ' + d.fit}>{FIT_LABELS[d.fit]}</span>}
+                      {missing ? ` · Missing ${d.missingShards!.length} shard(s)` : ''}
+                    </small>
+                  </div>
+                  <div className="entryActions">
+                    {isReady ? (
+                      <span className="ready">
+                        <Check />
+                        Ready
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={loading || missing}
+                        onClick={() => command({ type: 'load', path: d.path, context: contextPref })}
+                      >
+                        Load
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )
+            })
+          ) : (
+            <p className="discoveredEmpty">
+              No compatible GGUF models found in Locode, LM Studio, or Hugging Face caches.
+            </p>
+          )}
+        </div>
+      )}
       <div className="modelList">
         {file && !isCatalogPath(file) && (
           <div className="entry">
@@ -286,6 +402,8 @@ export function Library({
                   {quants.length === 1 && activeQuant ? ` · ${activeQuant.label}` : ''}
                   {` · ${gbBytes(size)}`}
                   {partsCount > 1 ? ` · ${partsCount} parts` : ''}
+                  {m.license ? ` · ${m.license}` : ''}
+                  {m.tools ? ' · Tools' : ''}
                   {fit ? ` · ` : ''}
                   {fit && <span className={'fit ' + fit}>{FIT_LABELS[fit]}</span>}
                 </small>

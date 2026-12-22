@@ -26,6 +26,69 @@ export interface RuntimeStatus {
   flagSupport?: BinaryFlagSupport;
 }
 
+const BLOCKED_EXTRA_VALUE_FLAGS = new Set([
+  '--host',
+  '--port',
+  '--alias',
+  '--log-file',
+  '-m',
+  '--model',
+  '--model-url',
+  '--hf-repo',
+  '--hf-file',
+  '--api-key',
+  '--api-key-file',
+  '--ssl-key-file',
+  '--ssl-cert-file',
+  '--path',
+  '--webui-config',
+  '--webui-config-file'
+]);
+
+const BLOCKED_EXTRA_BOOL_FLAGS = new Set([
+  '--webui',
+  '--no-webui',
+  '--webui-mcp-proxy',
+  '--offline',
+  '--no-offline'
+]);
+
+/**
+ * Strips dangerous flag overrides (host/port/webui/offline/log-file/alias/model/etc.)
+ * from user-supplied llama-server extraArgs so safe defaults cannot be overridden.
+ */
+export function sanitizeExtraArgs(extraArgs?: string[]): { args: string[]; stripped: string[] } {
+  if (!extraArgs || extraArgs.length === 0) {
+    return { args: [], stripped: [] };
+  }
+
+  const args: string[] = [];
+  const stripped: string[] = [];
+
+  for (let i = 0; i < extraArgs.length; i++) {
+    const token = extraArgs[i];
+    const eqIdx = token.indexOf('=');
+    const flag = (eqIdx !== -1 ? token.slice(0, eqIdx) : token).toLowerCase();
+
+    if (BLOCKED_EXTRA_VALUE_FLAGS.has(flag)) {
+      stripped.push(token);
+      if (eqIdx === -1 && i + 1 < extraArgs.length && !extraArgs[i + 1].startsWith('-')) {
+        stripped.push(extraArgs[++i]);
+      }
+      continue;
+    }
+
+    if (BLOCKED_EXTRA_BOOL_FLAGS.has(flag)) {
+      stripped.push(token);
+      continue;
+    }
+
+    args.push(token);
+  }
+
+  return { args, stripped };
+}
+
 export class LlamaCppRuntime {
   private config: LlamaRuntimeConfig;
   private process: ChildProcess | null = null;
@@ -185,7 +248,8 @@ export class LlamaCppRuntime {
       const kvArgs: string[] = [];
       if (cacheTypeK && cacheTypeK !== 'f16') kvArgs.push('--cache-type-k', cacheTypeK);
       if (cacheTypeV && cacheTypeV !== 'f16') kvArgs.push('--cache-type-v', cacheTypeV);
-      if (kvArgs.length > 0 && !extraArgs?.some(a => a === '-fa' || a === '--flash-attn')) {
+      const safeExtra = sanitizeExtraArgs(extraArgs).args;
+      if (kvArgs.length > 0 && !safeExtra.some(a => a === '-fa' || a === '--flash-attn')) {
         kvArgs.push('-fa', 'on');
       }
       return ['-m', modelPath, '--alias', modelAlias, '--host', host, '--port', String(port),
@@ -197,7 +261,7 @@ export class LlamaCppRuntime {
         ...(cpu
           ? ['--device', 'none', '-ngl', '0']
           : ['--device', this.config.device!, ...(typeof nGpuLayers === 'number' && nGpuLayers >= 0 ? ['-ngl', String(nGpuLayers)] : [])]),
-        ...(extraArgs && extraArgs.length > 0 ? extraArgs : [])];
+        ...safeExtra];
     }
     const args: string[] = [
       '-m', this.config.modelPath,

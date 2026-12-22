@@ -1,0 +1,385 @@
+.startWrap {
+  flex: 1;
+  overflow: auto;
+  display: flex;
+  padding: 16px 0 7vh;
+}
+.start {
+  width: min(668px, 91%);
+  margin: auto;
+  text-align: center;
+}
+.start .landscape {
+  width: min(340px, 62%);
+}
+.start h1 {
+  margin: 16px 0 9px;
+  font-size: clamp(34px, 3.6vw, 44px);
+}
+.start p {
+  color: var(--text-control);
+  line-height: 1.55;
+  margin: 0 0 26px;
+}
+.setupStrip {
+  display: flex;
+  align-items: center;
+  text-align: left;
+  gap: 13px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 17px;
+  padding: 18px;
+  box-shadow: var(--shadow-composer);
+}
+.setupBadge,
+.sample .tile {
+  width: 42px;
+  height: 42px;
+  display: grid;
+  place-items: center;
+  border-radius: 13px;
+  flex: none;
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+}
+.setupBadge svg {
+  width: 21px;
+  height: 21px;
+}
+.setupStrip.loaded {
+  padding: 12px 16px;
+  box-shadow: none;
+  border-radius: 14px;
+}
+.loaded .setupBadge {
+  color: #227252;
+  background: #daf1e4;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+}
+.setupInfo {
+  flex: 1;
+  min-width: 0;
+}
+.setupInfo strong,
+.setupInfo small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.setupInfo small {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.setupInfo progress {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--accent);
+}
+.start strong {
+  font-weight: 600;
+  letter-spacing: -0.25px;
+}
+.start button {
+  font-size: 13px;
+  font-weight: 500;
+}
+.start .primary {
+  padding: 12px 16px;
+  border-radius: 11px;
+}
+.start .primary:hover:enabled {
+  background: var(--accent-hover);
+}
+.setupStrip.loaded button {
+  color: var(--text-control);
+  font-size: 12px;
+}
+.startOptions,
+.startHint {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin: 15px 0;
+  color: var(--text-control);
+}
+.startHint {
+  font-size: 12px;
+  color: var(--muted);
+  gap: 6px;
+}
+.startOptions button {
+  color: var(--text-control);
+}
+.start .openOwn {
+  margin: 22px auto 0;
+  padding: 11px 18px;
+  border: 1px solid var(--line-card);
+  background: var(--surface);
+  border-radius: 11px;
+}
+.start .openOwn:hover {
+  background: var(--hover-soft);
+}
+.start .startError {
+  font-size: 12px;
+  color: var(--accent-ink);
+  max-height: 90px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  margin-top: 8px;
+}
+.samples {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+  margin-top: 14px;
+}
+.samples .sample {
+  text-align: left;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  justify-items: start;
+  gap: 6px;
+  position: relative;
+  border: 1px solid var(--line-card);
+  border-radius: 16px;
+  background: var(--surface);
+  padding: 17px;
+  transition:
+    transform 0.16s,
+    box-shadow 0.16s,
+    border-color 0.16s;
+  min-width: 0;
+}
+.sample:hover:enabled {
+  background: var(--surface);
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-composer);
+  transform: translateY(-2px);
+}
+.sample small {
+  font-size: 11px;
+  color: var(--muted);
+  justify-self: end;
+}
+.sample strong {
+  font-size: 16px;
+  grid-column: 1/-1;
+  margin-top: 12px;
+}
+.sample span:not(.tile) {
+  grid-column: 1/-1;
+  font-size: 12px;
+  color: var(--text-control);
+  font-weight: 400;
+  white-space: normal;
+}
+.sample > svg {
+  position: absolute;
+  right: 15px;
+  top: 78px;
+  width: 15px;
+  color: var(--muted-icon);
+}
+.sample .tile {
+  background: #fff0d5;
+  color: #ad5f13;
+}
+.sample.theme .tile {
+  background: #f1e7ff;
+  color: #7854ac;
+}
+.sample.labels .tile {
+  background: #d9efe7;
+  color: #237660;
+}
+.tile svg {
+  width: 26px;
+  height: 26px;
+  shape-rendering: crispEdges;
+}
+.controls .fast[aria-pressed='true'] {
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+}
+.controls .model {
+  min-width: 0;
+}
+.feed details.patch {
+  background: var(--surface);
+  border: 1px solid var(--line-card);
+  border-radius: 13px;
+  overflow: hidden;
+  color: var(--text);
+}
+.patch summary {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 12px;
+  padding: 10px 13px;
+  background: var(--surface-soft);
+}
+.patch summary span {
+  font-weight: 550;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.patch summary svg {
+  margin: 0;
+  width: 15px;
+  color: var(--muted-icon);
+}
+.patch:not([open]) summary svg:first-child {
+  transform: rotate(-90deg);
+}
+.patch em {
+  margin-left: auto;
+  color: var(--text-control);
+  font-style: normal;
+  white-space: nowrap;
+}
+.patch b {
+  font-weight: 550;
+}
+.patch {
+  --green: #13774c;
+  --red: #b53b32;
+}
+:root[data-theme='dark'] .patch {
+  --green: #80dbaa;
+  --red: #ff9286;
+}
+.patch .plus,
+.patch .added b {
+  color: var(--green);
+}
+.patch .minus,
+.patch .removed b {
+  color: var(--red);
+}
+.patchScroll {
+  overflow: auto;
+  max-height: min(36vh, 350px);
+}
+.patchCode {
+  min-width: 100%;
+  width: max-content;
+  padding: 6px 0;
+}
+.patchLine {
+  display: grid;
+  grid-template-columns: 42px 42px 26px 1fr;
+  font:
+    12px/1.9 Consolas,
+    monospace;
+  padding-right: 14px;
+}
+.patchLine span,
+.patchLine b {
+  user-select: none;
+  text-align: right;
+  padding-right: 9px;
+  color: var(--muted);
+  font-style: normal;
+}
+.patchLine span {
+  border-right: 1px solid var(--line);
+}
+.start .openOwn {
+  width: fit-content;
+  justify-content: center;
+}
+.feed .success {
+  color: var(--text-soft);
+  font-weight: 500;
+}
+.feed .success svg {
+  vertical-align: middle;
+  color: var(--live);
+  margin-right: 6px;
+}
+.controls .fast[aria-pressed='false'] {
+  color: var(--text-control);
+}
+.feed .patch code {
+  background: none;
+  font: inherit;
+  white-space: pre;
+  tab-size: 2;
+  padding: 0;
+}
+.patchLine.added {
+  background: color-mix(in srgb, var(--green) 12%, transparent);
+}
+.patchLine.removed {
+  background: color-mix(in srgb, var(--red) 11%, transparent);
+}
+.patchLine mark {
+  color: inherit;
+  border-radius: 3px;
+}
+.added mark {
+  background: color-mix(in srgb, var(--green) 33%, transparent);
+}
+.removed mark {
+  background: color-mix(in srgb, var(--red) 30%, transparent);
+}
+.patchGap {
+  background: var(--surface-soft);
+  color: var(--muted);
+  text-align: center;
+}
+.feed .patch + .approval {
+  padding: 14px 17px;
+  margin-top: -7px;
+}
+.approval details {
+  margin-top: 4px;
+}
+@media (max-height: 720px) {
+  .startWrap {
+    padding: 8px 0 15px;
+  }
+  .start .landscape {
+    width: 230px;
+  }
+  .start h1 {
+    margin-top: 8px;
+  }
+  .start p {
+    margin-bottom: 15px;
+  }
+  .start .openOwn {
+    margin-top: 10px;
+  }
+}
+@media (max-width: 970px) {
+  .samples .sample {
+    padding: 13px;
+  }
+  .sample > svg {
+    display: none;
+  }
+  .sample strong {
+    font-size: 14px;
+  }
+  .controls {
+    flex-wrap: wrap;
+  }
+  .start .primary {
+    padding: 10px;
+  }
+  .setupStrip {
+    padding: 12px;
+    gap: 9px;
+  }
+}

@@ -70,6 +70,9 @@ export type ProviderType =
 export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'on';
 
 export interface AgentContext {
+  fastLocal?: boolean;
+  demoFile?: string;
+  previewEdit?: (tool: string, args: Record<string, unknown>) => Promise<((status: string) => void | Promise<void>) | undefined>;
   sessionDir?: string;
   fileCheckpointsOnly?: boolean;
   onToken?: (token: string) => void;

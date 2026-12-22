@@ -5,6 +5,7 @@ import ignore from 'ignore';
 import { execa } from 'execa';
 import { ToolDefinition } from '../types.js';
 import { resolveSafePath } from './security.js';
+import { isSensitiveFile, redactSensitiveFileContent } from '../utils/secret-redactor.js';
 
 let rgAvailablePromise: Promise<boolean> | null = null;
 
@@ -187,7 +188,9 @@ export async function searchCodeFallback(
       if (isBinaryBuffer(buf)) {
         continue; // Safe binary file skip
       }
-      const content = buf.toString('utf8');
+      const rawContent = buf.toString('utf8');
+      const sensitive = isSensitiveFile(fullPath);
+      const content = sensitive ? redactSensitiveFileContent(fullPath, rawContent) : rawContent;
       const lines = content.split('\n');
 
       for (let idx = 0; idx < lines.length; idx++) {
@@ -253,7 +256,8 @@ export const searchCodeTool: ToolDefinition = {
         return { result: formatNoMatches(patternStr, rawPath) };
       }
 
-      const hasRg = await checkRipgrep();
+      const isSensitiveSingleFile = isSingleFile && isSensitiveFile(searchRoot);
+      const hasRg = isSensitiveSingleFile ? false : await checkRipgrep();
 
       let results: string[] = [];
       let rgRanCleanly = false;
@@ -304,7 +308,10 @@ export const searchCodeTool: ToolDefinition = {
               const match = /^(\d+):(.*)$/.exec(line);
               if (match && currentFile) {
                 const relFile = path.relative(context.cwd, currentFile).replace(/\\/g, '/');
-                const lineText = match[2].trim();
+                const rawLineText = match[2].trim();
+                const lineText = isSensitiveFile(currentFile)
+                  ? redactSensitiveFileContent(currentFile, rawLineText)
+                  : rawLineText;
                 const displayLine = lineText.length > 250 ? lineText.slice(0, 250) + '...' : lineText;
                 results.push(`${relFile}:${match[1]}: ${displayLine}`);
               } else if (!isSingleFile) {

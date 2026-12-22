@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
-import { mkdir, open, readdir, rename, rm, stat, statfs } from 'node:fs/promises'
+import { mkdir, readdir, rename, rm, stat, statfs } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { setTimeout as delay } from 'node:timers/promises'
+import { validateGGUFHeader, type GGUFArchitectureInfo } from './gguf.js'
 
 export type ModelFile = {
   file: string
@@ -336,6 +337,122 @@ export const CONTEXT_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072] as cons
 export const MIN_CONTEXT = 2048
 export const MAX_CONTEXT = 262144
 
+export type OptimizationMode = 'performance' | 'balanced' | 'low-memory' | 'battery-saver'
+export type FlashAttnMode = 'auto' | 'on' | 'off'
+
+export type OptimizationPreset = {
+  id: OptimizationMode
+  label: string
+  description: string
+  batchSize: number
+  ubatchSize: number
+  flashAttn: FlashAttnMode
+  maxAutoContext: number
+  cpuContextCap: number
+  ramHeadroomRatio: number
+  minRamHeadroomMb: number
+  vramHeadroomMb: number
+  maxThreadsRatio: number
+  maxThreadsCap?: number
+  preferQuantizedKv: boolean
+  defaultKv?: KvType
+  gpuOffloadBias: number // fraction of free VRAM budget usable before spilling layers to CPU
+}
+
+export const OPTIMIZATION_PRESETS: Record<OptimizationMode, OptimizationPreset> = {
+  performance: {
+    id: 'performance',
+    label: 'Performance',
+    description: 'Maximizes token speed with full GPU offload, larger batches, and tight OS headroom.',
+    batchSize: 2048,
+    ubatchSize: 512,
+    flashAttn: 'on',
+    maxAutoContext: 65536,
+    cpuContextCap: 8192,
+    ramHeadroomRatio: 0.12,
+    minRamHeadroomMb: 1536,
+    vramHeadroomMb: 512,
+    maxThreadsRatio: 0.75,
+    preferQuantizedKv: false,
+    gpuOffloadBias: 0.94,
+  },
+  balanced: {
+    id: 'balanced',
+    label: 'Balanced',
+    description: 'Reliable speed and memory headroom for everyday coding.',
+    batchSize: 1024,
+    ubatchSize: 256,
+    flashAttn: 'auto',
+    maxAutoContext: 32768,
+    cpuContextCap: 8192,
+    ramHeadroomRatio: 0.15,
+    minRamHeadroomMb: 2048,
+    vramHeadroomMb: 768,
+    maxThreadsRatio: 0.65,
+    preferQuantizedKv: false,
+    gpuOffloadBias: 0.88,
+  },
+  'low-memory': {
+    id: 'low-memory',
+    label: 'Low Memory',
+    description: 'Minimizes VRAM and RAM usage with quantized KV cache and smaller batch buffers.',
+    batchSize: 512,
+    ubatchSize: 128,
+    flashAttn: 'on',
+    maxAutoContext: 8192,
+    cpuContextCap: 4096,
+    ramHeadroomRatio: 0.22,
+    minRamHeadroomMb: 3072,
+    vramHeadroomMb: 1024,
+    maxThreadsRatio: 0.5,
+    preferQuantizedKv: true,
+    defaultKv: 'q4_0',
+    gpuOffloadBias: 0.8,
+  },
+  'battery-saver': {
+    id: 'battery-saver',
+    label: 'Battery Saver',
+    description: 'Reduces power draw, heat, and fan noise with gentler thread and batch limits.',
+    batchSize: 512,
+    ubatchSize: 128,
+    flashAttn: 'on',
+    maxAutoContext: 8192,
+    cpuContextCap: 4096,
+    ramHeadroomRatio: 0.2,
+    minRamHeadroomMb: 2560,
+    vramHeadroomMb: 1024,
+    maxThreadsRatio: 0.4,
+    maxThreadsCap: 4,
+    preferQuantizedKv: true,
+    defaultKv: 'q8_0',
+    gpuOffloadBias: 0.82,
+  },
+}
+
+export const OPTIMIZATION_MODES = Object.values(OPTIMIZATION_PRESETS)
+
+export function resolveOptimizationPreset(mode?: unknown): OptimizationPreset {
+  if (typeof mode === 'string' && Object.prototype.hasOwnProperty.call(OPTIMIZATION_PRESETS, mode)) {
+    return OPTIMIZATION_PRESETS[mode as OptimizationMode]
+  }
+  return OPTIMIZATION_PRESETS.balanced
+}
+
+export function resolveOptimalThreads(
+  logicalCores: number,
+  mode: OptimizationMode = 'balanced',
+  explicitThreads?: number,
+): number {
+  if (typeof explicitThreads === 'number' && Number.isInteger(explicitThreads) && explicitThreads > 0) {
+    return explicitThreads
+  }
+  const cores = Math.max(1, Math.floor(logicalCores || 4))
+  const preset = resolveOptimizationPreset(mode)
+  const scaled = Math.max(1, Math.round(cores * preset.maxThreadsRatio))
+  const capped = preset.maxThreadsCap ? Math.min(scaled, preset.maxThreadsCap) : scaled
+  return Math.max(1, Math.min(cores, capped))
+}
+
 export type EngineConfig = {
   serverPath?: string
   device?: string
@@ -345,9 +462,135 @@ export type EngineConfig = {
   cacheTypeV?: string
   reasoningBudget?: number
   extraArgs?: string
+  optimizationMode?: OptimizationMode
+  batchSize?: number
+  ubatchSize?: number
+  flashAttn?: FlashAttnMode
 }
 
-const VALID_KV_TYPES = new Set(['f16', 'q8_0', 'q4_0', 'q5_1', 'q5_0', 'bf16'])
+const VALID_KV_TYPES = ['f16', 'q8_0', 'q4_0', 'q5_1', 'q5_0', 'bf16'] as const
+export type KvType = (typeof VALID_KV_TYPES)[number]
+const QUANTIZED_KV_TYPES = new Set<KvType>(['q8_0', 'q4_0', 'q5_1', 'q5_0'])
+
+export function isQuantizedKvType(kv?: string): boolean {
+  return Boolean(kv && QUANTIZED_KV_TYPES.has(kv as KvType))
+}
+
+export function kvBytesPerElement(kv?: string): number {
+  switch (kv) {
+    case 'q8_0':
+      return 34 / 32 // 1.0625 bytes/elem
+    case 'q5_1':
+      return 24 / 32 // 0.75 bytes/elem
+    case 'q5_0':
+      return 22 / 32 // 0.6875 bytes/elem
+    case 'q4_0':
+      return 18 / 32 // 0.5625 bytes/elem
+    case 'f32':
+      return 4
+    case 'bf16':
+    case 'f16':
+    default:
+      return 2
+  }
+}
+
+export function resolveFlashAttnCompatibility(params: {
+  backend: string
+  cacheTypeK?: string
+  cacheTypeV?: string
+  requested?: FlashAttnMode
+  arch?: string
+}): { enabled: boolean; forcedForQuantizedKv: boolean; reason: string } {
+  const cpu = params.backend === 'cpu'
+  const quantKv = isQuantizedKvType(params.cacheTypeK) || isQuantizedKvType(params.cacheTypeV)
+  const req = params.requested ?? 'auto'
+  if (quantKv) {
+    return {
+      enabled: true,
+      forcedForQuantizedKv: req === 'off',
+      reason:
+        req === 'off'
+          ? 'Flash attention forced on because quantized KV cache requires it.'
+          : 'Enabled for quantized KV cache.',
+    }
+  }
+  if (req === 'on') {
+    return { enabled: true, forcedForQuantizedKv: false, reason: 'Enabled by preset/user.' }
+  }
+  if (req === 'off') {
+    return { enabled: false, forcedForQuantizedKv: false, reason: 'Disabled by user.' }
+  }
+  if (cpu) {
+    return {
+      enabled: false,
+      forcedForQuantizedKv: false,
+      reason: 'Auto-disabled on CPU with unquantized f16 KV cache for broader compatibility.',
+    }
+  }
+  return { enabled: true, forcedForQuantizedKv: false, reason: 'Enabled on GPU for lower memory and faster prefill.' }
+}
+
+const BLOCKED_VALUE_FLAGS = new Set([
+  '--host',
+  '--port',
+  '--api-key',
+  '--api-key-file',
+  '--ssl-key-file',
+  '--ssl-cert-file',
+  '--cors-allow-origins',
+  '--webui-config',
+  '--webui-config-file',
+  '--log-file',
+  '--path',
+  '--model',
+  '-m',
+  '--alias',
+  '-a',
+  '--mmproj',
+  '--model-url',
+  '--hf-repo',
+  '--hf-file',
+])
+
+const BLOCKED_BOOL_FLAGS = new Set([
+  '--webui',
+  '--no-offline',
+  '--webui-mcp-proxy',
+])
+
+function flagNameOf(token: string): string {
+  const eq = token.indexOf('=')
+  return (eq >= 0 ? token.slice(0, eq) : token).toLowerCase()
+}
+
+export function stripBlockedExtraArgs(args: string[]): { allowed: string[]; blocked: string[] } {
+  const allowed: string[] = []
+  const blocked: string[] = []
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i]
+    const flag = flagNameOf(token)
+    const hasInlineValue = token.includes('=')
+    if (BLOCKED_VALUE_FLAGS.has(flag)) {
+      blocked.push(flag)
+      if (!hasInlineValue && i + 1 < args.length && !args[i + 1].startsWith('-')) {
+        i++
+      }
+      continue
+    }
+    if (BLOCKED_BOOL_FLAGS.has(flag)) {
+      blocked.push(flag)
+      continue
+    }
+    allowed.push(token)
+  }
+  return { allowed, blocked }
+}
+
+export function findBlockedExtraArgs(rawOrArgs?: string | string[]): string[] {
+  const args = typeof rawOrArgs === 'string' ? parseExtraArgs(rawOrArgs) : (rawOrArgs ?? [])
+  return stripBlockedExtraArgs(args).blocked
+}
 
 export function parseExtraArgs(raw?: string): string[] {
   if (!raw || !raw.trim()) return []
@@ -366,10 +609,15 @@ export function normalizeEngineConfig(raw?: EngineConfig): {
   device?: string
   nGpuLayers?: number
   threads?: number
-  cacheTypeK?: string
-  cacheTypeV?: string
+  cacheTypeK?: KvType
+  cacheTypeV?: KvType
   reasoningBudget: number
   extraArgs: string[]
+  blockedExtraArgs: string[]
+  optimizationMode?: OptimizationMode
+  batchSize?: number
+  ubatchSize?: number
+  flashAttn?: FlashAttnMode
   key: string
 } {
   const serverPath = raw?.serverPath?.trim() || undefined
@@ -382,15 +630,38 @@ export function normalizeEngineConfig(raw?: EngineConfig): {
     typeof raw?.threads === 'number' && Number.isInteger(raw.threads) && raw.threads > 0
       ? raw.threads
       : undefined
-  const cacheTypeK = raw?.cacheTypeK && VALID_KV_TYPES.has(raw.cacheTypeK) ? raw.cacheTypeK : undefined
-  const cacheTypeV = raw?.cacheTypeV && VALID_KV_TYPES.has(raw.cacheTypeV) ? raw.cacheTypeV : undefined
+  const cacheTypeK = VALID_KV_TYPES.find((type) => type === raw?.cacheTypeK)
+  const cacheTypeV = VALID_KV_TYPES.find((type) => type === raw?.cacheTypeV)
   const reasoningBudget =
     typeof raw?.reasoningBudget === 'number' &&
     Number.isInteger(raw.reasoningBudget) &&
     raw.reasoningBudget >= -1
       ? raw.reasoningBudget
       : 4096
-  const extraArgs = parseExtraArgs(raw?.extraArgs)
+  const optimizationMode =
+    raw?.optimizationMode &&
+    Object.prototype.hasOwnProperty.call(OPTIMIZATION_PRESETS, raw.optimizationMode)
+      ? raw.optimizationMode
+      : undefined
+  const batchSize =
+    typeof raw?.batchSize === 'number' &&
+    Number.isInteger(raw.batchSize) &&
+    raw.batchSize >= 32 &&
+    raw.batchSize <= 16384
+      ? raw.batchSize
+      : undefined
+  const ubatchSize =
+    typeof raw?.ubatchSize === 'number' &&
+    Number.isInteger(raw.ubatchSize) &&
+    raw.ubatchSize >= 16 &&
+    raw.ubatchSize <= (batchSize ?? 16384)
+      ? raw.ubatchSize
+      : undefined
+  const flashAttn: FlashAttnMode | undefined =
+    raw?.flashAttn === 'auto' || raw?.flashAttn === 'on' || raw?.flashAttn === 'off'
+      ? raw.flashAttn
+      : undefined
+  const { allowed: extraArgs, blocked: blockedExtraArgs } = stripBlockedExtraArgs(parseExtraArgs(raw?.extraArgs))
   const key = JSON.stringify({
     serverPath,
     device,
@@ -400,8 +671,27 @@ export function normalizeEngineConfig(raw?: EngineConfig): {
     cacheTypeV,
     reasoningBudget,
     extraArgs,
+    ...(optimizationMode ? { optimizationMode } : {}),
+    ...(batchSize !== undefined ? { batchSize } : {}),
+    ...(ubatchSize !== undefined ? { ubatchSize } : {}),
+    ...(flashAttn ? { flashAttn } : {}),
   })
-  return { serverPath, device, nGpuLayers, threads, cacheTypeK, cacheTypeV, reasoningBudget, extraArgs, key }
+  return {
+    serverPath,
+    device,
+    nGpuLayers,
+    threads,
+    cacheTypeK,
+    cacheTypeV,
+    reasoningBudget,
+    extraArgs,
+    blockedExtraArgs,
+    optimizationMode,
+    batchSize,
+    ubatchSize,
+    flashAttn,
+    key,
+  }
 }
 
 export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'on'
@@ -467,8 +757,8 @@ export function recommendedKvCache(freeDedicatedMb: number, contextSize: number)
 }
 
 export type KvAttempt = {
-  cacheTypeK?: string
-  cacheTypeV?: string
+  cacheTypeK?: KvType
+  cacheTypeV?: KvType
   auto: boolean
 }
 
@@ -478,11 +768,251 @@ export type KvAttempt = {
 //   - Constrained GPUs (<= 8 GiB free) at >= 16K: q8_0 -> q4_0 -> f16
 //   - Spacious GPUs (> 8 GiB free) at >= 64K:    f16 -> q8_0 -> q4_0
 //   - Small contexts (< 16K) or CPU:             default f16 only
+export type MemoryRisk = 'comfortable' | 'tight' | 'high' | 'oom'
+
+export type MemoryEstimateInput = {
+  modelSizeBytes: number
+  contextSize: number
+  cacheTypeK?: KvType
+  cacheTypeV?: KvType
+  batchSize?: number
+  ubatchSize?: number
+  flashAttn?: boolean
+  mmprojSizeBytes?: number
+  nGpuLayers?: number // 0 = CPU only, >= totalLayers or undefined = full GPU offload
+  arch?: Partial<GGUFArchitectureInfo>
+  hardware: {
+    totalRamMb: number
+    availableRamMb: number
+    totalVramMb?: number
+    freeVramMb?: number
+    isUnifiedMemory?: boolean
+  }
+  optimizationMode?: OptimizationMode
+}
+
+export type MemoryEstimate = {
+  weightsMb: number
+  mmprojMb: number
+  kvCacheMb: number
+  computeBufferMb: number
+  gpuWeightsMb: number
+  cpuWeightsMb: number
+  gpuRequiredMb: number
+  cpuRequiredMb: number
+  totalRequiredMb: number
+  vramHeadroomMb: number
+  ramHeadroomMb: number
+  usableVramMb: number
+  usableRamMb: number
+  effectiveLayers: number
+  totalLayers: number
+  recommendedGpuLayers: number
+  fitsGpu: boolean
+  fitsRam: boolean
+  risk: MemoryRisk
+  usedExactMetadata: boolean
+  warnings: string[]
+}
+
+function estimateFallbackLayersAndKv(weightsMb: number, contextSize: number, kBytes: number, vBytes: number) {
+  // Parameter-size heuristic when GGUF header metadata is unavailable (~0.62 MiB/M-params at ~Q4_K_M).
+  const approxBillions = Math.max(0.5, weightsMb / 620)
+  const totalLayers =
+    approxBillions <= 2.5
+      ? 24
+      : approxBillions <= 5.5
+        ? 32
+        : approxBillions <= 10
+          ? 36
+          : approxBillions <= 16
+            ? 40
+            : approxBillions <= 36
+              ? 48
+              : 64
+  // Approximate hidden dim & GQA KV width per layer (most modern 1.7B-35B coding models use GQA 4-8 KV heads * 128 dim).
+  const kvWidth = approxBillions <= 2.5 ? 512 : approxBillions <= 10 ? 1024 : 1024
+  const kvCacheMb = (contextSize * totalLayers * kvWidth * (kBytes + vBytes)) / 1048576
+  const embeddingLength = Math.round(Math.min(8192, Math.max(1536, 1536 + approxBillions * 180)))
+  return { totalLayers, kvCacheMb, embeddingLength }
+}
+
+export function estimateLoadMemory(input: MemoryEstimateInput): MemoryEstimate {
+  const preset = resolveOptimizationPreset(input.optimizationMode)
+  const weightsMb = Math.max(0, Math.round((input.modelSizeBytes / 1048576) * 10) / 10)
+  const mmprojMb = input.mmprojSizeBytes && input.mmprojSizeBytes > 0
+    ? Math.round((input.mmprojSizeBytes / 1048576 + 192) * 10) / 10
+    : 0
+  const contextSize = Math.max(512, Math.floor(input.contextSize || 4096))
+  const batchSize = Math.max(32, Math.floor(input.batchSize ?? preset.batchSize))
+  const ubatchSize = Math.max(16, Math.min(batchSize, Math.floor(input.ubatchSize ?? preset.ubatchSize)))
+  const flashAttn = input.flashAttn ?? (preset.flashAttn !== 'off')
+  const kBytes = kvBytesPerElement(input.cacheTypeK)
+  const vBytes = kvBytesPerElement(input.cacheTypeV)
+
+  const arch = input.arch
+  const hasExactKv = Boolean(
+    arch?.blockCount &&
+      arch.blockCount > 0 &&
+      (arch.attentionHeadCountKv || arch.attentionHeadCount) &&
+      (arch.keyLength || arch.valueLength || (arch.embeddingLength && arch.attentionHeadCount)),
+  )
+
+  let totalLayers: number
+  let kvCacheMb: number
+  let embeddingLength: number
+  if (hasExactKv && arch?.blockCount) {
+    totalLayers = arch.blockCount
+    embeddingLength = arch.embeddingLength ?? 4096
+    const nHead = arch.attentionHeadCount ?? 32
+    const nHeadKv = arch.attentionHeadCountKv ?? nHead
+    const defaultHeadDim = arch.embeddingLength ? Math.max(16, Math.round(arch.embeddingLength / nHead)) : 128
+    const keyDim = arch.keyLength ?? defaultHeadDim
+    const valDim = arch.valueLength ?? keyDim
+    kvCacheMb = (contextSize * totalLayers * nHeadKv * (keyDim * kBytes + valDim * vBytes)) / 1048576
+  } else {
+    const fallback = estimateFallbackLayersAndKv(weightsMb, contextSize, kBytes, vBytes)
+    totalLayers = arch?.blockCount && arch.blockCount > 0 ? arch.blockCount : fallback.totalLayers
+    kvCacheMb = fallback.kvCacheMb
+    embeddingLength = arch?.embeddingLength ?? fallback.embeddingLength
+  }
+  kvCacheMb = Math.max(1, Math.round(kvCacheMb * 10) / 10)
+
+  // Compute buffer scales with batch/ubatch and model width; flash attention removes quadratic scratch memory.
+  const baseCompute = (ubatchSize * embeddingLength * 4 * 4) / 1048576 + (batchSize * embeddingLength * 2) / 1048576
+  const attnScratch = flashAttn
+    ? (ubatchSize * 128) / 1024
+    : (ubatchSize * Math.min(contextSize, 32768) * 2) / 1048576 * 12
+  const computeBufferMb = Math.max(64, Math.round((baseCompute + attnScratch + 128) * 10) / 10)
+
+  // OS & desktop headroom reservations keep the system responsive under load.
+  const totalRamMb = Math.max(0, input.hardware.totalRamMb)
+  const availableRamMb = Math.max(0, input.hardware.availableRamMb)
+  const totalVramMb = Math.max(0, input.hardware.totalVramMb ?? 0)
+  const freeVramMb = Math.max(0, input.hardware.freeVramMb ?? totalVramMb)
+  const isDedicatedGpu = !input.hardware.isUnifiedMemory && totalVramMb > 0
+
+  const ramHeadroomMb = totalRamMb > 0
+    ? Math.round(Math.min(totalRamMb * 0.4, Math.max(preset.minRamHeadroomMb, totalRamMb * preset.ramHeadroomRatio)))
+    : 0
+  const vramHeadroomMb = isDedicatedGpu
+    ? Math.round(Math.min(Math.max(256, totalVramMb * 0.25), preset.vramHeadroomMb))
+    : 0
+
+  const usableRamMb = Math.max(0, Math.min(availableRamMb, totalRamMb - ramHeadroomMb))
+  const usableVramMb = isDedicatedGpu ? Math.max(0, freeVramMb - vramHeadroomMb) : 0
+
+  const requestedLayers = input.nGpuLayers === undefined ? totalLayers : Math.max(0, input.nGpuLayers)
+  const effectiveLayers = Math.min(totalLayers, requestedLayers)
+  const gpuRatio = totalLayers > 0 ? effectiveLayers / totalLayers : 0
+
+  const gpuWeightsMb = isDedicatedGpu ? Math.round(weightsMb * gpuRatio * 10) / 10 : 0
+  const cpuWeightsMb = Math.round((weightsMb - gpuWeightsMb) * 10) / 10
+  const gpuKvMb = isDedicatedGpu && effectiveLayers > 0 ? kvCacheMb * gpuRatio : 0
+  const cpuKvMb = kvCacheMb - gpuKvMb
+  const gpuMmprojMb = isDedicatedGpu && effectiveLayers > 0 ? mmprojMb : 0
+  const cpuMmprojMb = mmprojMb - gpuMmprojMb
+
+  const gpuRequiredMb =
+    isDedicatedGpu && effectiveLayers > 0
+      ? Math.round((gpuWeightsMb + gpuKvMb + gpuMmprojMb + computeBufferMb) * 10) / 10
+      : 0
+  const cpuRequiredMb = Math.round((cpuWeightsMb + cpuKvMb + cpuMmprojMb + (gpuRequiredMb === 0 ? computeBufferMb : 192)) * 10) / 10
+  const totalRequiredMb = Math.round((weightsMb + mmprojMb + kvCacheMb + computeBufferMb) * 10) / 10
+
+  // Compute safe GPU layer recommendation to avoid OOM while maximizing offload.
+  let recommendedGpuLayers = 0
+  if (isDedicatedGpu && totalLayers > 0) {
+    const budget = usableVramMb * preset.gpuOffloadBias
+    const fixedGpuOverhead = computeBufferMb + mmprojMb
+    const perLayerMb = (weightsMb + kvCacheMb) / totalLayers
+    if (budget > fixedGpuOverhead && perLayerMb > 0) {
+      recommendedGpuLayers = Math.max(
+        0,
+        Math.min(totalLayers, Math.floor((budget - fixedGpuOverhead) / perLayerMb)),
+      )
+    }
+  }
+
+  const fitsGpu = !isDedicatedGpu || effectiveLayers === 0 || gpuRequiredMb <= usableVramMb
+  const fitsRam = cpuRequiredMb <= usableRamMb
+
+  const warnings: string[] = []
+  let risk: MemoryRisk = 'comfortable'
+  if (isDedicatedGpu && effectiveLayers > 0 && gpuRequiredMb > freeVramMb) {
+    risk = 'oom'
+    warnings.push(
+      `Estimated GPU memory (${Math.round(gpuRequiredMb)} MiB) exceeds free VRAM (${Math.round(freeVramMb)} MiB).`,
+    )
+  } else if (cpuRequiredMb > availableRamMb) {
+    risk = 'oom'
+    warnings.push(
+      `Estimated RAM usage (${Math.round(cpuRequiredMb)} MiB) exceeds available system RAM (${Math.round(availableRamMb)} MiB).`,
+    )
+  } else if (!fitsGpu || !fitsRam) {
+    risk = 'high'
+    if (!fitsGpu) {
+      warnings.push(
+        `Model leaves less than ${vramHeadroomMb} MiB VRAM headroom (${Math.round(gpuRequiredMb)} MiB needed vs ${Math.round(usableVramMb)} MiB usable).`,
+      )
+    }
+    if (!fitsRam) {
+      warnings.push(
+        `Model leaves less than ${ramHeadroomMb} MiB OS RAM headroom (${Math.round(cpuRequiredMb)} MiB needed vs ${Math.round(usableRamMb)} MiB usable).`,
+      )
+    }
+  } else {
+    const gpuUtil = isDedicatedGpu && usableVramMb > 0 && effectiveLayers > 0 ? gpuRequiredMb / usableVramMb : 0
+    const ramUtil = usableRamMb > 0 ? cpuRequiredMb / usableRamMb : 0
+    const peakUtil = Math.max(gpuUtil, ramUtil)
+    if (peakUtil >= 0.85) {
+      risk = 'tight'
+      warnings.push('Memory headroom is tight; closing heavy apps or quantizing KV cache will help stability.')
+    }
+  }
+
+  if (arch?.expertCount && arch.expertCount > 1 && !fitsGpu && isDedicatedGpu) {
+    warnings.push(
+      `MoE architecture detected (${arch.expertCount} experts). Partial GPU offload (${recommendedGpuLayers}/${totalLayers} layers) is recommended.`,
+    )
+  }
+
+  return {
+    weightsMb,
+    mmprojMb,
+    kvCacheMb,
+    computeBufferMb,
+    gpuWeightsMb,
+    cpuWeightsMb,
+    gpuRequiredMb,
+    cpuRequiredMb,
+    totalRequiredMb,
+    vramHeadroomMb,
+    ramHeadroomMb,
+    usableVramMb,
+    usableRamMb,
+    effectiveLayers,
+    totalLayers,
+    recommendedGpuLayers,
+    fitsGpu,
+    fitsRam,
+    risk,
+    usedExactMetadata: hasExactKv,
+    warnings,
+  }
+}
+
+export function estimateSafeGpuLayers(
+  estimate: Pick<MemoryEstimate, 'recommendedGpuLayers' | 'totalLayers'>,
+): number {
+  return Math.max(0, Math.min(estimate.totalLayers, estimate.recommendedGpuLayers))
+}
+
 export function buildKvFallbackPlan(
   freeDedicatedMb: number,
   contextSize: number,
-  explicitCacheTypeK?: string,
-  explicitCacheTypeV?: string,
+  explicitCacheTypeK?: KvType,
+  explicitCacheTypeV?: KvType,
   hasExtraKvFlag: boolean = false,
 ): KvAttempt[] {
   if (hasExtraKvFlag || explicitCacheTypeK || explicitCacheTypeV) {
@@ -560,16 +1090,68 @@ export async function findMmprojForModel(modelPath: string): Promise<string | un
 }
 
 export async function checkGGUF(path: string) {
-  if (!/\.gguf$/i.test(path)) throw Error('Choose a GGUF file.')
-  const handle = await open(path, 'r')
-  try {
-    const header = Buffer.alloc(8)
-    await handle.read(header, 0, 8, 0)
-    if (header.toString('ascii', 0, 4) !== 'GGUF' || header.readUInt32LE(4) < 2)
-      throw Error('Invalid or unsupported GGUF header.')
-  } finally {
-    await handle.close()
+  await validateGGUFHeader(path)
+}
+
+export type DownloadProgress = {
+  bytes: number
+  total: number
+  bytesPerSecond: number
+  etaSeconds?: number
+  partIndex: number
+  partCount: number
+  resumedBytes: number
+  phase: 'resuming' | 'downloading' | 'verifying' | 'done'
+}
+
+export type DownloadOptions = {
+  baseUrl?: string
+  chunkSize?: number
+  concurrency?: number
+  reserveBytes?: number
+  validateGguf?: boolean
+  onStats?: (stats: DownloadProgress) => void
+}
+
+export async function checkDiskSpace(
+  dir: string,
+  requiredBytes: number,
+  reserveBytes?: number,
+): Promise<{ availableBytes: number; requiredBytes: number; reserveBytes: number; ok: boolean }> {
+  const safeReserve =
+    reserveBytes !== undefined
+      ? Math.max(0, reserveBytes)
+      : Math.min(256 * 1024 * 1024, Math.floor(Math.max(0, requiredBytes) * 0.02))
+  const disk = await statfs(dir)
+  const availableBytes = disk.bavail * disk.bsize
+  return {
+    availableBytes,
+    requiredBytes,
+    reserveBytes: safeReserve,
+    ok: availableBytes >= requiredBytes + safeReserve,
   }
+}
+
+export async function verifyFileSha256(
+  filePath: string,
+  expectedDigest: string,
+  signal?: AbortSignal,
+): Promise<{ ok: boolean; actual: string }> {
+  const hash = createHash('sha256')
+  for await (const data of createReadStream(filePath, { signal })) {
+    hash.update(data)
+  }
+  const actual = hash.digest('hex')
+  return { ok: actual === expectedDigest.trim().toLowerCase(), actual }
+}
+
+function formatDownloadUrl(baseUrl: string | undefined, repo: string, revision: string, file: string): string {
+  const encodedPath = file.split('/').map(encodeURIComponent).join('/')
+  if (baseUrl) {
+    const cleanBase = baseUrl.replace(/\/+$/, '')
+    return `${cleanBase}/${repo}/resolve/${revision}/${encodedPath}`
+  }
+  return 'https://huggingface.co/' + repo + '/resolve/' + revision + '/' + encodedPath
 }
 
 async function downloadPart(
@@ -578,22 +1160,29 @@ async function downloadPart(
   revision: string,
   part: ModelFile,
   signal: AbortSignal,
-  progress: (bytes: number) => void,
+  progress: (bytes: number, phase: DownloadProgress['phase'], resumedBytes: number) => void,
+  options?: DownloadOptions,
 ) {
   const localName = basename(part.file)
   const target = join(dir, localName)
   const partial = target + '.part'
   if ((await stat(target).catch(() => null))?.size === part.size) {
-    progress(part.size)
+    progress(part.size, 'done', part.size)
     return target
   }
-  const start = (await stat(partial).catch(() => null))?.size || 0
-  const encodedPath = part.file.split('/').map(encodeURIComponent).join('/')
-  const url = 'https://huggingface.co/' + repo + '/resolve/' + revision + '/' + encodedPath
-  // Fetch bounded ranges concurrently, but only commit a contiguous prefix for resume.
-  const chunkSize = 8 * 1024 * 1024
+  let start = (await stat(partial).catch(() => null))?.size || 0
+  // Stale or oversized partial file cannot match the target artifact; restart cleanly.
+  if (start > part.size) {
+    await rm(partial, { force: true })
+    start = 0
+  }
+  const url = formatDownloadUrl(options?.baseUrl, repo, revision, part.file)
+  const chunkSize = options?.chunkSize ?? 8 * 1024 * 1024
+  const concurrency = Math.max(1, options?.concurrency ?? 6)
   const batch = new AbortController()
-  async function chunk(offset: number) {
+  let fallbackFullStream = false
+
+  async function chunk(offset: number): Promise<Buffer | null> {
     const end = Math.min(offset + chunkSize, part.size) - 1
     for (let attempt = 0; ; attempt++) {
       const timeout = AbortSignal.timeout(90000)
@@ -603,6 +1192,33 @@ async function downloadPart(
           signal: requestSignal,
           headers: { Range: 'bytes=' + offset + '-' + end },
         })
+        // Mirror or proxy ignored Range and returned the full body from offset 0.
+        if (response.status === 200 && start === 0 && offset === 0 && attempt === 0) {
+          fallbackFullStream = true
+          if (!response.body) {
+            const bytes = Buffer.from(await response.arrayBuffer())
+            if (bytes.length !== part.size) throw Error('Incomplete model download.')
+            return bytes
+          }
+          const writer = createWriteStream(partial, { flags: 'w' })
+          let downloaded = 0
+          async function* trackBody() {
+            const reader = response.body!.getReader()
+            try {
+              while (true) {
+                const { done, value } = await reader.read()
+                if (done) break
+                downloaded += value.byteLength
+                progress(downloaded, 'downloading', 0)
+                yield Buffer.from(value)
+              }
+            } finally {
+              reader.releaseLock()
+            }
+          }
+          await pipeline(trackBody(), writer, { signal: requestSignal })
+          return null
+        }
         if (
           response.status !== 206 ||
           response.headers.get('content-range') !== 'bytes ' + offset + '-' + end + '/' + part.size
@@ -619,39 +1235,79 @@ async function downloadPart(
       }
     }
   }
-  async function* chunks() {
-    const queue: Promise<Buffer>[] = []
-    let offset = start
-    let completed = start
-    progress(start)
-    while (completed < part.size) {
-      while (queue.length < 6 && offset < part.size) {
-        const pending = chunk(offset)
-        pending.catch(() => {}) // Observed in order below, even when later ranges fail first.
-        queue.push(pending)
-        offset += chunkSize
+
+  const resumedBytes = start
+  if (start > 0 && start < part.size) {
+    progress(start, 'resuming', resumedBytes)
+  } else {
+    progress(start, 'downloading', resumedBytes)
+  }
+
+  if (start < part.size) {
+    try {
+      const first = start === 0 ? await chunk(0) : undefined
+      if (fallbackFullStream && first === null) {
+        // Full 200 OK body was already streamed directly into partial.
+      } else {
+        async function* chunks() {
+          const queue: Promise<Buffer | null>[] = []
+          let offset = start
+          let completed = start
+          if (first) {
+            yield first
+            completed += first.length
+            offset += first.length
+            progress(completed, 'downloading', resumedBytes)
+          }
+          while (completed < part.size) {
+            while (queue.length < concurrency && offset < part.size) {
+              const pending = chunk(offset)
+              pending.catch(() => {}) // Observed in order below, even when later ranges fail first.
+              queue.push(pending)
+              offset += chunkSize
+            }
+            const data = await queue.shift()!
+            if (!data) break
+            yield data
+            completed += data.length
+            progress(completed, 'downloading', resumedBytes)
+          }
+        }
+        const writeFlags = first ? 'w' : 'a'
+        await pipeline(chunks(), createWriteStream(partial, { flags: writeFlags }), { signal })
       }
-      const data = await queue.shift()!
-      yield data
-      completed += data.length
-      progress(completed)
+    } finally {
+      batch.abort()
     }
   }
-  try {
-    await pipeline(chunks(), createWriteStream(partial, { flags: 'a' }), { signal })
-  } finally {
-    batch.abort()
+
+  const partialSize = (await stat(partial)).size
+  if (partialSize < part.size) throw Error('Download interrupted. Retry to resume.')
+  if (partialSize > part.size) {
+    await rm(partial, { force: true })
+    throw Error('Downloaded file size mismatch. Download the file again.')
   }
-  if ((await stat(partial)).size < part.size) throw Error('Download interrupted. Retry to resume.')
-  progress(part.size)
-  const hash = createHash('sha256')
-  for await (const data of createReadStream(partial, { signal })) hash.update(data)
-  if (hash.digest('hex') !== part.digest) {
-    await rm(partial)
-    throw Error('Model verification failed. Download the file again.')
+  progress(part.size, 'verifying', resumedBytes)
+  if (part.digest && part.digest.trim()) {
+    const check = await verifyFileSha256(partial, part.digest, signal)
+    if (!check.ok) {
+      await rm(partial)
+      throw Error('Model verification failed. Download the file again.')
+    }
+  }
+  if (options?.validateGguf !== false) {
+    if (!/\.gguf$/i.test(target)) {
+      await rm(partial, { force: true })
+      throw Error('Choose a GGUF file.')
+    }
+    await validateGGUFHeader(partial, { skipExtensionCheck: true }).catch(async (err) => {
+      await rm(partial, { force: true })
+      throw err
+    })
   }
   signal.throwIfAborted()
   await rename(partial, target)
+  progress(part.size, 'done', resumedBytes)
   return target
 }
 
@@ -661,6 +1317,7 @@ export async function download(
   signal: AbortSignal,
   progress: (bytes: number, partIndex?: number, partCount?: number) => void,
   overrideParts?: ModelFile[],
+  options?: DownloadOptions,
 ) {
   await mkdir(dir, { recursive: true })
   const parts: ModelFile[] =
@@ -674,22 +1331,63 @@ export async function download(
     const target = join(dir, basename(part.file))
     if ((await stat(target).catch(() => null))?.size === part.size) continue
     const partialSize = (await stat(target + '.part').catch(() => null))?.size || 0
-    remainingBytes += Math.max(0, part.size - partialSize)
+    remainingBytes += partialSize > part.size ? part.size : Math.max(0, part.size - partialSize)
   }
   if (remainingBytes > 0) {
-    const disk = await statfs(dir)
-    if (disk.bavail * disk.bsize < remainingBytes) {
-      throw Error('Free up disk space before downloading.')
+    const space = await checkDiskSpace(dir, remainingBytes, options?.reserveBytes)
+    if (!space.ok) {
+      const neededGb = ((space.requiredBytes + space.reserveBytes) / 1073741824).toFixed(1)
+      const availGb = (space.availableBytes / 1073741824).toFixed(1)
+      throw Error(`Free up disk space before downloading (${availGb} GB free, ${neededGb} GB needed).`)
     }
   }
 
   let completedBefore = 0
   let primaryPath = ''
+  let lastBytes = 0
+  let lastTime = Date.now()
+  let smoothedBps = 0
+
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i]
-    const saved = await downloadPart(dir, model.repo, model.revision, part, signal, (partBytes) => {
-      progress(Math.min(totalBytes, completedBefore + partBytes), i, parts.length)
-    })
+    const saved = await downloadPart(
+      dir,
+      model.repo,
+      model.revision,
+      part,
+      signal,
+      (partBytes, phase, resumedBytes) => {
+        const cumulative = Math.min(totalBytes, completedBefore + partBytes)
+        progress(cumulative, i, parts.length)
+        if (options?.onStats) {
+          const now = Date.now()
+          const dt = (now - lastTime) / 1000
+          if (dt >= 0.15 && cumulative > lastBytes && phase === 'downloading') {
+            const inst = (cumulative - lastBytes) / dt
+            smoothedBps = smoothedBps > 0 ? smoothedBps * 0.65 + inst * 0.35 : inst
+            lastBytes = cumulative
+            lastTime = now
+          } else if (phase === 'resuming') {
+            lastBytes = cumulative
+            lastTime = now
+          }
+          const remaining = Math.max(0, totalBytes - cumulative)
+          const etaSeconds =
+            smoothedBps > 0 && remaining > 0 ? Math.ceil(remaining / smoothedBps) : undefined
+          options.onStats({
+            bytes: cumulative,
+            total: totalBytes,
+            bytesPerSecond: Math.round(smoothedBps),
+            etaSeconds,
+            partIndex: i,
+            partCount: parts.length,
+            resumedBytes,
+            phase,
+          })
+        }
+      },
+      options,
+    )
     if (i === 0) primaryPath = saved
     completedBefore += part.size
   }

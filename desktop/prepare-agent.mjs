@@ -46,9 +46,13 @@ await build({
   banner: {
     js: "import {createRequire} from 'node:module';const require=createRequire(import.meta.url);",
   },
-  external: ['esbuild'],
+  external: ['esbuild','node-pty'],
 })
 await cp(process.execPath, join(dest, process.platform === 'win32' ? 'node.exe' : 'node'))
+for (const file of ['package.json','lib','LICENSE','prebuilds/'+process.platform+'-'+process.arch]) {
+  await cp(join('node_modules/node-pty',file),join(dest,'node_modules/node-pty',file),{
+    recursive:true,filter:path=>!path.endsWith('.pdb')})
+}
 for (const name of ['esbuild', '@esbuild/' + process.platform + '-' + process.arch]) {
   await cp(join('../node_modules', name), join(dest, 'node_modules', name), { recursive: true })
 }

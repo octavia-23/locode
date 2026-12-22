@@ -1,6 +1,6 @@
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
 
 #[derive(Serialize)]
@@ -33,7 +33,7 @@ pub struct SystemSnapshot {
     pub locode_vram_bytes: u64,
 }
 
-pub struct Monitor(Mutex<Inner>);
+pub struct Monitor(Arc<Mutex<Inner>>);
 
 struct Inner {
     system: System,
@@ -47,11 +47,23 @@ impl Default for Monitor {
                 .with_cpu(CpuRefreshKind::nothing().with_cpu_usage())
                 .with_memory(MemoryRefreshKind::everything()),
         );
-        Self(Mutex::new(Inner {
+        Self(Arc::new(Mutex::new(Inner {
             system,
             initialized: false,
-        }))
+        })))
     }
+}
+
+#[cfg(any(windows, test))]
+const MAX_PDH_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(any(windows, test))]
+fn pdh_buffer_len(buf_size: u32, elem_size: usize) -> Option<usize> {
+    let bytes = buf_size as usize;
+    if bytes == 0 || bytes > MAX_PDH_BUFFER_BYTES || elem_size == 0 {
+        return None;
+    }
+    Some(bytes.div_ceil(elem_size))
 }
 
 #[cfg(windows)]
@@ -98,7 +110,9 @@ fn read_pdh_gpu_dedicated() -> (HashMap<String, u64>, HashMap<u32, u64>) {
                 return out;
             }
             let elem_size = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
-            let vec_len = (buf_size as usize + elem_size - 1) / elem_size;
+            let Some(vec_len) = pdh_buffer_len(buf_size, elem_size) else {
+                return out;
+            };
             let mut buffer: Vec<PDH_FMT_COUNTERVALUE_ITEM_W> = vec![std::mem::zeroed(); vec_len];
             let status = PdhGetFormattedCounterArrayW(
                 counter,
@@ -110,7 +124,7 @@ fn read_pdh_gpu_dedicated() -> (HashMap<String, u64>, HashMap<u32, u64>) {
             if status != 0 {
                 return out;
             }
-            for item in buffer.iter().take(item_count as usize) {
+            for item in buffer.iter().take((item_count as usize).min(vec_len)) {
                 if item.szName.is_null() {
                     continue;
                 }
@@ -265,9 +279,8 @@ fn friendly_name(raw: &str, pid: u32, root_pid: u32) -> String {
     raw.strip_suffix(".exe").unwrap_or(raw).to_string()
 }
 
-#[tauri::command]
-pub fn hardware_stats(monitor: tauri::State<'_, Monitor>) -> Result<SystemSnapshot, String> {
-    let mut inner = monitor.0.lock().map_err(|_| "Monitor unavailable")?;
+fn collect_snapshot(inner_mutex: &Mutex<Inner>) -> Result<SystemSnapshot, String> {
+    let mut inner = inner_mutex.lock().map_err(|_| "Monitor unavailable")?;
     let proc_refresh = ProcessRefreshKind::nothing()
         .with_cpu()
         .with_memory()
@@ -349,4 +362,30 @@ pub fn hardware_stats(monitor: tauri::State<'_, Monitor>) -> Result<SystemSnapsh
         locode_memory_bytes,
         locode_vram_bytes,
     })
+}
+
+#[tauri::command]
+pub async fn hardware_stats(monitor: tauri::State<'_, Monitor>) -> Result<SystemSnapshot, String> {
+    let inner = Arc::clone(&monitor.0);
+    tauri::async_runtime::spawn_blocking(move || collect_snapshot(&inner))
+        .await
+        .map_err(|e| format!("Monitor task failed: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdh_buffer_len_enforces_bounds() {
+        assert_eq!(pdh_buffer_len(0, 24), None);
+        assert_eq!(pdh_buffer_len(24, 0), None);
+        assert_eq!(pdh_buffer_len((MAX_PDH_BUFFER_BYTES + 1) as u32, 24), None);
+        assert_eq!(pdh_buffer_len(u32::MAX, 24), None);
+        assert_eq!(pdh_buffer_len(25, 24), Some(2));
+        assert_eq!(
+            pdh_buffer_len(MAX_PDH_BUFFER_BYTES as u32, 24),
+            Some(MAX_PDH_BUFFER_BYTES.div_ceil(24))
+        );
+    }
 }

@@ -760,7 +760,10 @@ You MUST invoke 'edit_file' or 'write_file' to make a meaningful change${targetH
       }
 
       // Previews for file edits
-      if (renderer) {
+      const finishPreview = context.previewEdit && ['edit_file', 'write_file', 'multi_edit_file'].includes(toolName)
+        ? await context.previewEdit(toolName, toolArgs).catch(() => undefined)
+        : undefined;
+      if (renderer && !context.previewEdit) {
         if (toolName === 'edit_file' && toolArgs.path && toolArgs.target_content && toolArgs.replacement_content) {
           try {
             const targetPath = path.resolve(context.cwd, toolArgs.path);
@@ -843,6 +846,7 @@ You MUST invoke 'edit_file' or 'write_file' to make a meaningful change${targetH
         renderer.stopSpinner();
       }
 
+      await finishPreview?.(durableResult.status);
       if (durableResult.status === 'validation_failed') {
         failedToolCalls++;
         if (progress) {
@@ -1014,6 +1018,9 @@ You MUST invoke 'edit_file' or 'write_file' to make a meaningful change${targetH
 
           if (fileContentChanged) {
             hasModifiedCode = true;
+            if (contextEngine && toolArgs.path) {
+              contextEngine.recordFileEdit(toolArgs.path);
+            }
             if (progress) {
               progress.filesModified.add(toolArgs.path);
               progress.singleFileObsession = false;

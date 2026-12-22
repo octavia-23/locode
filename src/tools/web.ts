@@ -1,5 +1,12 @@
+import { Agent, fetch as undiciFetch, type Response as UndiciResponse } from 'undici';
 import { ToolDefinition } from '../types.js';
-import { isSsrfSafeUrl, validateSsrfSafeUrl } from './security.js';
+import { isPrivateOrBlockedIp, isSsrfSafeUrl, validateSsrfSafeUrl } from './security.js';
+
+const DEFAULT_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+const DEFAULT_MAX_BYTES = 2 * 1024 * 1024; // 2MB max download
+const DEFAULT_MAX_REDIRECTS = 5;
+const DEFAULT_TIMEOUT_MS = 15000;
 
 function stripHtml(html: string): string {
   return html
@@ -13,6 +20,152 @@ function stripHtml(html: string): string {
     .replace(/&quot;/g, '"')
     .replace(/\s{2,}/g, ' ')
     .trim();
+}
+
+function createPinnedAgent(resolvedAddresses: Array<{ address: string; family: number }>): Agent {
+  const safeAddresses = resolvedAddresses.filter(r => !isPrivateOrBlockedIp(r.address));
+  return new Agent({
+    connect: {
+      lookup(_hostname, options, callback) {
+        if (safeAddresses.length === 0) {
+          callback(new Error('SSRF Protection: No verified public destination IP available.'), '', 4);
+          return;
+        }
+        const opts = typeof options === 'object' && options !== null ? options : {};
+        const reqFamily = typeof options === 'number' ? options : opts.family;
+        const candidates = reqFamily === 4 || reqFamily === 6
+          ? safeAddresses.filter(r => r.family === reqFamily)
+          : safeAddresses;
+        const chosen = candidates.length > 0 ? candidates : safeAddresses;
+        if (opts.all) {
+          (callback as unknown as (err: NodeJS.ErrnoException | null, addresses: Array<{ address: string; family: number }>) => void)(
+            null,
+            chosen.map(r => ({ address: r.address, family: r.family }))
+          );
+          return;
+        }
+        callback(null, chosen[0].address, chosen[0].family);
+      }
+    }
+  });
+}
+
+async function readBodyWithLimit(res: UndiciResponse, maxBytes: number): Promise<{ raw: string; truncated: boolean }> {
+  const reader = res.body?.getReader();
+  if (!reader) {
+    const text = await res.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      return { raw: text.slice(0, maxBytes), truncated: true };
+    }
+    return { raw: text, truncated: false };
+  }
+
+  const decoder = new TextDecoder();
+  let raw = '';
+  let receivedBytes = 0;
+  let truncated = false;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      receivedBytes += value.byteLength;
+      if (receivedBytes > maxBytes) {
+        truncated = true;
+        const remaining = maxBytes - (receivedBytes - value.byteLength);
+        if (remaining > 0) {
+          raw += decoder.decode(value.subarray(0, remaining));
+        }
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      raw += decoder.decode(value, { stream: true });
+    }
+    if (!truncated) {
+      raw += decoder.decode();
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return { raw, truncated };
+}
+
+export async function safeFetchText(
+  rawUrl: string,
+  options: { maxBytes?: number; maxRedirects?: number; timeoutMs?: number } = {}
+): Promise<{ ok: true; raw: string; truncated: boolean; finalUrl: string } | { ok: false; error: string }> {
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
+  const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+
+  let currentUrl = rawUrl;
+  let redirectCount = 0;
+
+  while (redirectCount <= maxRedirects) {
+    let parsed: URL;
+    try {
+      parsed = new URL(currentUrl);
+    } catch {
+      return { ok: false, error: 'Invalid URL. Must begin with http:// or https://' };
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { ok: false, error: 'Invalid URL. Must begin with http:// or https://' };
+    }
+
+    // Validate destination URL and resolve/verify IPs before initiating request
+    const check = await validateSsrfSafeUrl(currentUrl);
+    if (!check.safe) {
+      return {
+        ok: false,
+        error: `Security Error${redirectCount > 0 ? ' on redirect' : ''}: ${check.reason}`
+      };
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(new Error(`Request timed out after ${timeoutMs}ms`)), timeoutMs);
+    const dispatcher = check.resolvedAddresses ? createPinnedAgent(check.resolvedAddresses) : undefined;
+
+    try {
+      const res = await undiciFetch(currentUrl, {
+        headers: { 'User-Agent': DEFAULT_USER_AGENT },
+        redirect: 'manual',
+        signal: controller.signal,
+        dispatcher
+      });
+
+      // Handle HTTP redirects manually
+      if ([301, 302, 303, 307, 308].includes(res.status)) {
+        const location = res.headers.get('location');
+        await res.body?.cancel().catch(() => {});
+        if (!location) {
+          return { ok: false, error: `HTTP redirect (${res.status}) without Location header.` };
+        }
+        redirectCount++;
+        if (redirectCount > maxRedirects) {
+          return { ok: false, error: `Exceeded maximum redirect limit of ${maxRedirects}.` };
+        }
+        currentUrl = new URL(location, currentUrl).href;
+        continue;
+      }
+
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return { ok: false, error: `HTTP request failed with status ${res.status}: ${res.statusText}` };
+      }
+
+      // Keep timeoutId and pinned dispatcher alive through the ENTIRE body stream read
+      const { raw, truncated } = await readBodyWithLimit(res, maxBytes);
+      return { ok: true, raw, truncated, finalUrl: currentUrl };
+    } finally {
+      clearTimeout(timeoutId);
+      if (dispatcher) {
+        await dispatcher.close().catch(() => {});
+      }
+    }
+  }
+
+  return { ok: false, error: `Exceeded maximum redirect limit of ${maxRedirects}.` };
 }
 
 export const fetchWebTool: ToolDefinition = {
@@ -35,91 +188,24 @@ export const fetchWebTool: ToolDefinition = {
   },
   async execute(args) {
     try {
-      let currentUrl = args.url;
-      if (!currentUrl.startsWith('http://') && !currentUrl.startsWith('https://')) {
+      const currentUrl = args.url;
+      if (typeof currentUrl !== 'string' || (!currentUrl.startsWith('http://') && !currentUrl.startsWith('https://'))) {
         return { result: 'Invalid URL. Must begin with http:// or https://', isError: true };
       }
 
-      // Safe fetch with manual redirect inspection, destination IP check, and size limit
-      const maxBytes = 2 * 1024 * 1024; // 2MB max download
-      const maxRedirects = 5;
-      let redirectCount = 0;
-      let finalRes: Response | null = null;
+      const fetchRes = await safeFetchText(currentUrl, {
+        maxBytes: DEFAULT_MAX_BYTES,
+        maxRedirects: DEFAULT_MAX_REDIRECTS,
+        timeoutMs: DEFAULT_TIMEOUT_MS
+      });
 
-      while (redirectCount <= maxRedirects) {
-        // Validate destination URL and resolved IPs before initiating request
-        const check = await validateSsrfSafeUrl(currentUrl);
-        if (!check.safe) {
-          return {
-            result: `Security Error${redirectCount > 0 ? ' on redirect' : ''}: ${check.reason}`,
-            isError: true
-          };
-        }
-
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 15000);
-
-        let res: Response;
-        try {
-          res = await fetch(currentUrl, {
-            headers: {
-              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-            },
-            redirect: 'manual',
-            signal: controller.signal
-          });
-        } finally {
-          clearTimeout(timeoutId);
-        }
-
-        // Handle HTTP redirects manually
-        if ([301, 302, 303, 307, 308].includes(res.status)) {
-          const location = res.headers.get('location');
-          if (!location) {
-            return { result: `HTTP redirect (${res.status}) without Location header.`, isError: true };
-          }
-          redirectCount++;
-          if (redirectCount > maxRedirects) {
-            return { result: `Exceeded maximum redirect limit of ${maxRedirects}.`, isError: true };
-          }
-          currentUrl = new URL(location, currentUrl).href;
-          continue;
-        }
-
-        finalRes = res;
-        break;
+      if (!fetchRes.ok) {
+        return { result: fetchRes.error, isError: true };
       }
 
-      if (!finalRes) {
-        return { result: 'Failed to complete HTTP request: no response received.', isError: true };
-      }
-
-      if (!finalRes.ok) {
-        return { result: `HTTP request failed with status ${finalRes.status}: ${finalRes.statusText}`, isError: true };
-      }
-
-      // Read with stream limit
-      const reader = finalRes.body?.getReader();
-      let raw = '';
-      let receivedBytes = 0;
-
-      if (reader) {
-        const decoder = new TextDecoder();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          receivedBytes += value.length;
-          if (receivedBytes > maxBytes) {
-            reader.cancel();
-            raw += decoder.decode(value);
-            raw += '\n[Response truncated: Exceeded maximum allowed size of 2MB]';
-            break;
-          }
-          raw += decoder.decode(value, { stream: true });
-        }
-      } else {
-        raw = await finalRes.text();
-      }
+      const raw = fetchRes.truncated
+        ? fetchRes.raw + '\n[Response truncated: Exceeded maximum allowed size of 2MB]'
+        : fetchRes.raw;
 
       const clean = stripHtml(raw);
 
@@ -155,18 +241,17 @@ export const searchWebTool: ToolDefinition = {
       const query = encodeURIComponent(args.query);
       const url = `https://html.duckduckgo.com/html/?q=${query}`;
 
-      const res = await fetch(url, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-        },
-        signal: AbortSignal.timeout(15000)
+      const fetchRes = await safeFetchText(url, {
+        maxBytes: DEFAULT_MAX_BYTES,
+        maxRedirects: DEFAULT_MAX_REDIRECTS,
+        timeoutMs: DEFAULT_TIMEOUT_MS
       });
 
-      if (!res.ok) {
-        return { result: `Search failed with status ${res.status}`, isError: true };
+      if (!fetchRes.ok) {
+        return { result: `Search failed: ${fetchRes.error}`, isError: true };
       }
 
-      const html = await res.text();
+      const html = fetchRes.raw;
 
       // Extract results from DuckDuckGo HTML
       const results: Array<{ title: string; snippet: string; link: string }> = [];
@@ -188,7 +273,15 @@ export const searchWebTool: ToolDefinition = {
           // DuckDuckGo redirects through /l/?uddg=...
           const uddgMatch = /uddg=([^&]+)/.exec(rawLink);
           if (uddgMatch) {
-            rawLink = decodeURIComponent(uddgMatch[1]);
+            try {
+              rawLink = decodeURIComponent(uddgMatch[1]);
+            } catch {
+              continue;
+            }
+          }
+
+          if (!isSsrfSafeUrl(rawLink).safe) {
+            continue;
           }
 
           results.push({

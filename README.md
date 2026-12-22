@@ -5,7 +5,7 @@ Locode is a local-first AI coding agent available as both a **Windows desktop ap
 [![Release](https://img.shields.io/github/v/release/octavia-23/locode?color=ed6231&label=Desktop)](https://github.com/octavia-23/locode/releases/tag/v0.2.1)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.0+-blue.svg)](https://www.typescriptlang.org/)
 [![Rust](https://img.shields.io/badge/Tauri%20%2B%20Rust-Desktop-orange.svg)](https://tauri.app/)
-[![Tests: 292 Passing](https://img.shields.io/badge/Tests-292%20Passing-brightgreen.svg)](#testing)
+[![Tests: 359 Passing](https://img.shields.io/badge/Tests-359%20Passing-brightgreen.svg)](#testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 <p align="center">
@@ -47,7 +47,14 @@ Running `Spark X2.6 4B` locally on an RTX 4050 Laptop GPU (`Vulkan`, `64K` conte
 - **Adaptive thinking levels:** Queries `llama-server`'s `/props` (`chat_template_caps`) and switches per-request `enable_thinking` and `reasoning_effort` (`Off`, `Min`, `Low`, `Med`, `High`, `XHigh`, `Max`) with zero server reload. Streams live reasoning cleanly and automatically disables thinking for one recovery turn if a model exhausts its output budget inside reasoning.
 - **Context window & speed telemetry:** Switch between `Auto`, `4K`, `8K`, `16K`, `32K`, `64K`, and `128K` context windows and inspect per-turn **prefill** and **generation** speeds (`tok/s`).
 - **Custom inference engines:** Swap the bundled `llama.cpp` binary for a CUDA build, **Strata**, or any OpenAI-compatible server URL, and tune device, GPU layers (`-ngl`), KV cache (`f16`/`q8_0`/`q4_0`), threads (`-t`), reasoning ceiling, and extra CLI flags.
-- **Lightweight Rust hardware monitor:** Tracks host CPU, RAM, system-wide GPU dedicated VRAM (via Windows PDH), and exact per-process VRAM/RAM for `Locode`, `Agent`, and `llama-server` with a wider, cleaner layout and readable process names. Polls only while open.
+- **Lightweight Rust hardware monitor:** Tracks host CPU, RAM, system-wide GPU dedicated VRAM (via Windows PDH), and exact per-process VRAM/RAM for `Locode`, `Agent`, and `llama-server` with a wider, cleaner layout and readable process names. Polls asynchronously off the UI thread only while open, and Windows uses a Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) to prevent orphaned worker/server processes on exit.
+- **Optimization modes & resilient loading:** Choose `performance`, `balanced`, `low-memory`, or `battery-saver` presets with pre-load memory estimation (weights + KV cache + compute buffer + OS headroom), GGUF v2/v3 header & split-shard validation, partial GPU offload & automatic recovery ladder, and hardware-fingerprint-keyed last-known-good config persistence. Downloads report smoothed speed/ETA and validate GGUF headers after SHA-256 verification before renaming into place.
+- **Full desktop workspace:**
+  - **Explorer & Search:** `.gitignore`-aware file tree with lifted expansion state, file/folder CRUD, pinned files, reveal-in-Explorer, and global search & replace with preview-before-apply.
+  - **Editable Code Viewer & Diffs:** Multi-file tabs with unsaved-close guard, editable CodeMirror (`Ctrl+S` save with optimistic concurrency), code folding, Find & Replace, Go to line (`Ctrl+G`), Markdown/image preview, ask-agent-about-selection, and inline/side-by-side diffs with per-hunk accept/reject and navigation (`n`/`p`).
+  - **Git & Multi-Shell Terminal:** Built-in Git panel (status, branch switch/create, stage/unstage, commit, stash, recent log, diff preview) and multi-tab terminal with shell auto-detection (`powershell`, `pwsh`, `cmd`, `git-bash`, `wsl`), port detection, and send-selection-to-agent.
+  - **Productivity & Chat Controls:** Draggable persisted split panes, `Ctrl+Shift+P` command palette, file-backed atomic chat persistence, edit/resend, regenerate, fork, pin, archive, rename, export (Markdown/JSON), prompt queue while busy, `@file` / `@folder` / `/command` mentions, and grouped expandable Agent Activity timelines.
+- **Local discovery, metrics & diagnostics modules:** Backend helpers for scanning existing local GGUF folders (Locode, LM Studio, Hugging Face cache, plus Ollama manifest hints) with deduplication, local-only JSON/CSV performance metrics storage, and redacted JSON/Markdown diagnostic bundles.
 - **v0.2.0 polish:** Automatically selects `q8_0` KV cache on 4–8 GB dedicated GPUs at `>=16K` context (with automatic `f16` GPU retry before CPU fallback), fixes single-file `search_code` targeting, aligns `verification_completed` journal summaries and categories with the exact run status, and refines the Hardware Monitor modal spacing and labels.
 - **Warm-paper light & espresso-ink dark themes:** Respects system preference or toggles between light and dark palettes.
 - **Reliable agent harness:**
@@ -232,18 +239,27 @@ Options:
 
 ## Security Model
 
-- **Path Containment:** File tools validate paths via `resolveSafePath`, blocking reads or writes outside the workspace root and rejecting paths containing control characters.
-- **Approval Gates:** Mutating tools (`edit_file`, `write_file`, `multi_edit_file`) and high-risk shell commands require explicit approval unless `Auto approve` / `--auto` is enabled.
-- **Pre-Execution Snapshots:** Records file states before edits so changes can be rolled back with `/undo`.
-- **Command Filtering:** Blocks unconditionally dangerous commands (e.g., recursive root deletions, format utilities).
-- **Network Validation:** Web tools validate target URLs against private networks, loopback addresses, and cloud metadata endpoints (`169.254.169.254`) to prevent SSRF.
+- **Path Containment:** File tools validate paths via `resolveSafePath` and case-insensitive Windows root checks, blocking traversal, escaping symlinks, Alternate Data Streams, reserved device names, and `.git` internals.
+- **Offline-Only Local Engine:** Managed `llama-server` binds exclusively to `--host 127.0.0.1` with `--no-webui --offline`, and dangerous `extraArgs` overrides (`--host`, `--port`, `--webui`, `--no-offline`, `--log-file`, etc.) are blocked.
+- **Approval Gates & Safe Execution:** Mutating tools and high-risk shell commands require explicit approval unless `Auto approve` / `--auto` is enabled. Git, Explorer reveal, and port detection use `execFile` with explicit argv arrays (no shell interpolation), and spawned command environments strip sensitive API keys and tokens.
+- **Pre-Execution Snapshots:** Records file states before edits so changes can be rolled back with `/undo` or per-hunk controls.
+- **Secret Redaction & Command Filtering:** Blocks unredactable sensitive files (`.env`, `*.key`, credentials) across all batched read paths, redacts secrets in `search_code` and tool-call arguments, enforces `readOnly` mutator checks, and filters destructive POSIX/Windows commands.
+- **SSRF & Network Validation:** Web tools normalize bracketed IPv6 hostnames, block loopback/private/hex-mapped/NAT64/metadata endpoints, pin DNS lookups, cap redirects (5), enforce streaming timeouts, and cap response bodies at 2 MB.
+
+See **[docs/PRIVACY.md](docs/PRIVACY.md)** for the complete privacy and security breakdown.
+
+## Documentation
+
+- **[docs/HARDWARE_GUIDE.md](docs/HARDWARE_GUIDE.md)** — Hardware fit tiers, optimization modes, memory estimation & OS headroom, recovery ladder, GGUF verification, and local model discovery.
+- **[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)** — Fixes for OOM errors, blocked `extraArgs`, invalid/split GGUFs, download resume/checksum failures, Windows PTY issues, orphaned server cleanup, and diagnostic exports.
+- **[docs/PRIVACY.md](docs/PRIVACY.md)** — Offline-only local inference defaults, desktop sandbox boundaries, workspace containment, secret redaction, SSRF protections, and diagnostic redaction rules.
 
 ---
 
 ## Testing
 
 ```bash
-# Run full unit and integration test suite (292 tests)
+# Run full unit and integration test suite (359 passed, 1 OS-skipped symlink test)
 npm test
 
 # Typecheck core package
@@ -251,6 +267,9 @@ npm run typecheck
 
 # Build CLI distribution bundle
 npm run build
+
+# Offline local-edit eval smoke check (4/4 passing)
+npx tsx scripts/local-edit-eval.ts --offline
 ```
 
 For desktop development and bundling:
@@ -259,6 +278,8 @@ For desktop development and bundling:
 Set-Location desktop
 npm run build                      # tsc --noEmit && vite build
 npm run tauri -- build --no-bundle # builds locode-desktop.exe
+Set-Location src-tauri
+cargo test --locked                # 7/7 Rust tests (Job Object, stderr reader, PDH bounds)
 ```
 
 ---

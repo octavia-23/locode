@@ -4,6 +4,8 @@ import type { HardwareProfile } from '../hardware/detector.js';
 
 export type InferenceProfileName = 'ultra-context' | 'performance' | 'large-context' | 'balanced' | 'custom';
 
+type KvType = 'turbo4' | 'turbo3' | 'turbo2' | 'f16' | 'q8_0' | 'q4_0' | 'q5_1' | 'q5_0' | 'bf16';
+
 export interface LlamaRuntimeConfig {
   profileName: InferenceProfileName;
   modelPath: string;
@@ -25,8 +27,8 @@ export interface LlamaRuntimeConfig {
   batchSize: number;  // -b 2048
   ubatchSize: number; // -ub 512
   flashAttention: boolean; // --flash-attn on
-  cacheTypeK: 'turbo4' | 'turbo3' | 'turbo2' | 'f16' | 'q8_0' | 'q4_0';
-  cacheTypeV: 'turbo4' | 'turbo3' | 'turbo2' | 'f16' | 'q8_0' | 'q4_0';
+  cacheTypeK: KvType;
+  cacheTypeV: KvType;
   noMmap: boolean;    // --no-mmap
   mlock: boolean;     // --mlock
   threads: number;    // -t 12

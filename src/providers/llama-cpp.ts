@@ -4,6 +4,7 @@ import { ILLMProvider, ChatProviderResponse, ModelCapabilities, ChatOptions } fr
 import { LlamaCppRuntime } from '../runtime/manager.js';
 import { LlamaRuntimeConfig } from '../runtime/profiles.js';
 import { extractToolCalls } from '../utils/tool-parser.js';
+import { InvalidToolArguments, parseToolArguments } from './tool-arguments.js';
 
 // Ensure unlimited headers/body timeout globally for massive context windows
 try {
@@ -218,6 +219,7 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
             repeat_penalty: options?.repeatPenalty ?? 1.0,
             max_tokens: options?.maxTokens || 4096,
             ...thinkingFields,
+            ...(this.runtime.getConfig().managed ? { cache_prompt: true } : {}),
             stream: true,
             stream_options: { include_usage: true }
           }),
@@ -314,12 +316,7 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
 
           const durationMs = Date.now() - startTime;
           const parsedToolCalls = Array.from(toolCallsAccumulator.values()).map(tc => {
-            let parsedArgs: Record<string, any> = {};
-            try {
-              parsedArgs = JSON.parse(tc.arguments);
-            } catch {
-              parsedArgs = {};
-            }
+            const parsedArgs = parseToolArguments(tc.name, tc.arguments, tools);
             return {
               id: tc.id,
               type: 'function',
@@ -336,6 +333,7 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
           if (finalToolCalls.length === 0) {
             const extracted = extractToolCalls(fullContent);
             if (extracted.hasToolCalls) {
+              for (const { function: fn } of extracted.toolCalls) parseToolArguments(fn.name, fn.arguments, tools);
               finalToolCalls = extracted.toolCalls;
               cleanedContent = extracted.cleanedText;
             }
@@ -389,6 +387,7 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
           throw new Error(`llama-server API error (${streamResponse.status}): ${errText}`);
         }
       } catch (err: any) {
+        if (err instanceof InvalidToolArguments) throw err;
         if (options?.signal?.aborted || err.name === 'AbortError' || (err.message && err.message.includes('abort'))) {
           throw err;
         }
@@ -415,6 +414,7 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
         frequency_penalty: options?.frequencyPenalty ?? 0.0,
         repeat_penalty: options?.repeatPenalty ?? 1.0,
         max_tokens: options?.maxTokens || 4096,
+        ...(this.runtime.getConfig().managed ? { cache_prompt: true } : {}),
         ...thinkingFields
       }),
       signal: fetchSignal
@@ -441,9 +441,7 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
         ...tc,
         function: {
           ...tc.function,
-          arguments: typeof tc.function.arguments === 'string'
-            ? (() => { try { return JSON.parse(tc.function.arguments); } catch { return {}; } })()
-            : tc.function.arguments
+          arguments: parseToolArguments(tc.function.name, tc.function.arguments, tools)
         }
       }));
       if (/<(?:tool_call|function|call)/i.test(cleanedContent)) {
@@ -455,6 +453,7 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
     } else {
       const extracted = extractToolCalls(content);
       if (extracted.hasToolCalls) {
+        for (const { function: fn } of extracted.toolCalls) parseToolArguments(fn.name, fn.arguments, tools);
         toolCalls = extracted.toolCalls;
         cleanedContent = extracted.cleanedText;
       }

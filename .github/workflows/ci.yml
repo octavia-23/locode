@@ -5,10 +5,18 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   core:
     name: Core (typecheck, build, test)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -21,8 +29,9 @@ jobs:
       - run: npm test
 
   desktop:
-    name: Desktop (Vite build & Rust cargo check)
+    name: Desktop (Vite build, version check & Rust checks)
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -36,6 +45,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop/src-tauri
+      - name: Verify release version alignment
+        shell: pwsh
+        run: |
+          $pkg = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          $tauri = (Get-Content -Raw desktop/src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          $cargo = (Select-String -Path desktop/src-tauri/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if (-not $pkg -or $pkg -ne $tauri -or $pkg -ne $cargo) {
+            throw "Version mismatch: package.json=$pkg, tauri.conf.json=$tauri, Cargo.toml=$cargo"
+          }
+          Write-Host "Version aligned: $pkg"
       - run: npm ci
       - run: npm ci
         working-directory: desktop
@@ -45,4 +64,6 @@ jobs:
         shell: pwsh
         run: New-Item -ItemType Directory -Force -Path desktop/src-tauri/agent | Out-Null
       - run: cargo check --locked
+        working-directory: desktop/src-tauri
+      - run: cargo test --locked
         working-directory: desktop/src-tauri

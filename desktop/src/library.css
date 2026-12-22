@@ -82,8 +82,49 @@
   font-weight: 620;
   margin: 12px 0 6px;
 }
+.groupTitle .groupActions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
 .groupTitle button {
   color: var(--accent-ink);
+  margin-left: 0;
+}
+.discoveredBox {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-soft);
+  padding: 8px 10px;
+  margin: 6px 0 10px;
+}
+.discoveredHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--muted);
+  padding: 0 2px 4px;
+}
+.discoveredHead button {
+  padding: 3px;
+  color: var(--muted);
+}
+.discoveredEntry {
+  margin: 6px 0 0;
+  padding: 9px 11px;
+}
+.discoveredEntry .discIcon {
+  width: 17px;
+  height: 17px;
+  color: var(--muted-icon);
+  flex: none;
+}
+.discoveredEmpty {
+  margin: 4px 2px 2px;
+  font-size: 11.5px;
+  color: var(--muted);
 }
 .modelList {
   max-height: min(410px, 48vh);

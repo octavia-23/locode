@@ -90,6 +90,24 @@ export async function killProcessTree(pid: number | undefined): Promise<void> {
   }
 }
 
+/**
+ * Strips sensitive API keys, tokens, secrets, and dangerous injection vars from child command environments
+ * while preserving essential OS, PATH, and dev runtime variables.
+ */
+export function buildSanitizedChildEnv(sourceEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const sensitiveKeyRegex = /(API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|ACCESS_KEY|AUTH_KEY|CLIENT_SECRET|^AUTH$|^AUTHORIZATION$|^BEARER|^AWS_SECRET|^AWS_SESSION|^GCP_|^GOOGLE_APPLICATION_CREDENTIALS$|^AZURE_CLIENT_SECRET$|^GH_TOKEN$|^GITHUB_TOKEN$|^NPM_TOKEN$|^OPENAI_|^ANTHROPIC_|^GEMINI_|^GROQ_|^OPENROUTER_|^NVIDIA_|^HF_TOKEN$|^NODE_OPTIONS$)/i;
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (value !== undefined && !sensitiveKeyRegex.test(key)) {
+      env[key] = value;
+    }
+  }
+  env.CI = sourceEnv.CI ?? 'true';
+  env.PYTHONUNBUFFERED = '1';
+  env.FORCE_COLOR = '0';
+  return env;
+}
+
 export const runCommandTool: ToolDefinition = {
   name: 'run_command',
   description: 'Execute a shell command in the project directory (e.g., git, npm, tests, linters, builds).',
@@ -147,7 +165,7 @@ export const runCommandTool: ToolDefinition = {
       let effectiveCwd = workingDir;
       if (/^git\b/i.test(cmdStr) && effectiveCwd !== context.cwd) {
         try {
-          const gitCheck = await execa('git rev-parse --is-inside-work-tree', { cwd: effectiveCwd, shell: true });
+          const gitCheck = await execa('git', ['rev-parse', '--is-inside-work-tree'], { cwd: effectiveCwd, shell: false });
           if (gitCheck.stdout.trim() !== 'true') {
             effectiveCwd = context.cwd;
           }
@@ -190,13 +208,8 @@ export const runCommandTool: ToolDefinition = {
         ? { command: args.command, isSandboxed: false as const }
         : await resolveSandboxWrapper(args.command, effectiveCwd);
 
-      // Preserve user's NODE_ENV so builds, bundlers, and dev servers behave normally.
-      const childEnv: NodeJS.ProcessEnv = {
-        ...process.env,
-        CI: process.env.CI ?? 'true',
-        PYTHONUNBUFFERED: '1',
-        FORCE_COLOR: '0'
-      };
+      // Preserve user's NODE_ENV and essential OS/dev vars while stripping sensitive secrets/API keys.
+      const childEnv: NodeJS.ProcessEnv = buildSanitizedChildEnv(process.env);
 
       // Spawn child process with stdin: 'ignore' to prevent interactive stalls.
       // On POSIX, `detached: true` makes child the process group leader so `killProcessTree`

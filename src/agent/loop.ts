@@ -10,15 +10,25 @@ import { redactSecrets, redactSecretsFromMessages } from '../utils/secret-redact
 import { ILLMProvider, getModelCapabilities } from '../providers/types.js';
 import { createLLMProvider, isCloudProvider, resolveProvider } from '../providers/factory.js';
 import { estimateUsageCost, estimatePreflightCost, reconcileUsageCost } from '../runtime/pricing.js';
-import { ContextEngine } from './context.js';
+import { ContextEngine, ContextBudgetBreakdown } from './context.js';
 import { TerminalRenderer } from '../ui/renderer.js';
 import { buildSystemPrompt } from './prompt.js';
+import {
+  AgentTaskMode,
+  ToolCallRecord,
+  collectKnownPaths,
+  compactModel,
+  inferTaskMode,
+  inspectSmallModelToolCall,
+  requestTools
+} from './small-model.js';
+import { InvalidToolArguments } from '../providers/tool-arguments.js';
 import { CheckpointManager } from '../git/checkpoint.js';
 import { resolveFileMentions } from './mentions.js';
 import { MCPManager } from '../mcp/manager.js';
 import { CodeVerifier } from './verifier.js';
 import { ArchitectEngine } from './architect.js';
-import { SessionMemory, SessionMetadata, SerializedSession } from './memory.js';
+import { ProjectCommandCategory, ProjectMemory, SessionMemory, SessionMetadata, SerializedSession } from './memory.js';
 import { extractToolCalls } from '../utils/tool-parser.js';
 import {
   StagnationDetector,
@@ -102,6 +112,13 @@ export class AgentLoop {
   };
 
   private sessionMemory: SessionMemory;
+  private projectMemory: ProjectMemory;
+  private projectMemorySummary: string = '';
+  private projectMemoryLoadedForCwd: string = '';
+  private pinnedMode?: AgentTaskMode;
+  private activeMode?: AgentTaskMode;
+  private lastPromptKey: string = '';
+  private smallModelHistory: ToolCallRecord[] = [];
   private stagnationDetector: StagnationDetector;
   private state: ExecutionState = 'idle';
   private executionProfile: HarnessExecutionProfile;
@@ -129,6 +146,7 @@ export class AgentLoop {
     this.checkpointManager = new CheckpointManager(context.cwd);
     this.mcpManager = new MCPManager(context.cwd, { trusted: context.trustProjectMcp ?? false });
     this.sessionMemory = new SessionMemory(context.cwd, context.sessionDir);
+    this.projectMemory = new ProjectMemory(context.cwd, context.sessionDir ? { storageDir: context.sessionDir } : undefined);
     this.journal = new ExecutionJournal({ cwd: context.cwd, journalDir: context.sessionDir });
     this.sessionRunner = new SessionRunner(context.cwd, this.journal, this.sessionMemory);
 
@@ -246,12 +264,85 @@ export class AgentLoop {
     return this.executionProfile;
   }
 
-  private async refreshSystemPrompt(): Promise<void> {
+  private classifyVerifiedCommand(command: string): ProjectCommandCategory | null {
+    if (/\b(tsc|typecheck|mypy|py_compile)\b/i.test(command)) return 'typecheck';
+    if (/\b(eslint|lint|ruff|clippy|flake8)\b/i.test(command)) return 'lint';
+    if (/\b(test|pytest|vitest|jest|mocha|cargo\s+test|go\s+test)\b/i.test(command)) return 'test';
+    if (/\b(build|tsup|vite\s+build|cargo\s+build|go\s+build)\b/i.test(command)) return 'build';
+    return null;
+  }
+
+  private async ensureProjectMemoryLoaded(): Promise<string> {
+    if (this.projectMemoryLoadedForCwd === this.context.cwd) {
+      return this.projectMemorySummary;
+    }
+    try {
+      this.projectMemorySummary = await this.projectMemory.formatForPrompt(800);
+    } catch {
+      this.projectMemorySummary = '';
+    }
+    this.projectMemoryLoadedForCwd = this.context.cwd;
+    return this.projectMemorySummary;
+  }
+
+  private async buildCurrentSystemPrompt(mode?: AgentTaskMode): Promise<string> {
+    const isCloud = isCloudProvider(this.context.provider);
+    const allowFullRepo = this.executionProfile.privacyPolicy.allowFullRepoContext;
+    const compact = compactModel(this.context);
+    const projectMemorySummary = await this.ensureProjectMemoryLoaded();
+    const effectiveMode = mode ?? this.pinnedMode ?? this.activeMode;
+    const focusFiles = this.contextEngine.getTaskState().relevantFiles;
+    const prompt = await buildSystemPrompt(this.context.cwd, isCloud, allowFullRepo, compact, {
+      mode: effectiveMode,
+      focusFiles: focusFiles.length > 0 ? focusFiles : undefined,
+      projectMemorySummary: projectMemorySummary || undefined
+    });
+    this.lastPromptKey = `${this.context.cwd}|${isCloud}|${allowFullRepo}|${compact}|${effectiveMode || ''}|${projectMemorySummary}`;
+    return prompt;
+  }
+
+  private async recordVerifiedCommandMemory(command?: string): Promise<void> {
+    if (!command || !command.trim()) return;
+    const category = this.classifyVerifiedCommand(command);
+    if (!category) return;
+    try {
+      await this.projectMemory.recordCommand(category, command.trim(), 'learned');
+      this.projectMemorySummary = await this.projectMemory.formatForPrompt(800);
+      this.projectMemoryLoadedForCwd = this.context.cwd;
+    } catch {}
+  }
+
+  setMode(mode: AgentTaskMode | undefined): void {
+    this.pinnedMode = mode;
+    this.activeMode = mode;
+    this.pendingPromptRefresh = this.refreshSystemPrompt();
+  }
+
+  getMode(): AgentTaskMode | undefined {
+    return this.pinnedMode ?? this.activeMode;
+  }
+
+  getProjectMemory(): ProjectMemory {
+    return this.projectMemory;
+  }
+
+  getContextBudget(): ContextBudgetBreakdown {
+    const mode = this.getMode();
+    const objective = this.contextEngine.getTaskState().objective || '';
+    const activeTools = requestTools(
+      this.context,
+      allTools,
+      this.executionProfile.privacyPolicy.allowWebAccess,
+      objective,
+      mode
+    );
+    return this.contextEngine.getBudgetBreakdown(this.messages, activeTools);
+  }
+
+  private async refreshSystemPrompt(mode?: AgentTaskMode): Promise<void> {
     if (this.messages.length > 0 && this.messages[0].role === 'system') {
-      const isCloud = isCloudProvider(this.context.provider);
-      const allowFullRepo = this.executionProfile.privacyPolicy.allowFullRepoContext;
       try {
-        const prompt = await buildSystemPrompt(this.context.cwd, isCloud, allowFullRepo);
+        const prompt = await this.buildCurrentSystemPrompt(mode);
         if (this.messages[0]?.role === 'system') {
           this.messages[0].content = prompt;
         }
@@ -298,11 +389,9 @@ export class AgentLoop {
   async init() {
     this.state = 'initializing';
     await this.journal.init();
-    const isCloud = isCloudProvider(this.context.provider);
-    const allowFullRepo = this.executionProfile.privacyPolicy.allowFullRepoContext;
     this.messages = [{
       role: 'system',
-      content: await buildSystemPrompt(this.context.cwd, isCloud, allowFullRepo)
+      content: await this.buildCurrentSystemPrompt()
     }];
 
     // Restore previous session memory if available
@@ -351,6 +440,11 @@ export class AgentLoop {
   }
 
   setContext(context: Partial<AgentContext>) {
+    if (context.cwd && context.cwd !== this.context.cwd) {
+      this.projectMemory = new ProjectMemory(context.cwd, (context.sessionDir ?? this.context.sessionDir) ? { storageDir: context.sessionDir ?? this.context.sessionDir } : undefined);
+      this.projectMemoryLoadedForCwd = '';
+      this.lastPromptKey = '';
+    }
     this.context = { ...this.context, ...context };
     if (context.autoApprove !== undefined) {
       this.permissionEngine.setPolicy({ autoApprove: context.autoApprove });
@@ -422,11 +516,10 @@ export class AgentLoop {
   }
 
   async clearHistory() {
-    const isCloud = isCloudProvider(this.context.provider);
-    const allowFullRepo = this.executionProfile.privacyPolicy.allowFullRepoContext;
+    this.smallModelHistory = [];
     this.messages = [{
       role: 'system',
-      content: await buildSystemPrompt(this.context.cwd, isCloud, allowFullRepo)
+      content: await this.buildCurrentSystemPrompt()
     }];
     await this.sessionMemory.clearSession();
   }
@@ -531,10 +624,16 @@ export class AgentLoop {
       });
     }
 
-    let activeTools = allTools;
-    if (!this.executionProfile.privacyPolicy.allowWebAccess) {
-      activeTools = activeTools.filter(t => t.name !== 'fetch_web' && t.name !== 'search_web');
-    }
+    const effectiveMode = this.pinnedMode ?? (userInput ? inferTaskMode(userInput) : this.activeMode);
+    this.activeMode = effectiveMode;
+    await this.refreshSystemPrompt(effectiveMode);
+    const activeTools = requestTools(
+      this.context,
+      allTools,
+      this.executionProfile.privacyPolicy.allowWebAccess,
+      userInput ?? '',
+      effectiveMode
+    );
 
     const outgoingMessages = this.prepareMessagesForProvider(this.messages);
     const chatOpts: import('../providers/types.js').ChatOptions = {
@@ -608,6 +707,17 @@ export class AgentLoop {
     }
 
     this.contextEngine.setObjective(userInput);
+    const effectiveMode = this.pinnedMode ?? inferTaskMode(userInput);
+    this.activeMode = effectiveMode;
+    const isReadOnlyMode = effectiveMode === 'ask' || effectiveMode === 'plan' || effectiveMode === 'review' || effectiveMode === 'research';
+    this.smallModelHistory = [];
+
+    // Ensure system prompt reflects active mode and project memory before starting turn
+    const memSummary = await this.ensureProjectMemoryLoaded();
+    const expectedPromptKey = `${this.context.cwd}|${isCloudProvider(this.context.provider)}|${this.executionProfile.privacyPolicy.allowFullRepoContext}|${compactModel(this.context)}|${effectiveMode}|${memSummary}`;
+    if (this.lastPromptKey !== expectedPromptKey) {
+      await this.refreshSystemPrompt(effectiveMode);
+    }
 
     await this.journal.init();
     await this.journal.recordEvent('task_started', {
@@ -640,6 +750,9 @@ export class AgentLoop {
     const ABSOLUTE_MAX_STEPS = isCloud ? 250 : 120;
     let safetyCeiling = Math.min(this.executionProfile.safetyCeiling, ABSOLUTE_MAX_STEPS);
     let stepCount = 0;
+    let retriedArguments = false;
+    let argumentCorrection: string | undefined;
+    let consecutiveGuardBlocks = 0;
     let readStepCount = 0;
     let hasModifiedCode = false;
     let disableThinkingForNextCall = false;
@@ -703,7 +816,7 @@ export class AgentLoop {
       actionNudgeGiven: false
     };
 
-    const taskRequestsModification = /\b(add|fix|edit|modify|update|change|create|implement|style|improve|refactor|remove|delete|write|build|setup|redesign)\b/i.test(userInput);
+    const taskRequestsModification = !isReadOnlyMode && /\b(add|fix|edit|modify|update|change|create|implement|style|improve|refactor|remove|delete|write|build|setup|redesign)\b/i.test(userInput);
 
     while (stepCount < safetyCeiling) {
       if (effectiveSignal.aborted) {
@@ -715,7 +828,14 @@ export class AgentLoop {
       // Run working synthesis when approaching context boundary
       let synthesizedFindings: string | undefined;
       const currentMsgTokens = this.contextEngine.estimateMessagesTokens(this.messages);
-      const toolTokens = this.contextEngine.estimateToolsTokens(allTools);
+      let activeTools = requestTools(
+        this.context,
+        allTools,
+        this.executionProfile.privacyPolicy.allowWebAccess,
+        userInput,
+        effectiveMode
+      );
+      const toolTokens = this.contextEngine.estimateToolsTokens(activeTools);
       const maxTokens = this.contextEngine.getMaxTokens();
       const hasSynthesisHeadroom = currentMsgTokens + toolTokens < maxTokens - 1500;
 
@@ -745,7 +865,11 @@ export class AgentLoop {
 
       // Compact context respecting prefix stability
       const compactionRunsBefore = this.contextEngine.getStats().compactionRuns;
-      const compacted = this.contextEngine.compactMessages(this.messages, synthesizedFindings);
+      const compacted = this.contextEngine.compact(this.messages, {
+        synthesizedFindings,
+        toolOverhead: toolTokens,
+        activeGoal: userInput
+      });
       if (compacted !== this.messages) {
         this.messages = compacted;
       }
@@ -759,6 +883,7 @@ export class AgentLoop {
         progress.obsessedFilePath = '';
         readStepCount = 0;
         progress.recentToolSignatures = [];
+        this.smallModelHistory = [];
       }
 
       // AUTONOMOUS ACTION GATE & POST-VERIFICATION TOOL RESTRICTION:
@@ -774,10 +899,6 @@ export class AgentLoop {
         !lastVerifPassed &&
         (Boolean(progress.singleFileObsession) || readStepCount >= this.executionProfile.maxExplorationReads);
 
-      let activeTools = allTools;
-      if (!this.executionProfile.privacyPolicy.allowWebAccess) {
-        activeTools = activeTools.filter(t => t.name !== 'fetch_web' && t.name !== 'search_web');
-      }
       if (lastVerifPassed) {
         // A passed verification belongs to the current file contents. Expose no tools:
         // post-verification edits or shell commands would invalidate the result.
@@ -836,7 +957,11 @@ export class AgentLoop {
       }
 
       // Pre-flight spending control: evaluate conservative projected request cost BEFORE dispatching
-      const outgoingMessages = this.prepareMessagesForProvider(compacted);
+      const outgoingMessages = [...this.prepareMessagesForProvider(compacted)];
+      if (argumentCorrection) {
+        outgoingMessages.push({ role: 'user', content: argumentCorrection });
+        argumentCorrection = undefined;
+      }
       // Post-Compaction Handshake:
       // If compaction occurred in this turn, inject an imperative resumption directive
       // to keep open-weights models strictly in tool-calling mode.
@@ -997,6 +1122,13 @@ export class AgentLoop {
       // STATE MACHINE ROUTING
 
       // Outcome A: Provider Error
+      if (rawError instanceof InvalidToolArguments && !retriedArguments && !effectiveSignal.aborted && stepCount < safetyCeiling) {
+        retriedArguments = true;
+        this.stats.retries++;
+        this.renderer.printWarning('Invalid tool call. Retrying once without executing it.');
+        argumentCorrection = rawError.message + ' No tool ran. Retry using the available tools or answer directly.';
+        continue;
+      }
       if (outcome.type === 'PROVIDER_ERROR_RETRYABLE' || outcome.type === 'PROVIDER_ERROR_FATAL') {
         if (outcome.type === 'PROVIDER_ERROR_RETRYABLE' && progress.consecutiveNoProgressCount < 3) {
           progress.consecutiveNoProgressCount++;
@@ -1094,7 +1226,7 @@ export class AgentLoop {
         }
 
         // Anti-Procrastination Nudge: If user requested code modification on a local model, but model only returned text without edits
-        if (!isCloud && !hasModifiedCode && readStepCount >= 1 && !progress.actionNudgeGiven) {
+        if (!isCloud && !isReadOnlyMode && !hasModifiedCode && readStepCount >= 1 && !progress.actionNudgeGiven) {
           const isModificationRequest = /\b(add|fix|edit|modify|update|change|create|implement|style|improve|refactor|remove|delete|write|build|setup|redesign)\b/i.test(userInput);
           if (isModificationRequest) {
             progress.actionNudgeGiven = true;
@@ -1143,6 +1275,7 @@ export class AgentLoop {
           if (repairResult.status === 'passed') {
             if (repairResult.vResult?.command) {
               this.renderer.printSuccess(`Verification passed: \`${repairResult.vResult.command}\` exited with 0 errors.`);
+              await this.recordVerifiedCommandMemory(repairResult.vResult.command);
             }
           } else if (repairResult.status === 'inconclusive') {
             if (repairResult.vResult?.command) {
@@ -1280,8 +1413,63 @@ export class AgentLoop {
         continue;
       }
 
+      // Progress Guard 0: Small-model pre-dispatch check (duplicate reads, repetition loops, placeholder paths)
+      let dispatchCalls = toolCalls;
+      if (compactModel(this.context)) {
+        const knownPaths = collectKnownPaths(
+          this.messages,
+          this.contextEngine.getTaskState().relevantFiles,
+          this.context.cwd
+        );
+        const allowedCalls: typeof toolCalls = [];
+        const blockedResponses: ChatMessage[] = [];
+        for (const call of toolCalls) {
+          const inspection = inspectSmallModelToolCall({
+            history: this.smallModelHistory,
+            toolName: call.function.name,
+            args: (call.function.arguments || {}) as Record<string, unknown>,
+            knownPaths,
+            cwd: this.context.cwd
+          });
+          if (inspection.action === 'block') {
+            this.stats.progressLoopsDetected++;
+            this.stats.recoveries++;
+            this.stats.failedToolCalls++;
+            const msg = `[SMALL-MODEL GUARD BLOCKED] ${inspection.message || 'Repeated or invalid tool call blocked.'} Choose a different action or answer directly.`;
+            this.renderer.printWarning(`Blocked ${call.function.name}: ${inspection.message || 'guard triggered'}`);
+            blockedResponses.push({
+              role: 'tool',
+              name: call.function.name,
+              tool_call_id: call.id,
+              content: msg
+            });
+          } else {
+            allowedCalls.push(call);
+          }
+        }
+        if (blockedResponses.length > 0) {
+          for (const resp of blockedResponses) {
+            this.messages.push(resp);
+          }
+          if (allowedCalls.length === 0) {
+            consecutiveGuardBlocks++;
+            if (consecutiveGuardBlocks >= 3) {
+              const haltMsg = '[SMALL-MODEL GUARD HALT] Stopped after repeated blocked tool calls (duplicate reads, loop, or placeholder path). Review the latest observations before retrying.';
+              this.renderer.printWarning(haltMsg);
+              this.messages.push({ role: 'assistant', content: haltMsg });
+              break;
+            }
+            continue;
+          }
+          consecutiveGuardBlocks = 0;
+          dispatchCalls = allowedCalls;
+        } else {
+          consecutiveGuardBlocks = 0;
+        }
+      }
+
       // Delegate tool batch execution to TurnExecutor
-      const batchOutcome = await this.turnExecutor.executeTurnBatch(toolCalls, this.context, {
+      const batchOutcome = await this.turnExecutor.executeTurnBatch(dispatchCalls, this.context, {
         profile: this.executionProfile,
         progress,
         stepCount,
@@ -1298,6 +1486,18 @@ export class AgentLoop {
         recoveryController: this.recoveryController,
         contextEngine: this.contextEngine
       });
+
+      for (const res of batchOutcome.results) {
+        this.smallModelHistory.push({
+          name: res.toolName,
+          args: (res.arguments || {}) as Record<string, unknown>,
+          result: res.output,
+          isError: res.isError
+        });
+        if (res.toolName === 'run_command' && !res.isError && typeof res.arguments?.command === 'string') {
+          await this.recordVerifiedCommandMemory(res.arguments.command);
+        }
+      }
 
       hasModifiedCode = batchOutcome.hasModifiedCode;
       readStepCount = batchOutcome.readStepCount;

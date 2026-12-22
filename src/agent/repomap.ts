@@ -60,25 +60,38 @@ export class RepoMapGenerator {
   private cwd: string;
   private cachedMap: string | null = null;
   private cachedAt: number = 0;
+  private cachedKey: string = '';
 
   constructor(cwd: string) {
     this.cwd = cwd;
+  }
+
+  invalidateCache(): void {
+    this.cachedMap = null;
+    this.cachedAt = 0;
+    this.cachedKey = '';
   }
 
   /**
    * Generates a high-density, PageRank-ranked repository map.
    */
   async generateMap(maxFiles: number = 50, maxTokens: number = 2500, focusFiles?: string[]): Promise<string> {
+    const safeMaxFiles = Math.max(1, Math.floor(maxFiles));
+    const safeMaxTokens = Math.max(50, Math.floor(maxTokens));
     const now = Date.now();
-    if (this.cachedMap && now - this.cachedAt < 60000 && !focusFiles) {
+    const cacheKey = `${safeMaxFiles}:${safeMaxTokens}`;
+    if (this.cachedMap !== null && this.cachedKey === cacheKey && now - this.cachedAt < 60000 && !focusFiles) {
       return this.cachedMap;
     }
 
     try {
-      const sourceFiles = await this.discoverSourceFiles(this.cwd, maxFiles * 2);
+      const sourceFiles = await this.discoverSourceFiles(this.cwd, safeMaxFiles * 2);
       if (sourceFiles.length === 0) {
-        this.cachedMap = '';
-        this.cachedAt = now;
+        if (!focusFiles) {
+          this.cachedMap = '';
+          this.cachedAt = now;
+          this.cachedKey = cacheKey;
+        }
         return '';
       }
 
@@ -99,48 +112,59 @@ export class RepoMapGenerator {
         return '';
       }
 
+      const normalizedFocus = focusFiles?.map(f => {
+        const norm = path.isAbsolute(f) ? path.relative(this.cwd, f) : f;
+        return norm.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
+      }).filter(Boolean);
+
       // Compute PageRank over file dependency graph
-      this.computePageRank(entries, symbolToFile, focusFiles);
+      this.computePageRank(entries, symbolToFile, normalizedFocus);
 
       // Sort by PageRank score (with architectural entrypoint boost and focus boost)
       entries.sort((a, b) => {
-        const scoreA = this.calculateEntryScore(a, focusFiles);
-        const scoreB = this.calculateEntryScore(b, focusFiles);
+        const scoreA = this.calculateEntryScore(a, normalizedFocus);
+        const scoreB = this.calculateEntryScore(b, normalizedFocus);
         return scoreB - scoreA;
       });
 
-      const selectedEntries = entries.slice(0, maxFiles);
+      const selectedEntries = entries.slice(0, safeMaxFiles);
 
       const outputParts: string[] = ['## Repository Codebase Map (Exported Symbols & Architecture):'];
-      let estimatedChars = 0;
-      const charBudget = maxTokens * 3.5;
+      let estimatedChars = outputParts[0].length;
+      // Use tighter chars/token ratio for compact maps since symbol signatures are punctuation-heavy.
+      const charsPerToken = safeMaxTokens <= 1000 ? 2.8 : 3.2;
+      const charBudget = Math.floor(safeMaxTokens * charsPerToken);
+      let includedFiles = 0;
 
       for (const entry of selectedEntries) {
         let fileLine = `• ${entry.relativePath} (${entry.lineCount} lines)`;
         if (entry.symbols.length > 0) {
           const syms = entry.symbols
-            .slice(0, 10)
+            .slice(0, safeMaxTokens <= 1000 ? 6 : 10)
             .map(s => `    ${s.kind} ${s.name}${s.signature ? `(${s.signature})` : ''}`)
             .join('\n');
           fileLine += `:\n${syms}`;
-          if (entry.symbols.length > 10) {
-            fileLine += `\n    ... [${entry.symbols.length - 10} more symbols]`;
+          const maxSyms = safeMaxTokens <= 1000 ? 6 : 10;
+          if (entry.symbols.length > maxSyms) {
+            fileLine += `\n    ... [${entry.symbols.length - maxSyms} more symbols]`;
           }
         }
 
-        if (estimatedChars + fileLine.length > charBudget) {
-          outputParts.push(`  ... [${entries.length - outputParts.length + 1} additional files indexed in project]`);
+        if (includedFiles > 0 && estimatedChars + fileLine.length + 1 > charBudget) {
+          outputParts.push(`  ... [${entries.length - includedFiles} additional files indexed in project]`);
           break;
         }
 
         outputParts.push(fileLine);
-        estimatedChars += fileLine.length + 2;
+        estimatedChars += fileLine.length + 1;
+        includedFiles++;
       }
 
       const finalMap = outputParts.join('\n');
       if (!focusFiles) {
         this.cachedMap = finalMap;
         this.cachedAt = now;
+        this.cachedKey = cacheKey;
       }
       return finalMap;
     } catch {
@@ -166,14 +190,16 @@ export class RepoMapGenerator {
       const entry = entries[u];
       const targetIndices = new Set<number>();
 
-      // 1. Edges from explicit relative imports
+      // 1. Edges from explicit relative imports (also resolve TS ESM .js/.mjs/.cjs -> .ts/.tsx)
       for (const imp of entry.imports) {
-        // Resolve relative import path against entry.relativePath
         const dir = path.dirname(entry.relativePath);
         const resolvedBase = path.normalize(path.join(dir, imp)).replace(/\\/g, '/');
-        // Match exact or with common extensions
-        for (const ext of ['', '.ts', '.tsx', '.js', '.jsx', '.mjs', '/index.ts', '/index.js']) {
-          const candidate = resolvedBase + ext;
+        const strippedBase = resolvedBase.replace(/\.(?:js|jsx|mjs|cjs)$/i, '');
+        const candidates = [
+          resolvedBase,
+          ...['', '.ts', '.tsx', '.js', '.jsx', '.mjs', '/index.ts', '/index.js'].map(ext => strippedBase + ext)
+        ];
+        for (const candidate of candidates) {
           if (fileIndices.has(candidate) && fileIndices.get(candidate) !== u) {
             targetIndices.add(fileIndices.get(candidate)!);
             break;
@@ -302,6 +328,10 @@ export class RepoMapGenerator {
 
   private async extractFileSymbols(fullPath: string): Promise<FileMapEntry | null> {
     try {
+      const stat = await fs.stat(fullPath);
+      if (!stat.isFile() || stat.size > 512 * 1024) {
+        return null;
+      }
       const content = await fs.readFile(fullPath, 'utf8');
       const lines = content.split('\n');
       const relativePath = path.relative(this.cwd, fullPath).replace(/\\/g, '/');

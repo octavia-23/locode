@@ -40,40 +40,89 @@ export function isSensitiveFile(filePath: string): boolean {
   // 4. Known secret directory subpaths
   const normalized = filePath.replace(/\\/g, '/').toLowerCase();
   if (
-    normalized.includes('/.aws/credentials') ||
-    normalized.includes('/.docker/config.json') ||
-    normalized.includes('/.ssh/') ||
-    normalized.includes('/.gnupg/')
+    /(?:^|\/)\.aws\/credentials$/.test(normalized) ||
+    /(?:^|\/)\.docker\/config\.json$/.test(normalized) ||
+    /(?:^|\/)\.ssh\//.test(normalized) ||
+    /(?:^|\/)\.gnupg\//.test(normalized)
   ) return true;
 
   return false;
 }
 
 /**
- * Checks whether a file is an unredactable cryptographic secret or binary credential store
+ * Checks whether a file is an unredactable cryptographic secret or credential store
  * that requires explicit user authorization before cloud transmission.
  */
 export function isUnredactableSensitiveFile(filePath: string): boolean {
   if (!filePath || typeof filePath !== 'string') return false;
   const base = path.basename(filePath).toLowerCase();
+  const normalized = filePath.replace(/\\/g, '/').toLowerCase();
 
-  // 1. Binary keystores, certificates, and password databases
-  if (/\.(pkcs12|p12|pfx|jks|keystore|kdbx|der)$/i.test(base)) return true;
+  // 1. Binary keystores, certificates, VPN configs, and password databases
+  if (/\.(pkcs12|p12|pfx|jks|keystore|kdbx|der|ovpn)$/i.test(base)) return true;
 
-  // 2. Raw private key files
-  if (/\.(key|pem)$/i.test(base) && (base.includes('private') || base.includes('secret') || base.startsWith('id_'))) return true;
+  // 2. Raw private key files (including server.key, tls.key, *.key, private/secret/id_ *.pem, SSH keys)
+  if (/\.key$/i.test(base)) return true;
+  if (/\.pem$/i.test(base) && (base.includes('private') || base.includes('secret') || base.includes('key') || base.startsWith('id_'))) return true;
   if (/^id_(rsa|dsa|ecdsa|ed25519)$/i.test(base)) return true;
+
+  // 3. Environment files (exclude inert templates like .env.example / .env.sample / .env.template)
+  if (base === '.env' || (base.startsWith('.env.') && !/\.(example|sample|template|dist)$/i.test(base))) return true;
+
+  // 4. Known high-risk credential files
+  if (
+    base === '.npmrc' ||
+    base === '.netrc' ||
+    base === '.dockercfg' ||
+    base === 'credentials.json' ||
+    base === 'secrets.json' ||
+    base.startsWith('service-account') ||
+    base.startsWith('service_account') ||
+    base.startsWith('client_secret')
+  ) {
+    return true;
+  }
+
+  // 5. Known secret directory subpaths (handles both absolute and relative paths)
+  if (
+    /(?:^|\/)\.aws\/credentials$/.test(normalized) ||
+    /(?:^|\/)\.docker\/config\.json$/.test(normalized) ||
+    /(?:^|\/)\.gnupg\//.test(normalized) ||
+    (/(?:^|\/)\.ssh\//.test(normalized) && !base.endsWith('.pub'))
+  ) {
+    return true;
+  }
 
   return false;
 }
 
 /**
  * Checks whether a structured property/key name indicates sensitive secret data.
+ * Avoids false positives on ordinary words like author, keyboard, tokens, tokenizer, hotkey.
  */
 export function isSensitiveKeyName(key: string): boolean {
   if (!key || typeof key !== 'string') return false;
-  return /secret|password|passwd|token|apikey|api_key|auth|credential|private_key|privatekey|signing_key|client_secret|access_key|accesskey|encryption_key|master_key|salt|hash|bearer|jwt|passphrase|secret_key|secretkey|session_id|session_token/i.test(key);
+  const k = key.trim();
+  // Explicit camelCase / compound credential names anywhere in the key
+  if (/(?:secret|password|passwd|passphrase|apikey|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|session[_-]?id|bearer[_-]?token|credential|credentials|jwt[_-]?secret|db[_-]?pass)/i.test(k)) {
+    return true;
+  }
+  // Exact or segment-delimited sensitive words (prevents matching author/keyboard/tokens/tokenizer)
+  if (/(?:^|[_.-])(?:token|auth|salt|bearer|jwt|pwd)(?:$|[_.-])/i.test(k)) {
+    return true;
+  }
+  // Split camelCase boundaries for trailing single-word names like `apiToken` or `userAuth`
+  const camelTokens = k.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().split(/[_.-]+/);
+  return camelTokens.some(t => ['token', 'auth', 'secret', 'password', 'passwd', 'passphrase', 'credential', 'credentials', 'apikey', 'salt', 'bearer', 'jwt'].includes(t));
 }
+
+// Segment-delimited regex for key=value / .env lines (avoids keyboard, author, tokens, etc.)
+const SENSITIVE_KV_KEY_PATTERN =
+  '(?:[a-zA-Z0-9_.-]*[_.-])?(?:secret|password|passwd|passphrase|api[_-]?key|apikey|access[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|session[_-]?token|session[_-]?id|bearer[_-]?token|token|auth|credential|credentials|jwt|salt)(?:[_.-][a-zA-Z0-9_.-]*)?';
+const SENSITIVE_KV_LINE_REGEX = new RegExp(
+  `^([ \\t]*(?:export[ \\t]+)?)(${SENSITIVE_KV_KEY_PATTERN})([ \\t]*[:=][ \\t]*)(?:(["'])[^\\r\\n]*?\\4|(["'])[^\\r\\n]*|([^\\r\\n#]+))`,
+  'gim'
+);
 
 /**
  * Redacts values for sensitive keys in structured JSON or Key-Value text (.env format).
@@ -109,10 +158,14 @@ export function redactStructuredContent(text: string): string {
     }
   } catch {}
 
-  // B. Redact Key-Value / .env assignment lines (e.g. DATABASE_PASSWORD=my_db_pass or export SECRET="foo")
+  // B. Redact Key-Value / .env assignment lines (single-line safe; no cross-line swallowing)
   result = result.replace(
-    /^([ \t]*(?:export[ \t]+)?)([a-zA-Z0-9_.-]*(?:secret|password|passwd|token|api_key|apikey|auth|credential|key|salt)[a-zA-Z0-9_.-]*)([ \t]*[:=][ \t]*)(?:(["'])(?:[\s\S]*?)\4|([^\r\n#]+))/gim,
-    (_match, prefix, keyName, separator) => `${prefix}${keyName}${separator}"[REDACTED_SECRET]"`
+    SENSITIVE_KV_LINE_REGEX,
+    (fullMatch, prefix, keyName, separator) => {
+      // Double-check against camelCase / segment-aware key matcher
+      if (!isSensitiveKeyName(keyName)) return fullMatch;
+      return `${prefix}${keyName}${separator}"[REDACTED_SECRET]"`;
+    }
   );
 
   // C. Redact URL query parameters containing credentials (e.g. ?token=secret&api_key=secret)
@@ -141,17 +194,23 @@ export function redactSecrets(text: string): string {
 
   let redacted = redactStructuredContent(text);
 
-  // 1. Private keys
+  // 1. Private keys (PEM & PGP blocks)
   redacted = redacted.replace(
-    /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g,
     '[REDACTED_SECRET]'
   );
 
   // 2. Specific API key patterns
   redacted = redacted.replace(/\bsk-ant-[a-zA-Z0-9_\-]{20,}\b/g, '[REDACTED_SECRET]');
+  redacted = redacted.replace(/\bsk-or-v1-[a-zA-Z0-9]{20,}\b/g, '[REDACTED_SECRET]');
   redacted = redacted.replace(/\bsk-(?:proj-)?[a-zA-Z0-9_\-]{20,}\b/g, '[REDACTED_SECRET]');
   redacted = redacted.replace(/\bAIza[0-9A-Za-z-_]{35}\b/g, '[REDACTED_SECRET]');
   redacted = redacted.replace(/\bgsk_[a-zA-Z0-9]{20,}\b/g, '[REDACTED_SECRET]');
+  redacted = redacted.replace(/\bnvapi-[a-zA-Z0-9_\-]{20,}\b/g, '[REDACTED_SECRET]');
+  redacted = redacted.replace(/\bhf_[a-zA-Z0-9]{20,}\b/g, '[REDACTED_SECRET]');
+  redacted = redacted.replace(/\bglpat-[a-zA-Z0-9_\-]{20,}\b/g, '[REDACTED_SECRET]');
+  redacted = redacted.replace(/\bnpm_[a-zA-Z0-9]{20,}\b/g, '[REDACTED_SECRET]');
+  redacted = redacted.replace(/\bpypi-[a-zA-Z0-9_\-]{20,}\b/g, '[REDACTED_SECRET]');
   redacted = redacted.replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[a-zA-Z0-9]{36,}\b/g, '[REDACTED_SECRET]');
   redacted = redacted.replace(/\bgithub_pat_[a-zA-Z0-9_]{50,}\b/g, '[REDACTED_SECRET]');
   redacted = redacted.replace(/\bxox[baprs]-[0-9a-zA-Z]{10,48}\b/g, '[REDACTED_SECRET]');
@@ -170,19 +229,23 @@ export function redactSecrets(text: string): string {
 }
 
 /**
- * Recursively redacts secrets from any value (string, object, array).
+ * Recursively redacts secrets from any value (string, object, array),
+ * honoring sensitive property names when redacting objects.
  */
-export function redactValue(val: any): any {
+export function redactValue(val: any, keyName?: string): any {
   if (typeof val === 'string') {
+    if (keyName && isSensitiveKeyName(keyName) && val.length > 0 && val !== '[REDACTED_SECRET]') {
+      return '[REDACTED_SECRET]';
+    }
     return redactSecrets(val);
   }
   if (Array.isArray(val)) {
-    return val.map(redactValue);
+    return val.map(item => redactValue(item));
   }
   if (val && typeof val === 'object') {
     const result: Record<string, any> = {};
     for (const [k, v] of Object.entries(val)) {
-      result[k] = redactValue(v);
+      result[k] = redactValue(v, k);
     }
     return result;
   }

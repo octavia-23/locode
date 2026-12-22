@@ -1,6 +1,33 @@
 .dialog.hardware {
-  width: min(560px, 94vw);
+  width: min(620px, 95vw);
   padding: 24px 26px;
+}
+.hwTabs {
+  display: flex;
+  gap: 3px;
+  padding: 3px;
+  margin-bottom: 4px;
+  border-radius: 9px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+}
+.hwTabs button {
+  flex: 1;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 550;
+  border-radius: 7px;
+  color: var(--muted);
+}
+.hwTabs button.active {
+  background: var(--surface);
+  color: var(--text-strong);
+  box-shadow: var(--shadow-selected);
+}
+.hwPerfWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 .hwPanel {
   display: flex;

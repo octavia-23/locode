@@ -6,12 +6,14 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
 import Markdown from 'react-markdown'
 import {
+  Activity,
   ArrowUp,
   Box,
   Brain,
   Bug,
   Check,
   ChevronDown,
+  ChevronRight,
   CircleAlert,
   Cpu,
   FileCode2,
@@ -48,6 +50,7 @@ import {
   type LocalState,
   type ThinkingLevel,
 } from './Library'
+import { Hardware } from './Hardware'
 import mark from '../mark.svg'
 import './style.css'
 
@@ -708,28 +711,26 @@ function App() {
             <Box />
             Models
           </button>
+          <button onClick={() => setModal('Hardware')}>
+            <Activity />
+            Hardware
+          </button>
           <button onClick={() => setModal('Settings')}>
             <Settings2 />
             Settings
           </button>
           <button className="engine" disabled={busy} onClick={providerSettings} title="Inference engine settings">
-            <i
-              className={
-                ready && !local.loading && (config.provider !== 'llamacpp' || local.path || config.endpoint)
-                  ? 'live'
-                  : ''
-              }
-            />
-            {!ready
-              ? 'Connecting…'
-              : local.loading
-                ? 'Preparing model…'
-                : local.path || (config.provider === 'llamacpp' && config.endpoint)
-                  ? 'Model ready'
-                  : config.provider === 'llamacpp'
-                    ? 'No model loaded'
-                    : 'Engine ready'}
             <Cpu />
+            <span>
+              {!ready
+                ? 'Connecting…'
+                : local.loading
+                  ? 'Preparing model…'
+                  : config.provider === 'llamacpp' && config.endpoint
+                    ? 'External engine'
+                    : label(config.provider)}
+            </span>
+            <ChevronRight />
           </button>
         </aside>
       )}
@@ -989,7 +990,13 @@ function App() {
           <div
             role="dialog"
             aria-label={modal}
-            className={modal === 'Models' ? 'dialog library' : 'dialog'}
+            className={
+              modal === 'Models'
+                ? 'dialog library'
+                : modal === 'Hardware'
+                  ? 'dialog hardware'
+                  : 'dialog'
+            }
           >
             <h2>
               {modal}
@@ -997,6 +1004,7 @@ function App() {
                 <X />
               </button>
             </h2>
+            {modal === 'Hardware' && <Hardware />}
             {modal === 'Models' && (
               <Library
                 library={library}

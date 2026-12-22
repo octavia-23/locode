@@ -1,0 +1,124 @@
+.dialog.hardware {
+  width: min(470px, 92vw);
+}
+.hwPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.hwCard {
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+.hwRow {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 13px;
+  color: var(--text);
+}
+.hwRow svg {
+  width: 15px;
+  height: 15px;
+  color: var(--muted);
+  flex: none;
+}
+.hwRow span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 540;
+  min-width: 0;
+}
+.hwRow small {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.hwRow b {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  min-width: 38px;
+  text-align: right;
+  color: var(--text-strong);
+}
+.hwBar {
+  height: 5px;
+  background: var(--line);
+  border-radius: 99px;
+  overflow: hidden;
+  margin-top: 9px;
+}
+.hwBar > div {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--accent);
+  transition: width 0.35s ease;
+}
+.hwBar.gpu > div {
+  background: var(--live);
+}
+.hwProcsHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--muted-heading);
+  font-weight: 550;
+  margin: 8px 2px 0;
+}
+.hwProcsHeader b {
+  font-weight: 500;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.hwProcs {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.hwProc {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 68px 44px 78px 62px;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+  font-size: 12px;
+  color: var(--text);
+}
+.hwProc + .hwProc {
+  border-top: 1px solid var(--line);
+}
+.hwProc span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 520;
+}
+.hwProc small {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.hwProc b {
+  font-weight: 560;
+  color: var(--text-strong);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.hwNote,
+.hwError {
+  font-size: 12px;
+  color: var(--muted);
+  margin: 4px 2px 0;
+}
+.hwError {
+  color: var(--error);
+}

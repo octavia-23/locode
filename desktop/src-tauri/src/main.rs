@@ -1,10 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod bridge;
+mod monitor;
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(bridge::Worker::default())
-        .invoke_handler(tauri::generate_handler![bridge::request])
+        .manage(monitor::Monitor::default())
+        .invoke_handler(tauri::generate_handler![
+            bridge::request,
+            monitor::hardware_stats
+        ])
         .run(tauri::generate_context!())
         .expect("Unable to start Locode");
 }

@@ -370,8 +370,31 @@ export class ContextEngine {
         lastIdx = idx;
       }
 
-      const compactedResult = outputParts.join('\n');
-      if (compactedResult.length < content.length) {
+      let compactedResult = outputParts.join('\n');
+      if (compactedResult.length > maxLen) {
+        // Re-pack keeping strictly matching critical lines within maxLen so compiler errors survive.
+        const strictBudget = Math.max(200, maxLen - 80);
+        const keptLines: string[] = [];
+        let used = 0;
+        let dropped = 0;
+        for (const line of lines) {
+          if (!isCritical(line)) continue;
+          const next = used + line.length + (keptLines.length > 0 ? 1 : 0);
+          if (keptLines.length > 0 && next > strictBudget) {
+            dropped++;
+            continue;
+          }
+          keptLines.push(line.length > strictBudget ? line.slice(0, strictBudget) : line);
+          used = next;
+        }
+        if (keptLines.length > 0) {
+          if (dropped > 0) {
+            keptLines.push(`  ... [${dropped} additional critical lines omitted] ...`);
+          }
+          compactedResult = keptLines.join('\n');
+        }
+      }
+      if (compactedResult.length < content.length && compactedResult.length <= maxLen + 80) {
         const saved = this.estimateTokens(content) - this.estimateTokens(compactedResult);
         if (saved > 0) this.stats.tokensSavedByCompression += saved;
         return `[Compacted Output (${lines.length} lines total, preserving key errors & traces)]:\n${compactedResult}`;
@@ -387,6 +410,51 @@ export class ContextEngine {
     if (saved > 0) this.stats.tokensSavedByCompression += saved;
 
     return `[Output compacted: ${head} ... [${content.length - headChars - tailChars} characters collapsed] ... ${tail}]`;
+  }
+
+  /**
+   * Truncates file-inspection outputs on a clean line boundary without ripping out
+   * middle lines on keywords like "error" or "warning" that naturally appear in source code.
+   */
+  truncateFileOutput(content: string, maxLen: number, toolName: string = 'view_file'): string {
+    if (!content || content.length <= maxLen) {
+      return content;
+    }
+
+    const lines = content.split('\n');
+    const noteBudget = 180;
+    const target = Math.max(200, maxLen - noteBudget);
+    const kept: string[] = [];
+    let used = 0;
+    let lastLineNumber: number | undefined;
+
+    for (const line of lines) {
+      const nextLen = used + line.length + (kept.length > 0 ? 1 : 0);
+      if (kept.length > 0 && nextLen > target) {
+        break;
+      }
+      if (kept.length === 0 && line.length > target) {
+        kept.push(line.slice(0, target));
+        used = target;
+        break;
+      }
+      kept.push(line);
+      used = nextLen;
+      const lineMatch = /^\s*(\d+):/.exec(line);
+      if (lineMatch) {
+        lastLineNumber = parseInt(lineMatch[1], 10);
+      }
+    }
+
+    const remainingChars = Math.max(0, content.length - used);
+    const saved = this.estimateTokens(content) - this.estimateTokens(kept.join('\n'));
+    if (saved > 0) this.stats.tokensSavedByCompression += saved;
+
+    const hint = toolName === 'view_file' && lastLineNumber !== undefined
+      ? `[Output truncated at line ${lastLineNumber} (${remainingChars} chars remaining) to fit tool budget. Call view_file with start_line=${lastLineNumber + 1} to continue reading.]`
+      : `[Output truncated (${remainingChars} chars remaining) to fit tool budget. Call view_file with start_line/end_line or search_code for specific sections.]`;
+
+    return `${kept.join('\n')}\n${hint}`;
   }
 
   /**
@@ -521,17 +589,23 @@ export class ContextEngine {
     }
 
     const fileEvents: FileEvent[] = [];
+    let lastAssistantToolCalls: ChatMessage['tool_calls'] | undefined;
 
     for (let i = 0; i < messages.length; i++) {
       const msg = messages[i];
       const turn = messageTurns[i];
 
-      // Check preceding assistant message for tool_calls if msg is a tool response
+      if (msg.role === 'assistant') {
+        lastAssistantToolCalls = msg.tool_calls;
+      }
+
+      // Match tool response against the preceding assistant's tool_calls (handles parallel batches)
       let toolCallName: string | undefined;
       let toolCallArgs: any;
-      if (msg.role === 'tool' && i > 0 && messages[i - 1].role === 'assistant') {
-        const prevAssistant = messages[i - 1];
-        const tc = prevAssistant.tool_calls?.find(c => c.id === msg.tool_call_id) || prevAssistant.tool_calls?.[0];
+      if (msg.role === 'tool' && lastAssistantToolCalls && lastAssistantToolCalls.length > 0) {
+        const tc = msg.tool_call_id
+          ? lastAssistantToolCalls.find(c => c.id === msg.tool_call_id)
+          : (lastAssistantToolCalls.length === 1 ? lastAssistantToolCalls[0] : undefined);
         if (tc) {
           toolCallName = tc.function?.name;
           let args = tc.function?.arguments;
@@ -550,24 +624,30 @@ export class ContextEngine {
         let startLine: number | undefined;
         let endLine: number | undefined;
 
-        if (toolCallName === 'view_file' && toolCallArgs?.path) {
+        const viewHeaderMatch = /^File:\s+([^\s\n]+)\s+\(lines\s+(\d+)-(\d+)\s+of\s+(\d+)\)/.exec(msg.content.trim());
+
+        if (toolCallName === 'view_file' && toolCallArgs?.path && !toolCallArgs?.outline) {
           isRead = true;
           filePath = String(toolCallArgs.path);
-          if (toolCallArgs.startLine !== undefined) startLine = Number(toolCallArgs.startLine);
-          if (toolCallArgs.endLine !== undefined) endLine = Number(toolCallArgs.endLine);
-        } else {
-          const viewMatch = /^File:\s+([^\s\n]+)\s+\(lines\s+(\d+)-(\d+)\s+of\s+(\d+)\)/.exec(msg.content.trim());
-          if (viewMatch) {
-            isRead = true;
-            filePath = viewMatch[1];
-            startLine = parseInt(viewMatch[2], 10);
-            endLine = parseInt(viewMatch[3], 10);
+          if (viewHeaderMatch) {
+            startLine = parseInt(viewHeaderMatch[2], 10);
+            endLine = parseInt(viewHeaderMatch[3], 10);
           } else {
-            const simpleViewMatch = /^File:\s+([^\s\n]+)/.exec(msg.content.trim());
-            if (simpleViewMatch && !msg.content.includes('Successfully')) {
-              isRead = true;
-              filePath = simpleViewMatch[1];
-            }
+            const rawStart = toolCallArgs.start_line ?? toolCallArgs.startLine;
+            const rawEnd = toolCallArgs.end_line ?? toolCallArgs.endLine;
+            if (rawStart !== undefined && Number.isFinite(Number(rawStart))) startLine = Number(rawStart);
+            if (rawEnd !== undefined && Number.isFinite(Number(rawEnd))) endLine = Number(rawEnd);
+          }
+        } else if (viewHeaderMatch) {
+          isRead = true;
+          filePath = viewHeaderMatch[1];
+          startLine = parseInt(viewHeaderMatch[2], 10);
+          endLine = parseInt(viewHeaderMatch[3], 10);
+        } else {
+          const simpleViewMatch = /^File:\s+([^\s\n]+)/.exec(msg.content.trim());
+          if (simpleViewMatch && !msg.content.includes('Successfully')) {
+            isRead = true;
+            filePath = simpleViewMatch[1];
           }
         }
 
@@ -589,13 +669,16 @@ export class ContextEngine {
           }
         }
 
+        const normalizeEventPath = (p: string) =>
+          p.trim().replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').toLowerCase();
+
         if (isRead && filePath) {
           fileEvents.push({
             msgIndex: i,
             turn,
             type: 'read',
             filePath,
-            normPath: filePath.replace(/\\/g, '/').toLowerCase(),
+            normPath: normalizeEventPath(filePath),
             startLine,
             endLine
           });
@@ -605,14 +688,15 @@ export class ContextEngine {
             turn,
             type: 'edit',
             filePath,
-            normPath: filePath.replace(/\\/g, '/').toLowerCase()
+            normPath: normalizeEventPath(filePath)
           });
         }
       }
     }
 
     // Deduplicate stale view_file calls:
-    // If an earlier read is superseded by a subsequent edit or read on the same file with overlapping line range:
+    // Supersede an earlier read ONLY if a later edit modified the file OR a later read
+    // covers the entire earlier line range (never supersede disjoint or partial slices).
     for (let r = 0; r < fileEvents.length; r++) {
       const readEvent = fileEvents[r];
       if (readEvent.type !== 'read') continue;
@@ -626,12 +710,17 @@ export class ContextEngine {
         if (laterEvent.type === 'edit') {
           latestSupersedingTurn = laterEvent.turn;
         } else if (laterEvent.type === 'read') {
-          const rangesOverlap =
-            readEvent.startLine === undefined ||
-            laterEvent.startLine === undefined ||
-            Math.max(readEvent.startLine, laterEvent.startLine) <= Math.min(readEvent.endLine || Infinity, laterEvent.endLine || Infinity);
+          let laterCoversEarlier = false;
+          if (laterEvent.startLine === undefined && laterEvent.endLine === undefined) {
+            // A full-file read supersedes an earlier read of the same file.
+            laterCoversEarlier = true;
+          } else if (readEvent.startLine !== undefined && laterEvent.startLine !== undefined) {
+            const readEnd = readEvent.endLine ?? Infinity;
+            const laterEnd = laterEvent.endLine ?? Infinity;
+            laterCoversEarlier = laterEvent.startLine <= readEvent.startLine && laterEnd >= readEnd;
+          }
 
-          if (rangesOverlap) {
+          if (laterCoversEarlier) {
             latestSupersedingTurn = laterEvent.turn;
           }
         }

@@ -1139,9 +1139,21 @@ You MUST invoke 'edit_file' or 'write_file' to make a meaningful change${targetH
         } catch {}
       }
 
-      const MAX_TOOL_INGEST_CHARS = context.numCtx && context.numCtx >= 65536 ? 40000 : 4000;
+      // Scale per-tool output budget proportionally with context window so local 16K-32K models
+      // actually see full files instead of repeatedly re-reading truncated slices.
+      const ctxSize = context.numCtx || 8192;
+      const MAX_TOOL_INGEST_CHARS =
+        ctxSize >= 65536 ? 40000
+          : ctxSize >= 32768 ? 24000
+            : ctxSize >= 16384 ? 14000
+              : ctxSize >= 8192 ? 8000
+                : 4000;
       if (toolOutput.length > MAX_TOOL_INGEST_CHARS && contextEngine) {
-        toolOutput = contextEngine.compactToolOutput(toolOutput, MAX_TOOL_INGEST_CHARS);
+        if (!executionResult.isError && (toolName === 'view_file' || toolName === 'batch_read_files')) {
+          toolOutput = contextEngine.truncateFileOutput(toolOutput, MAX_TOOL_INGEST_CHARS, toolName);
+        } else {
+          toolOutput = contextEngine.compactToolOutput(toolOutput, MAX_TOOL_INGEST_CHARS);
+        }
       }
 
       toolMessages.push({

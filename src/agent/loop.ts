@@ -122,7 +122,9 @@ export class AgentLoop {
     }
     this.renderer = renderer;
     this.provider = customProvider || createLLMProvider(context);
-    this.contextEngine = new ContextEngine(context.numCtx || 8192, context.cwd);
+    const effectiveNumCtx = context.numCtx || this.provider.getNumCtx?.() || 8192;
+    this.context.numCtx = effectiveNumCtx;
+    this.contextEngine = new ContextEngine(effectiveNumCtx, context.cwd);
     this.context.contextEngine = this.contextEngine;
     this.checkpointManager = new CheckpointManager(context.cwd);
     this.mcpManager = new MCPManager(context.cwd, { trusted: context.trustProjectMcp ?? false });
@@ -640,6 +642,7 @@ export class AgentLoop {
     let stepCount = 0;
     let readStepCount = 0;
     let hasModifiedCode = false;
+    let disableThinkingForNextCall = false;
     let repairAttempts = 0;
     const maxRepairAttempts = 3;
     let turnCost = 0;
@@ -801,7 +804,10 @@ export class AgentLoop {
 
       // Explicit thinkingLevel always overrides the profile default (including 'off' and 'max').
       const explicitLevel = this.context.thinkingLevel;
-      if (explicitLevel === 'off') {
+      if (disableThinkingForNextCall) {
+        disableThinkingForNextCall = false;
+        chatOpts.thinking = { type: 'disabled', budget_tokens: 0, effort: 'none' };
+      } else if (explicitLevel === 'off') {
         chatOpts.thinking = { type: 'disabled', budget_tokens: 0, effort: 'none' };
       } else if (explicitLevel) {
         const levelBudgets: Record<string, number> = {
@@ -1018,6 +1024,9 @@ export class AgentLoop {
             outcome.stopReason === 'length' &&
             ((outcome.usage?.completionTokens || 0) > 0 || Boolean(outcome.reasoningContent));
           if (hitOutputLimit) {
+            if (outcome.reasoningContent) {
+              disableThinkingForNextCall = true;
+            }
             this.renderer.printWarning(
               outcome.reasoningContent
                 ? 'Model used its output token budget on reasoning before answering. Requesting a concise reply...'

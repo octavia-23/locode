@@ -650,9 +650,9 @@ export class StagnationDetector {
         return {
           stagnated: true,
           reason: 'INSPECTION_WITHOUT_ACTION',
-          summary: `Executed ${evidenceWindow.length} consecutive inspection tool calls without applying any workspace edits${isRepeatedTarget ? ' (including repeated inspections of the same targets)' : ''}.`,
+          summary: `Executed ${evidenceWindow.length} consecutive inspection tool calls without making progress${isRepeatedTarget ? ' (including repeated inspections of the same targets)' : ''}.`,
           evidence,
-          suggestedAction: `Stop inspecting. Apply the required changes immediately using 'edit_file' or 'write_file'.`
+          suggestedAction: `Stop repeating inspections. If the user asked a question or review, report your concrete findings now; if an edit is required, apply it with 'edit_file' or 'write_file'.`
         };
       }
     }

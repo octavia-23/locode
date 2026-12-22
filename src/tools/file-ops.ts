@@ -36,6 +36,12 @@ export const viewFileTool: ToolDefinition = {
   needsApproval: false,
   async execute(args, context) {
     try {
+      if (typeof args.path !== 'string' || !args.path.trim() || /[\x00-\x1f]/.test(args.path)) {
+        return {
+          result: `Invalid file path "${args.path}". Use exact paths returned by list_dir or search_code.`,
+          isError: true
+        };
+      }
       const fullPath = resolveSafePath(args.path, context.cwd);
       let content = await fs.readFile(fullPath, 'utf8');
       if (isSensitiveFile(args.path)) {
@@ -107,14 +113,14 @@ export const viewFileTool: ToolDefinition = {
 
 export const batchReadFilesTool: ToolDefinition = {
   name: 'batch_read_files',
-  description: 'Inspect multiple files in a single tool call to understand architecture or dependencies without wasting individual turns.',
+  description: 'Inspect multiple files in a single tool call to understand architecture or dependencies without wasting individual turns. Use exact paths returned by list_dir or search_code.',
   parameters: {
     type: 'object',
     properties: {
       paths: {
         type: 'array',
         items: { type: 'string' },
-        description: 'Array of file paths to read'
+        description: 'Array of existing file paths (relative to workspace or absolute) from list_dir or search_code'
       },
       max_lines_per_file: {
         type: 'number',
@@ -135,9 +141,14 @@ export const batchReadFilesTool: ToolDefinition = {
       const defaultBatchMax = isCloud ? 500 : 200;
       const maxLines = args.max_lines_per_file || defaultBatchMax;
       const results: string[] = [];
+      let errorCount = 0;
+      const targetPaths = paths.slice(0, 10);
 
-      for (const p of paths.slice(0, 10)) { // limit to 10 files per batch
+      for (const p of targetPaths) { // limit to 10 files per batch
         try {
+          if (/[\x00-\x1f]/.test(p)) {
+            throw new Error(`Invalid path containing control characters. Use exact paths returned by list_dir or search_code.`);
+          }
           const fullPath = resolveSafePath(p, context.cwd);
           let content = await fs.readFile(fullPath, 'utf8');
           if (isSensitiveFile(p)) {
@@ -151,7 +162,7 @@ export const batchReadFilesTool: ToolDefinition = {
           
           let fileHeader = `--- File: ${p} (${Math.min(lines.length, maxLines)} of ${lines.length} lines) ---\n`;
           if (lines.length > maxLines) {
-            fileHeader += `[Truncated at line ${maxLines}. Proceed directly to 'edit_file' or use 'search_code' for specific symbols]\n`;
+            fileHeader += `[Truncated at line ${maxLines}. Use 'view_file' with start_line/end_line or 'search_code' for specific symbols]\n`;
           }
 
           results.push(fileHeader + formatted);
@@ -160,11 +171,15 @@ export const batchReadFilesTool: ToolDefinition = {
             context.contextEngine.recordFileRead(p, content);
           }
         } catch (err: any) {
-          results.push(`--- File: ${p} ---\n[Error reading file: ${err.message}]`);
+          errorCount++;
+          results.push(`--- File: ${p} ---\n[Error reading file: ${err.message}. Use exact paths returned by list_dir or search_code.]`);
         }
       }
 
-      return { result: results.join('\n\n') };
+      return {
+        result: results.join('\n\n'),
+        ...(errorCount === targetPaths.length ? { isError: true } : {})
+      };
     } catch (err: any) {
       return { result: `Failed to batch read files: ${err.message}`, isError: true };
     }
@@ -191,6 +206,12 @@ export const writeFileTool: ToolDefinition = {
   needsApproval: true,
   async execute(args, context) {
     try {
+      if (typeof args.path !== 'string' || !args.path.trim() || /[\x00-\x1f]/.test(args.path)) {
+        return {
+          result: `Invalid file path "${args.path}". Use exact paths returned by list_dir or search_code.`,
+          isError: true
+        };
+      }
       const fullPath = resolveSafePath(args.path, context.cwd);
       let existingContent = '';
       try {
@@ -241,6 +262,12 @@ export const editFileTool: ToolDefinition = {
   needsApproval: true,
   async execute(args, context) {
     try {
+      if (typeof args.path !== 'string' || !args.path.trim() || /[\x00-\x1f]/.test(args.path)) {
+        return {
+          result: `Invalid file path "${args.path}". Use exact paths returned by list_dir or search_code.`,
+          isError: true
+        };
+      }
       const fullPath = resolveSafePath(args.path, context.cwd);
       const existing = await fs.readFile(fullPath, 'utf8');
 

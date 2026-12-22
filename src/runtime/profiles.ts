@@ -223,9 +223,9 @@ export interface HarnessExecutionProfile {
 export const LOCAL_CONSERVATIVE_PROFILE: HarnessExecutionProfile = {
   name: 'local-conservative',
   mode: 'local',
-  safetyCeiling: 45,
-  maxExplorationReads: 2,
-  forceMutationAfterReads: true,
+  safetyCeiling: 60,
+  maxExplorationReads: 12,
+  forceMutationAfterReads: false,
   allowParallelTools: false,
   enableThinking: false,
   privacyPolicy: {

@@ -103,9 +103,13 @@ export const listDirTool: ToolDefinition = {
         return { result: `No visible files found in "${relPath}".` };
       }
 
+      const relBase = path.relative(context.cwd, targetDir).replace(/\\/g, '/');
       const output = [
         `Directory listing for "${relPath}" (depth: ${maxDepth}):`,
-        ...filtered.slice(0, 100).map(f => `  ${f}`)
+        ...filtered.slice(0, 100).map(f => {
+          const joined = relBase && relBase !== '.' ? `${relBase}/${f}` : f;
+          return `  ${joined}`;
+        })
       ];
 
       if (filtered.length > 100) {

@@ -123,6 +123,19 @@ export const listDirTool: ToolDefinition = {
   }
 };
 
+function matchesSimpleGlob(fileName: string, globPattern: string): boolean {
+  const escaped = globPattern
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*/g, '.*')
+    .replace(/\?/g, '.');
+  return new RegExp(`^${escaped}$`, 'i').test(fileName);
+}
+
+function formatNoMatches(patternStr: string, rawPath: string): string {
+  const pathNotice = rawPath ? ` in path "${rawPath}"` : '';
+  return `[Search completed: 0 matches found for pattern "${patternStr}"${pathNotice}. The query executed properly, but no matching text exists in the workspace.]`;
+}
+
 /**
  * Searches code using the pure JavaScript fallback with binary filtering and .gitignore support.
  */
@@ -133,13 +146,24 @@ export async function searchCodeFallback(
   maxMatches: number = 100,
   fileGlob?: string | null
 ): Promise<string[]> {
-  const ig = await getIgnoreFilter(cwd);
-  const globPattern = fileGlob ? `**/${fileGlob}` : '**/*';
-  const files = await fg([globPattern], {
-    cwd: searchRoot,
-    onlyFiles: true,
-    dot: false
-  });
+  const rootStat = await fs.stat(searchRoot);
+  const isSingleFile = rootStat.isFile();
+  if (!isSingleFile && !rootStat.isDirectory()) {
+    return [];
+  }
+
+  if (isSingleFile && fileGlob && !matchesSimpleGlob(path.basename(searchRoot), fileGlob)) {
+    return [];
+  }
+
+  const ig = isSingleFile ? null : await getIgnoreFilter(cwd);
+  const filePaths = isSingleFile
+    ? [searchRoot]
+    : (await fg([fileGlob ? `**/${fileGlob}` : '**/*'], {
+        cwd: searchRoot,
+        onlyFiles: true,
+        dot: false
+      })).map(file => path.join(searchRoot, file));
 
   const results: string[] = [];
   let regex: RegExp;
@@ -154,10 +178,9 @@ export async function searchCodeFallback(
     }
   }
 
-  for (const file of files) {
-    const fullPath = path.join(searchRoot, file);
+  for (const fullPath of filePaths) {
     const relToCwd = path.relative(cwd, fullPath).replace(/\\/g, '/');
-    if (ig.ignores(relToCwd)) continue;
+    if (ig && ig.ignores(relToCwd)) continue;
 
     try {
       const buf = await fs.readFile(fullPath);
@@ -219,27 +242,49 @@ export const searchCodeTool: ToolDefinition = {
 
       // Handle tilde paths or relative paths safely
       const searchRoot = rawPath ? resolveSafePath(rawPath.replace(/^~[\\/]/, ''), context.cwd) : context.cwd;
+      const rootStat = await fs.stat(searchRoot);
+      const isSingleFile = rootStat.isFile();
+
+      if (!isSingleFile && !rootStat.isDirectory()) {
+        return { result: formatNoMatches(patternStr, rawPath) };
+      }
+
+      if (isSingleFile && fileGlobFilter && !matchesSimpleGlob(path.basename(searchRoot), fileGlobFilter)) {
+        return { result: formatNoMatches(patternStr, rawPath) };
+      }
+
       const hasRg = await checkRipgrep();
 
       let results: string[] = [];
+      let rgRanCleanly = false;
 
       if (hasRg) {
         try {
           const rgArgs = [
             '--line-number',
-            '--heading',
             '--color', 'never',
             '--max-count', '100',
             '-i'
           ];
 
+          if (isSingleFile) {
+            // Ripgrep omits filename headings on single-file targets, and ignores
+            // --glob filtering on explicit file args; pass --no-ignore so an
+            // explicitly targeted file is always searched.
+            rgArgs.push('--no-heading', '--no-filename', '--no-ignore');
+          } else {
+            rgArgs.push('--heading');
+          }
+
           if (fileGlobFilter) {
-            rgArgs.push('--glob', fileGlobFilter);
+            if (!isSingleFile) {
+              rgArgs.push('--glob', fileGlobFilter);
+            }
             rgArgs.push('-e', '.');
           } else {
             rgArgs.push('-e', patternStr);
           }
-          rgArgs.push(searchRoot);
+          rgArgs.push('--', searchRoot);
 
           const res = await execa('rg', rgArgs, {
             cwd: context.cwd,
@@ -247,9 +292,13 @@ export const searchCodeTool: ToolDefinition = {
             timeout: 10000
           });
 
+          if (res.exitCode === 0 || res.exitCode === 1) {
+            rgRanCleanly = true;
+          }
+
           if (res.exitCode === 0 && res.stdout.trim()) {
             const rawLines = res.stdout.trim().split('\n');
-            let currentFile = '';
+            let currentFile = isSingleFile ? searchRoot : '';
             for (const line of rawLines) {
               if (!line.trim()) continue;
               const match = /^(\d+):(.*)$/.exec(line);
@@ -258,7 +307,7 @@ export const searchCodeTool: ToolDefinition = {
                 const lineText = match[2].trim();
                 const displayLine = lineText.length > 250 ? lineText.slice(0, 250) + '...' : lineText;
                 results.push(`${relFile}:${match[1]}: ${displayLine}`);
-              } else {
+              } else if (!isSingleFile) {
                 currentFile = line.trim();
               }
               if (results.length >= 100) {
@@ -270,17 +319,17 @@ export const searchCodeTool: ToolDefinition = {
         } catch {
           // Fall back to JS implementation if rg encounters an issue
           results = [];
+          rgRanCleanly = false;
         }
       }
 
-      // If ripgrep wasn't available or produced empty/failed fallback
-      if (!hasRg || results.length === 0) {
+      // If ripgrep wasn't available or failed (e.g. invalid regex syntax), use JS fallback
+      if (!hasRg || !rgRanCleanly) {
         results = await searchCodeFallback(fileGlobFilter || patternStr, searchRoot, context.cwd, 100, fileGlobFilter);
       }
 
       if (results.length === 0) {
-        const pathNotice = rawPath ? ` in path "${rawPath}"` : '';
-        return { result: `[Search completed: 0 matches found for pattern "${patternStr}"${pathNotice}. The query executed properly, but no matching text exists in the workspace.]` };
+        return { result: formatNoMatches(patternStr, rawPath) };
       }
 
       return { result: `Matches for "${patternStr}":\n` + results.join('\n') };

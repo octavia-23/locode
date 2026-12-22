@@ -5,6 +5,56 @@ import { CheckpointManager } from '../git/checkpoint.js';
 import { AgentContext, ChatMessage } from '../types.js';
 import { ILLMProvider } from '../providers/types.js';
 import { ExecutionJournal } from '../journal/journal.js';
+import type { VerificationCategory } from '../agent/context.js';
+import type { VerificationCompletedPayload } from '../journal/types.js';
+
+export function classifyVerificationCategory(vResult: VerificationResult): VerificationCategory {
+  if (vResult.status === 'not-run' || !vResult.command) {
+    return 'custom';
+  }
+  const cmd = vResult.command;
+  if (/\b(tsc|typecheck|check|lint|py_compile)\b/i.test(cmd)) {
+    return 'typecheck';
+  }
+  if (/\b(test|pytest|cargo\s+test|go\s+test|jest|vitest|mocha)\b/i.test(cmd)) {
+    return 'test';
+  }
+  if (/\b(build|tsup|webpack|rollup|vite\s+build|cargo\s+build)\b/i.test(cmd)) {
+    return 'build';
+  }
+  return 'custom';
+}
+
+export function summarizeVerificationResult(vResult: VerificationResult): string {
+  const reason = vResult.reason?.trim();
+  const errorOutput = vResult.errorOutput?.trim();
+
+  switch (vResult.status) {
+    case 'passed':
+      return 'Verification passed with 0 errors.';
+    case 'not-run':
+      return reason
+        ? `Verification not run: ${reason}`.slice(0, 500)
+        : 'Verification was not run (no verification command configured).';
+    case 'inconclusive': {
+      const detail = reason || errorOutput;
+      return detail
+        ? `Verification inconclusive: ${detail}`.slice(0, 500)
+        : 'Verification was inconclusive.';
+    }
+    case 'failed':
+      if (errorOutput) {
+        return errorOutput.slice(0, 500);
+      }
+      return reason
+        ? `Verification failed: ${reason}`.slice(0, 500)
+        : 'Verification failed without error output.';
+    default: {
+      const exhaustive: never = vResult.status;
+      return `Verification ended with unexpected status: ${String(exhaustive)}.`;
+    }
+  }
+}
 
 export interface RepairEvaluationResult {
   passed: boolean;
@@ -57,13 +107,14 @@ export class RepairCoordinator {
     const vResult = await CodeVerifier.run(this.cwd);
 
     if (journal) {
-      await journal.recordEvent('verification_completed', {
+      const payload: VerificationCompletedPayload = {
         command: vResult.command || 'verify',
-        category: 'build',
+        category: classifyVerificationCategory(vResult),
         status: vResult.status,
-        passed: vResult.passed,
-        summary: vResult.errorOutput ? vResult.errorOutput.slice(0, 500) : 'Verification passed with 0 errors.'
-      }).catch(() => {});
+        passed: vResult.status === 'passed',
+        summary: summarizeVerificationResult(vResult)
+      };
+      await journal.recordEvent<VerificationCompletedPayload>('verification_completed', payload).catch(() => {});
     }
 
     // Record verification result in stagnation detector

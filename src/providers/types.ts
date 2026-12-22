@@ -2,6 +2,7 @@ import { ChatMessage, ToolDefinition } from '../types.js';
 
 export interface ChatProviderResponse {
   content: string;
+  reasoningContent?: string;
   tool_calls?: Array<{
     id?: string;
     type?: string;
@@ -19,6 +20,9 @@ export interface ChatProviderResponse {
     totalTokens: number;
     durationMs: number;
     tokensPerSecond: number;
+    prefillTokensPerSecond?: number;
+    promptMs?: number;
+    predictedMs?: number;
   };
 }
 

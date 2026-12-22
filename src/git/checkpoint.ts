@@ -12,6 +12,7 @@ export interface Checkpoint {
   id: string;
   timestamp: Date;
   stashCreated: boolean;
+  filesOnly?: boolean;
   stashMessage?: string;
   snapshots: FileSnapshot[];
   preStatus: string;
@@ -68,8 +69,8 @@ export class CheckpointManager {
   /**
    * Creates a snapshot of all uncommitted working changes before the agent begins editing.
    */
-  async createCheckpoint(): Promise<Checkpoint | null> {
-    const isGit = await this.isGitRepo();
+  async createCheckpoint(filesOnly = false): Promise<Checkpoint | null> {
+    const isGit = !filesOnly && await this.isGitRepo();
 
     const timestamp = new Date();
     const id = `locode-checkpoint-${Date.now()}`;
@@ -77,6 +78,7 @@ export class CheckpointManager {
     if (!isGit) {
       // Non-git fallback checkpoint supported via file snapshots
       const cp: Checkpoint = {
+        filesOnly,
         id,
         timestamp,
         stashCreated: false,
@@ -167,7 +169,7 @@ export class CheckpointManager {
     }
 
     // 2. Git-based rollback
-    if (isGit) {
+    if (isGit && !last.filesOnly) {
       try {
         // Reset tracked modifications and remove newly created untracked files
         await execa('git reset --hard HEAD', { cwd: this.cwd, shell: true });

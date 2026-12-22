@@ -27,9 +27,15 @@ export interface ToolDefinition {
   execute: (args: any, context: AgentContext) => Promise<{ result: string; isError?: boolean }>;
 }
 
+export interface ChatImage {
+  url: string;
+  name?: string;
+}
+
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  images?: ChatImage[];
   name?: string;
   tool_call_id?: string;
   tool_calls?: Array<{
@@ -45,6 +51,7 @@ export interface ChatMessage {
 import { HardwareProfile } from './hardware/detector.js';
 import { LlamaRuntimeConfig } from './runtime/profiles.js';
 import type { StagnationThresholds } from './agent/stagnation.js';
+import type { ChatProviderResponse } from './providers/types.js';
 
 export type ProviderType =
   | 'ollama'
@@ -61,6 +68,11 @@ export type ProviderType =
   | 'apinex';
 
 export interface AgentContext {
+  sessionDir?: string;
+  fileCheckpointsOnly?: boolean;
+  onToken?: (token: string) => void;
+  onUsage?: (usage: NonNullable<ChatProviderResponse['usage']>) => void;
+  confirmTool?: (name: string, args: Record<string, unknown>, reason?: string) => Promise<boolean>;
   cwd: string;
   autoApprove: boolean;
   allowTestEdits?: boolean;

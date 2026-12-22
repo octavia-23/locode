@@ -70,6 +70,7 @@ export interface NormalizedGeneration {
   type: GenerationOutcomeType;
   rawContent: string;
   cleanedText: string;
+  reasoningContent?: string;
   toolCalls?: Array<{
     id?: string;
     type?: string;
@@ -297,6 +298,7 @@ export class TurnExecutor {
         type: 'EMPTY_RESPONSE',
         rawContent: '',
         cleanedText: '',
+        ...(response.reasoningContent ? { reasoningContent: response.reasoningContent } : {}),
         stopReason: response.stopReason,
         usage: response.usage
       };

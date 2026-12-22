@@ -271,6 +271,9 @@ export class ContextEngine {
     let total = 0;
     for (const msg of messages) {
       total += this.estimateTokens(msg.content);
+      if (msg.images?.length) {
+        total += msg.images.length * 768;
+      }
       if (msg.tool_calls) {
         total += this.estimateTokens(JSON.stringify(msg.tool_calls));
       }

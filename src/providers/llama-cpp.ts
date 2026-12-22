@@ -106,7 +106,13 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
     }));
 
     const formattedMessages = messages.map(m => {
-      const msg: any = { role: m.role, content: m.content };
+      const content = m.images && m.images.length > 0
+        ? [
+            { type: 'text', text: m.content },
+            ...m.images.map(img => ({ type: 'image_url', image_url: { url: img.url } }))
+          ]
+        : m.content;
+      const msg: any = { role: m.role, content };
       if (m.tool_calls) msg.tool_calls = m.tool_calls;
       if (m.name) msg.name = m.name;
       if (m.tool_call_id) msg.tool_call_id = m.tool_call_id;
@@ -148,12 +154,19 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
           const reader = streamResponse.body.getReader();
           const decoder = new TextDecoder();
           let fullContent = '';
+          let reasoningContent = '';
           const toolCallsAccumulator: Map<number, { id?: string; name: string; arguments: string }> = new Map();
           let usageTokens = { prompt: 0, completion: 0, total: 0 };
           let stopReason: string | undefined;
 
           let firstTokenTime: number = 0;
           let serverReportedTps: number = 0;
+          let serverTimings: {
+            prompt_per_second?: number;
+            predicted_per_second?: number;
+            prompt_ms?: number;
+            predicted_ms?: number;
+          } | undefined;
 
           let buffer = '';
           while (true) {
@@ -171,8 +184,11 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
 
               try {
                 const json = JSON.parse(trimmed.slice(5).trim());
-                if (json.timings?.predicted_per_second) {
-                  serverReportedTps = json.timings.predicted_per_second;
+                if (json.timings) {
+                  serverTimings = json.timings;
+                  if (json.timings.predicted_per_second) {
+                    serverReportedTps = json.timings.predicted_per_second;
+                  }
                 }
 
                 const choice = json.choices?.[0];
@@ -180,6 +196,12 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
                   stopReason = choice.finish_reason;
                 }
                 const delta = choice?.delta;
+                if (delta?.reasoning_content) {
+                  if (!firstTokenTime) {
+                    firstTokenTime = Date.now();
+                  }
+                  reasoningContent += delta.reasoning_content;
+                }
                 if (delta?.content) {
                   if (!firstTokenTime) {
                     firstTokenTime = Date.now();
@@ -256,9 +278,24 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
             : (usageTokens.completion > 0 && generationMs > 0
                 ? usageTokens.completion / (generationMs / 1000)
                 : 0);
+          const prefillMs = firstTokenTime > startTime ? (firstTokenTime - startTime) : 0;
+          const rawPrefillTps = serverTimings
+            ? (serverTimings.prompt_per_second && Number.isFinite(serverTimings.prompt_per_second) && serverTimings.prompt_per_second > 0
+                ? serverTimings.prompt_per_second
+                : 0)
+            : (usageTokens.prompt > 0 && prefillMs > 0
+                ? usageTokens.prompt / (prefillMs / 1000)
+                : 0);
+          const promptMs = serverTimings?.prompt_ms && serverTimings.prompt_ms > 0
+            ? Math.round(serverTimings.prompt_ms)
+            : (prefillMs > 0 ? Math.round(prefillMs) : undefined);
+          const predictedMs = serverTimings?.predicted_ms && serverTimings.predicted_ms > 0
+            ? Math.round(serverTimings.predicted_ms)
+            : undefined;
 
           return {
             content: cleanedContent,
+            ...(reasoningContent ? { reasoningContent } : {}),
             tool_calls: finalToolCalls.length > 0 ? finalToolCalls : undefined,
             stopReason,
             usage: {
@@ -266,7 +303,10 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
               completionTokens: usageTokens.completion,
               totalTokens: usageTokens.total || usageTokens.prompt + usageTokens.completion,
               durationMs,
-              tokensPerSecond: Math.round(tps * 10) / 10
+              tokensPerSecond: Math.round(tps * 10) / 10,
+              ...(rawPrefillTps > 0 ? { prefillTokensPerSecond: Math.round(rawPrefillTps * 10) / 10 } : {}),
+              ...(promptMs !== undefined ? { promptMs } : {}),
+              ...(predictedMs !== undefined ? { predictedMs } : {})
             }
           };
         } else if (!streamResponse.ok) {
@@ -315,6 +355,7 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
     const choice = data.choices?.[0];
     const message = choice?.message || {};
     const content = message.content || '';
+    const reasoningContent = typeof message.reasoning_content === 'string' ? message.reasoning_content : '';
     const stopReason = choice?.finish_reason;
     let toolCalls = message.tool_calls;
     let cleanedContent = content;
@@ -350,9 +391,19 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
     const tps = serverReportedTps > 0
       ? serverReportedTps
       : (completionTokens > 0 && durationMs > 0 ? completionTokens / (durationMs / 1000) : 0);
+    const rawPrefillTps = data.timings?.prompt_per_second && Number.isFinite(data.timings.prompt_per_second) && data.timings.prompt_per_second > 0
+      ? data.timings.prompt_per_second
+      : 0;
+    const promptMs = data.timings?.prompt_ms && data.timings.prompt_ms > 0
+      ? Math.round(data.timings.prompt_ms)
+      : undefined;
+    const predictedMs = data.timings?.predicted_ms && data.timings.predicted_ms > 0
+      ? Math.round(data.timings.predicted_ms)
+      : undefined;
 
     return {
       content: cleanedContent,
+      ...(reasoningContent ? { reasoningContent } : {}),
       tool_calls: toolCalls && toolCalls.length > 0 ? toolCalls : undefined,
       stopReason,
       usage: {
@@ -360,7 +411,10 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
         completionTokens,
         totalTokens,
         durationMs,
-        tokensPerSecond: Math.round(tps * 10) / 10
+        tokensPerSecond: Math.round(tps * 10) / 10,
+        ...(rawPrefillTps > 0 ? { prefillTokensPerSecond: Math.round(rawPrefillTps * 10) / 10 } : {}),
+        ...(promptMs !== undefined ? { promptMs } : {}),
+        ...(predictedMs !== undefined ? { predictedMs } : {})
       }
     };
   }

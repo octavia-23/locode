@@ -96,6 +96,9 @@ export class OllamaProvider implements ILLMProvider {
         role: m.role,
         content: m.content
       };
+      if (m.images && m.images.length > 0) {
+        msg.images = m.images.map(img => img.url.replace(/^data:image\/[^;]+;base64,/i, ''));
+      }
       if (m.tool_calls) {
         msg.tool_calls = m.tool_calls.map(tc => ({
           function: {
@@ -142,6 +145,7 @@ export class OllamaProvider implements ILLMProvider {
         const accumulatedToolCalls: any[] = [];
         let promptTokens = 0;
         let completionTokens = 0;
+        let promptEvalDurationNs = 0;
         let evalDurationNs = 0;
 
         for await (const chunk of stream) {
@@ -154,6 +158,7 @@ export class OllamaProvider implements ILLMProvider {
           }
           if (chunk.prompt_eval_count) promptTokens = chunk.prompt_eval_count;
           if (chunk.eval_count) completionTokens = chunk.eval_count;
+          if (chunk.prompt_eval_duration) promptEvalDurationNs = chunk.prompt_eval_duration;
           if (chunk.eval_duration) evalDurationNs = chunk.eval_duration;
         }
 
@@ -161,6 +166,9 @@ export class OllamaProvider implements ILLMProvider {
         const tps = evalDurationNs > 0
           ? completionTokens / (evalDurationNs / 1e9)
           : (completionTokens / (durationMs / 1000) || 0);
+        const prefillTps = promptEvalDurationNs > 0 && promptTokens > 0
+          ? promptTokens / (promptEvalDurationNs / 1e9)
+          : 0;
 
         let parsedCalls = accumulatedToolCalls;
         let cleanedContent = fullContent;
@@ -181,7 +189,10 @@ export class OllamaProvider implements ILLMProvider {
             completionTokens,
             totalTokens: promptTokens + completionTokens,
             durationMs,
-            tokensPerSecond: Math.round(tps * 10) / 10
+            tokensPerSecond: Math.round(tps * 10) / 10,
+            ...(prefillTps > 0 ? { prefillTokensPerSecond: Math.round(prefillTps * 10) / 10 } : {}),
+            ...(promptEvalDurationNs > 0 ? { promptMs: Math.round(promptEvalDurationNs / 1e6) } : {}),
+            ...(evalDurationNs > 0 ? { predictedMs: Math.round(evalDurationNs / 1e6) } : {})
           }
         };
       } catch (err: any) {
@@ -218,10 +229,14 @@ export class OllamaProvider implements ILLMProvider {
     const durationMs = Date.now() - startTime;
     const promptTokens = response.prompt_eval_count || 0;
     const completionTokens = response.eval_count || 0;
+    const promptEvalDuration = response.prompt_eval_duration || 0;
     const evalDuration = response.eval_duration || 0;
     const tps = evalDuration > 0
       ? completionTokens / (evalDuration / 1e9)
       : (completionTokens / (durationMs / 1000) || 0);
+    const prefillTps = promptEvalDuration > 0 && promptTokens > 0
+      ? promptTokens / (promptEvalDuration / 1e9)
+      : 0;
 
     const content = response.message.content || '';
     let toolCalls = (response.message.tool_calls && response.message.tool_calls.length > 0)
@@ -246,7 +261,10 @@ export class OllamaProvider implements ILLMProvider {
         completionTokens,
         totalTokens: promptTokens + completionTokens,
         durationMs,
-        tokensPerSecond: Math.round(tps * 10) / 10
+        tokensPerSecond: Math.round(tps * 10) / 10,
+        ...(prefillTps > 0 ? { prefillTokensPerSecond: Math.round(prefillTps * 10) / 10 } : {}),
+        ...(promptEvalDuration > 0 ? { promptMs: Math.round(promptEvalDuration / 1e6) } : {}),
+        ...(evalDuration > 0 ? { predictedMs: Math.round(evalDuration / 1e6) } : {})
       }
     };
   }

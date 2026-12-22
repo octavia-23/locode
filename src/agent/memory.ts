@@ -39,9 +39,9 @@ export class SessionMemory {
   private activeSessionFile: string;
   private activeSessionId: string = 'main';
 
-  constructor(cwd: string) {
+  constructor(cwd: string, sessionDir = path.join(cwd, '.locode')) {
     this.cwd = cwd;
-    this.sessionDir = path.join(cwd, '.locode');
+    this.sessionDir = sessionDir;
     this.sessionsDir = path.join(this.sessionDir, 'sessions');
     this.legacySessionFile = path.join(this.sessionDir, 'session.json');
     this.activeSessionFile = path.join(this.sessionDir, 'active_session');
@@ -151,9 +151,10 @@ export class SessionMemory {
       await fs.mkdir(this.sessionsDir, { recursive: true });
       const targetId = sessionData.sessionId || this.activeSessionId || 'main';
 
-      // Keep recent messages
+      // Keep recent messages without raw base64 image payloads so session files stay compact
+      // and reloading a chat on a text-only model never replays unsupported image blocks.
       const nonSystemMessages = sessionData.messages.filter(m => m.role !== 'system');
-      let savedMessages = nonSystemMessages.slice(-30);
+      let savedMessages = nonSystemMessages.slice(-30).map(({ images, ...rest }) => rest);
 
       while (savedMessages.length > 0 && savedMessages[0].role === 'tool') {
         savedMessages.shift();

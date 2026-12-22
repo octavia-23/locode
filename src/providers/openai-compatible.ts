@@ -213,7 +213,13 @@ export class OpenAICompatibleProvider implements ILLMProvider {
 
     const sanitizedInputMessages = redactSecretsFromMessages(messages);
     const formattedMessages = sanitizedInputMessages.map(m => {
-      const msg: any = { role: m.role, content: m.content };
+      const content = m.images && m.images.length > 0
+        ? [
+            { type: 'text', text: m.content },
+            ...m.images.map(img => ({ type: 'image_url', image_url: { url: img.url } }))
+          ]
+        : m.content;
+      const msg: any = { role: m.role, content };
       if (m.tool_calls) msg.tool_calls = m.tool_calls;
       if (m.name) msg.name = m.name;
       if (m.tool_call_id) msg.tool_call_id = m.tool_call_id;
@@ -271,9 +277,17 @@ export class OpenAICompatibleProvider implements ILLMProvider {
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let fullContent = '';
+        let reasoningContent = '';
         const toolAccumulator: Map<number, { id?: string; name: string; arguments: string }> = new Map();
         let stopReason: string | undefined;
         let usageTokens = { prompt: 0, completion: 0, total: 0 };
+        let firstTokenTime = 0;
+        let serverTimings: {
+          prompt_per_second?: number;
+          predicted_per_second?: number;
+          prompt_ms?: number;
+          predicted_ms?: number;
+        } | undefined;
 
         let buffer = '';
         while (true) {
@@ -295,6 +309,9 @@ export class OpenAICompatibleProvider implements ILLMProvider {
             try {
               const json = JSON.parse(jsonStr);
 
+              if (json.timings) {
+                serverTimings = json.timings;
+              }
               if (json.usage) {
                 usageTokens.prompt = json.usage.prompt_tokens || usageTokens.prompt;
                 usageTokens.completion = json.usage.completion_tokens || usageTokens.completion;
@@ -309,12 +326,18 @@ export class OpenAICompatibleProvider implements ILLMProvider {
               }
 
               const delta = choice.delta;
+              if (delta?.reasoning_content) {
+                if (!firstTokenTime) firstTokenTime = Date.now();
+                reasoningContent += delta.reasoning_content;
+              }
               if (delta?.content) {
+                if (!firstTokenTime) firstTokenTime = Date.now();
                 fullContent += delta.content;
                 onToken(delta.content);
               }
 
               if (delta?.tool_calls) {
+                if (!firstTokenTime) firstTokenTime = Date.now();
                 for (const tc of delta.tool_calls) {
                   const idx = tc.index ?? 0;
                   const existing = toolAccumulator.get(idx) || { id: tc.id, name: '', arguments: '' };
@@ -331,12 +354,29 @@ export class OpenAICompatibleProvider implements ILLMProvider {
         }
 
         const durationMs = Date.now() - startTime;
+        const generationMs = firstTokenTime > 0 ? (Date.now() - firstTokenTime) : durationMs;
         const promptTokens = usageTokens.prompt;
         const completionTokens = usageTokens.completion;
         const totalTokens = usageTokens.total || promptTokens + completionTokens;
-        const tps = completionTokens > 0 && durationMs > 0
-          ? completionTokens / (durationMs / 1000)
-          : 0;
+        const tps = serverTimings?.predicted_per_second && serverTimings.predicted_per_second > 0
+          ? serverTimings.predicted_per_second
+          : (completionTokens > 0 && generationMs > 0
+              ? completionTokens / (generationMs / 1000)
+              : 0);
+        const prefillMs = firstTokenTime > startTime ? (firstTokenTime - startTime) : 0;
+        const prefillTps = serverTimings
+          ? (serverTimings.prompt_per_second && Number.isFinite(serverTimings.prompt_per_second) && serverTimings.prompt_per_second > 0
+              ? serverTimings.prompt_per_second
+              : 0)
+          : (promptTokens > 0 && prefillMs > 0
+              ? promptTokens / (prefillMs / 1000)
+              : 0);
+        const promptMs = serverTimings?.prompt_ms && serverTimings.prompt_ms > 0
+          ? Math.round(serverTimings.prompt_ms)
+          : (prefillMs > 0 ? Math.round(prefillMs) : undefined);
+        const predictedMs = serverTimings?.predicted_ms && serverTimings.predicted_ms > 0
+          ? Math.round(serverTimings.predicted_ms)
+          : undefined;
 
         const toolCalls: Array<{ id?: string; type: string; function: { name: string; arguments: any } }> = [];
         for (const [, item] of toolAccumulator) {
@@ -358,6 +398,7 @@ export class OpenAICompatibleProvider implements ILLMProvider {
 
         return {
           content: fullContent,
+          ...(reasoningContent ? { reasoningContent } : {}),
           tool_calls: toolCalls.length > 0 ? toolCalls : undefined,
           stopReason,
           usage: {
@@ -365,7 +406,10 @@ export class OpenAICompatibleProvider implements ILLMProvider {
             completionTokens,
             totalTokens,
             durationMs,
-            tokensPerSecond: Math.round(tps * 10) / 10
+            tokensPerSecond: Math.round(tps * 10) / 10,
+            ...(prefillTps > 0 ? { prefillTokensPerSecond: Math.round(prefillTps * 10) / 10 } : {}),
+            ...(promptMs !== undefined ? { promptMs } : {}),
+            ...(predictedMs !== undefined ? { predictedMs } : {})
           }
         };
       }
@@ -390,6 +434,7 @@ export class OpenAICompatibleProvider implements ILLMProvider {
     const choice = data.choices?.[0];
     const message = choice?.message || {};
     const content = message.content || '';
+    const reasoningContent = typeof message.reasoning_content === 'string' ? message.reasoning_content : '';
     const rawToolCalls = message.tool_calls;
     const stopReason = choice?.finish_reason;
 
@@ -418,12 +463,24 @@ export class OpenAICompatibleProvider implements ILLMProvider {
     const promptTokens = data.usage?.prompt_tokens || 0;
     const completionTokens = data.usage?.completion_tokens || 0;
     const totalTokens = data.usage?.total_tokens || promptTokens + completionTokens;
-    const tps = completionTokens > 0 && durationMs > 0
-      ? completionTokens / (durationMs / 1000)
+    const tps = data.timings?.predicted_per_second && data.timings.predicted_per_second > 0
+      ? data.timings.predicted_per_second
+      : (completionTokens > 0 && durationMs > 0
+          ? completionTokens / (durationMs / 1000)
+          : 0);
+    const prefillTps = data.timings?.prompt_per_second && Number.isFinite(data.timings.prompt_per_second) && data.timings.prompt_per_second > 0
+      ? data.timings.prompt_per_second
       : 0;
+    const promptMs = data.timings?.prompt_ms && data.timings.prompt_ms > 0
+      ? Math.round(data.timings.prompt_ms)
+      : undefined;
+    const predictedMs = data.timings?.predicted_ms && data.timings.predicted_ms > 0
+      ? Math.round(data.timings.predicted_ms)
+      : undefined;
 
     return {
       content,
+      ...(reasoningContent ? { reasoningContent } : {}),
       tool_calls: parsedToolCalls,
       stopReason,
       usage: {
@@ -431,7 +488,10 @@ export class OpenAICompatibleProvider implements ILLMProvider {
         completionTokens,
         totalTokens,
         durationMs,
-        tokensPerSecond: Math.round(tps * 10) / 10
+        tokensPerSecond: Math.round(tps * 10) / 10,
+        ...(prefillTps > 0 ? { prefillTokensPerSecond: Math.round(prefillTps * 10) / 10 } : {}),
+        ...(promptMs !== undefined ? { promptMs } : {}),
+        ...(predictedMs !== undefined ? { predictedMs } : {})
       }
     };
   }

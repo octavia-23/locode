@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import { confirm } from '@inquirer/prompts';
 import chalk from 'chalk';
 import { theme } from '../ui/theme.js';
-import { AgentContext, ChatMessage } from '../types.js';
+import { AgentContext, ChatImage, ChatMessage } from '../types.js';
 import { allTools, toolRegistry, registerDynamicTool, unregisterDynamicTools } from '../tools/index.js';
 import { redactSecrets, redactSecretsFromMessages } from '../utils/secret-redactor.js';
 import { ILLMProvider, getModelCapabilities } from '../providers/types.js';
@@ -126,8 +126,8 @@ export class AgentLoop {
     this.context.contextEngine = this.contextEngine;
     this.checkpointManager = new CheckpointManager(context.cwd);
     this.mcpManager = new MCPManager(context.cwd, { trusted: context.trustProjectMcp ?? false });
-    this.sessionMemory = new SessionMemory(context.cwd);
-    this.journal = new ExecutionJournal({ cwd: context.cwd });
+    this.sessionMemory = new SessionMemory(context.cwd, context.sessionDir);
+    this.journal = new ExecutionJournal({ cwd: context.cwd, journalDir: context.sessionDir });
     this.sessionRunner = new SessionRunner(context.cwd, this.journal, this.sessionMemory);
 
     const isCloud = isCloudProvider(this.context.provider);
@@ -150,6 +150,7 @@ export class AgentLoop {
           this.renderer.stopSpinner();
           this.currentWatchdog?.pause();
           try {
+            if (this.context.confirmTool) return await this.context.confirmTool(toolName, args, reason);
             const detail = args?.command ? ` [${args.command}]` : (args?.path ? ` [${args.path}]` : '');
             return await confirm({
               message: `approve ${theme.accent(toolName)}${theme.secondary(detail)}?${reason ? ` (${reason})` : ''}`,
@@ -585,7 +586,7 @@ export class AgentLoop {
     return outcome;
   }
 
-  async run(userInput: string) {
+  async run(userInput: string, images?: ChatImage[]) {
     if (this.pendingPromptRefresh) {
       await this.pendingPromptRefresh;
       this.pendingPromptRefresh = null;
@@ -596,7 +597,7 @@ export class AgentLoop {
     }
 
     // 1. Create a git checkpoint prior to making any modifications
-    await this.checkpointManager.createCheckpoint();
+    await this.checkpointManager.createCheckpoint(this.context.fileCheckpointsOnly);
 
     // 2. Resolve any @file references in user prompt
     const { processedPrompt, injectedFiles } = await resolveFileMentions(userInput, this.context.cwd);
@@ -627,7 +628,8 @@ export class AgentLoop {
 
     this.messages.push({
       role: 'user',
-      content: finalUserPrompt
+      content: finalUserPrompt,
+      ...(images && images.length > 0 ? { images } : {})
     });
 
     // Adaptive execution budget governed by active HarnessExecutionProfile:
@@ -887,6 +889,7 @@ export class AgentLoop {
           outgoingMessages,
           activeTools,
           (token) => {
+            this.context.onToken?.(token);
             streamedTokens++;
             if (streamedTokens === 1) {
               this.renderer.startSpinner(`generating (${this.context.model})...`);
@@ -928,7 +931,8 @@ export class AgentLoop {
         reconciledCost: reconciled.actualCost,
         costVariance: reconciled.variance,
         proposedToolCallsCount: outcome.toolCalls?.length || 0,
-        hasTextContent: Boolean(outcome.cleanedText)
+        hasTextContent: Boolean(outcome.cleanedText),
+        ...(outcome.reasoningContent ? { hasReasoningContent: true } : {})
       });
 
       // Accumulate usage telemetry and enforce CostPolicy
@@ -938,6 +942,7 @@ export class AgentLoop {
         this.stats.promptTokens += outcome.usage.promptTokens;
         this.stats.completionTokens += outcome.usage.completionTokens;
         this.stats.totalDurationMs += outcome.usage.durationMs;
+        this.context.onUsage?.(outcome.usage);
 
         if (reconciled.isKnown) {
           turnCost = reconciled.reconciledTurnCost;
@@ -990,13 +995,32 @@ export class AgentLoop {
 
         if (action.type === 'warn') {
           this.stats.recoveries++;
-          this.renderer.printWarning(
-            action.message || 'Model generated an empty response without tool calls. Issuing bounded continuation directive...'
-          );
-          this.messages.push({
-            role: 'user',
-            content: action.directive || `[CONTINUATION INSTRUCTION]\nPlease proceed with the next tool call.`
-          });
+          const hitOutputLimit =
+            outcome.stopReason === 'length' &&
+            ((outcome.usage?.completionTokens || 0) > 0 || Boolean(outcome.reasoningContent));
+          if (hitOutputLimit) {
+            this.renderer.printWarning(
+              outcome.reasoningContent
+                ? 'Model used its output token budget on reasoning before answering. Requesting a concise reply...'
+                : 'Model hit the output token limit before emitting a reply or tool call. Requesting a concise reply...'
+            );
+            this.messages.push({
+              role: 'user',
+              content:
+                `[OUTPUT LIMIT REACHED]\n` +
+                `Your previous turn consumed ${outcome.usage?.completionTokens || 'all'} output tokens` +
+                `${outcome.reasoningContent ? ' on internal reasoning' : ''} without returning a final answer or tool call. ` +
+                `Respond concisely right now with your answer or next tool call—do not restart extended reasoning.`
+            });
+          } else {
+            this.renderer.printWarning(
+              action.message || 'Model generated an empty response without tool calls. Issuing bounded continuation directive...'
+            );
+            this.messages.push({
+              role: 'user',
+              content: action.directive || `[CONTINUATION INSTRUCTION]\nPlease proceed with the next tool call.`
+            });
+          }
           continue;
         } else {
           this.renderer.printError(action.message || 'Model returned empty responses repeatedly without progressing. Terminating turn cleanly.');

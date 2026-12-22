@@ -63,9 +63,12 @@ export class LlamaCppRuntime {
   }
 
   getStatus(): RuntimeStatus {
+    const running = this.isOwnedProcess
+      ? Boolean(this.process && !this.process.killed && this.process.exitCode === null && !this.process.signalCode)
+      : this.existingServerActive;
     return {
-      isRunning: this.isOwnedProcess ? Boolean(this.process && !this.process.killed) : this.existingServerActive,
-      isReady: false,
+      isRunning: running,
+      isReady: running && this.existingServerActive,
       pid: this.process?.pid,
       port: this.config.port,
       apiBase: this.getApiBase(),
@@ -118,7 +121,7 @@ export class LlamaCppRuntime {
       }
       const data: any = await res.json();
       const models = (data.data || []).map((m: any) => m.id);
-      if (models.length === 0) {
+      if (models.length === 0 || (this.config.managed && models[0] !== this.config.modelAlias)) {
         this.existingServerActive = false;
         return false;
       }
@@ -160,19 +163,23 @@ export class LlamaCppRuntime {
   async killProcessOnPort(port: number): Promise<void> {
     // Locode must NEVER terminate a process that Locode does not own.
     // Only an actively owned child process spawned by this instance may be terminated.
-    if (this.isOwnedProcess && this.process && !this.process.killed) {
-      try {
-        this.process.kill('SIGTERM');
-      } catch {}
-      this.process = null;
-      this.isOwnedProcess = false;
-    }
+    if (this.isOwnedProcess && this.config.port === port) this.stop();
   }
 
   /**
    * Builds the CLI arguments for llama-server.exe
    */
   buildArgs(flags: BinaryFlagSupport): string[] {
+    if (this.config.managed) {
+      const { modelPath, modelAlias, host, port, contextSize, nGpuLayers, mmprojPath } = this.config;
+      const cpu = nGpuLayers === 0 || !this.config.device;
+      return ['-m', modelPath, '--alias', modelAlias, '--host', host, '--port', String(port),
+        '-c', String(contextSize), '-np', '1', '--jinja', '--no-webui', '--offline',
+        '--reasoning-budget', '1024',
+        '--reasoning-budget-message', 'Let me give my response now.',
+        ...(mmprojPath ? ['--mmproj', mmprojPath, ...(cpu ? ['--no-mmproj-offload'] : [])] : []),
+        ...(cpu ? ['--device', 'none', '-ngl', '0'] : ['--device', this.config.device!])];
+    }
     const args: string[] = [
       '-m', this.config.modelPath,
       '--alias', this.config.modelAlias,
@@ -231,7 +238,7 @@ export class LlamaCppRuntime {
   /**
    * Starts llama-server or connects to an existing instance
    */
-  async ensureReady(onProgress?: (message: string) => void): Promise<{ apiBase: string; reused: boolean }> {
+  async ensureReady(onProgress?: (message: string) => void, signal?: AbortSignal): Promise<{ apiBase: string; reused: boolean }> {
     const startMs = Date.now();
 
     // 1. Verify model file exists
@@ -245,13 +252,13 @@ export class LlamaCppRuntime {
     }
 
     // 2. Check if already running on the configured port
-    if (await this.checkExistingServer()) {
+    if (!this.config.managed && await this.checkExistingServer()) {
       if (onProgress) onProgress(`Existing healthy llama-server detected on port ${this.config.port}. Reusing.`);
       return { apiBase: this.getApiBase(), reused: true };
     }
 
     // 3. Find llama-server binary
-    if (onProgress) onProgress('Locating TurboQuant-enabled llama-server binary...');
+    if (onProgress) onProgress('Locating llama-server...');
     const serverBinary = await RuntimeDetector.findLlamaServer(this.config.serverPath);
     if (!serverBinary) {
       throw new Error(
@@ -278,7 +285,7 @@ export class LlamaCppRuntime {
     }
 
     // 6. Spawn process with bounded retries for flag fallback
-    const maxRetries = 2;
+    const maxRetries = this.config.managed ? 0 : 2;
     let attempt = 0;
     let lastSpawnError: string = '';
 
@@ -301,8 +308,10 @@ export class LlamaCppRuntime {
       }
 
       try {
+        signal?.throwIfAborted();
         await this.spawnServerProcess(serverBinary, args, onProgress);
-        await this.waitForReadiness(onProgress);
+        await this.waitForReadiness(onProgress, signal);
+        this.existingServerActive = true;
         this.startupTimeMs = Date.now() - startMs;
         this.isOwnedProcess = true;
         if (onProgress) onProgress(`Model loaded and server ready in ${(this.startupTimeMs / 1000).toFixed(1)}s!`);
@@ -310,6 +319,7 @@ export class LlamaCppRuntime {
       } catch (err: any) {
         lastSpawnError = err.message;
         this.stop();
+        signal?.throwIfAborted();
         if (attempt > maxRetries) {
           break;
         }
@@ -318,7 +328,7 @@ export class LlamaCppRuntime {
 
     const diagLogs = this.getRecentLogs(15);
     throw new Error(
-      `Failed to start llama-server after ${maxRetries} attempts.\n${lastSpawnError}\n\nServer Diagnostics:\n${diagLogs}`
+      `Failed to start llama-server after ${attempt} attempt(s).\n${lastSpawnError}\n\nServer Diagnostics:\n${diagLogs}`
     );
   }
 
@@ -336,6 +346,8 @@ export class LlamaCppRuntime {
       });
 
       this.process = proc;
+      this.existingServerActive = false;
+      this.isOwnedProcess = true;
 
       let hasStarted = false;
 
@@ -391,12 +403,13 @@ export class LlamaCppRuntime {
   /**
    * Actively polls the /v1/models endpoint until healthy
    */
-  private async waitForReadiness(onProgress?: (msg: string) => void): Promise<void> {
+  private async waitForReadiness(onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<void> {
     const timeoutMs = 90000; // 90 seconds max for 35B model load
     const intervalMs = 1500;
     const start = Date.now();
 
     while (Date.now() - start < timeoutMs) {
+      signal?.throwIfAborted();
       if (this.process && this.process.exitCode !== null) {
         throw new Error(`llama-server process exited unexpectedly with code ${this.process.exitCode}`);
       }
@@ -405,7 +418,12 @@ export class LlamaCppRuntime {
         const url = `http://${this.config.host}:${this.config.port}/v1/models`;
         const res = await fetch(url, { signal: AbortSignal.timeout(1000) });
         if (res.ok) {
-          return;
+          if (this.config.managed) {
+            const data = await res.json() as { data: {id:string}[] };
+            if (data.data.some(m => m.id === this.config.modelAlias)) return;
+          } else {
+            return;
+          }
         }
       } catch {}
 
@@ -421,6 +439,7 @@ export class LlamaCppRuntime {
   }
 
   stop() {
+    this.existingServerActive = false;
     if (this.process && !this.process.killed && this.isOwnedProcess) {
       try {
         this.process.kill('SIGTERM');

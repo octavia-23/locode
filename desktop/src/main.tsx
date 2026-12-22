@@ -496,6 +496,7 @@ function App() {
     type: string
     path?: string
     modelId?: string
+    quantId?: string
     context?: number
     mmproj?: string | null
     thinking?: ThinkingLevel
@@ -1241,13 +1242,14 @@ function App() {
                       <label>
                         KV cache
                         <select
-                          value={engineDraft.cacheTypeK || 'f16'}
+                          value={engineDraft.cacheTypeK || 'auto'}
                           onChange={(e) => {
-                            const val = e.target.value === 'f16' ? undefined : e.target.value
+                            const val = e.target.value === 'auto' ? undefined : e.target.value
                             setEngineDraft((prev) => ({ ...prev, cacheTypeK: val, cacheTypeV: val }))
                           }}
                         >
-                          <option value="f16">f16 (default)</option>
+                          <option value="auto">Auto (q8 → q4 → f16)</option>
+                          <option value="f16">f16 (force default)</option>
                           <option value="q8_0">q8_0 (less VRAM)</option>
                           <option value="q4_0">q4_0 (smallest)</option>
                           <option value="bf16">bf16</option>
@@ -1312,7 +1314,7 @@ function App() {
                   {draft.provider === 'llamacpp'
                     ? draft.endpoint.trim()
                       ? 'Connects directly to an external llama-server, Strata, or OpenAI-compatible endpoint.'
-                      : 'Swap the engine binary (e.g. CUDA llama.cpp or Strata) or tune flags. Saving restarts the active model.'
+                      : 'Swap the engine binary (e.g. a CUDA llama.cpp build) or tune flags. For Strata, use Server URL above. Saving restarts the active model.'
                     : 'Use the model ID from your provider or local server.'}
                 </p>
                 <div className="actions">

@@ -466,6 +466,48 @@ export function recommendedKvCache(freeDedicatedMb: number, contextSize: number)
   return 'q8_0'
 }
 
+export type KvAttempt = {
+  cacheTypeK?: string
+  cacheTypeV?: string
+  auto: boolean
+}
+
+// Builds an ordered KV-cache attempt plan that preserves the user's chosen context size.
+// Explicit KV settings or extra CLI flags are always respected verbatim (no silent downgrade).
+// In Auto mode on GPU:
+//   - Constrained GPUs (<= 8 GiB free) at >= 16K: q8_0 -> q4_0 -> f16
+//   - Spacious GPUs (> 8 GiB free) at >= 64K:    f16 -> q8_0 -> q4_0
+//   - Small contexts (< 16K) or CPU:             default f16 only
+export function buildKvFallbackPlan(
+  freeDedicatedMb: number,
+  contextSize: number,
+  explicitCacheTypeK?: string,
+  explicitCacheTypeV?: string,
+  hasExtraKvFlag: boolean = false,
+): KvAttempt[] {
+  if (hasExtraKvFlag || explicitCacheTypeK || explicitCacheTypeV) {
+    return [{ cacheTypeK: explicitCacheTypeK, cacheTypeV: explicitCacheTypeV, auto: false }]
+  }
+  if (!Number.isFinite(freeDedicatedMb) || !Number.isFinite(contextSize) || freeDedicatedMb <= 0) {
+    return [{ cacheTypeK: undefined, cacheTypeV: undefined, auto: false }]
+  }
+  if (freeDedicatedMb <= 8192 && contextSize >= 16384) {
+    return [
+      { cacheTypeK: 'q8_0', cacheTypeV: 'q8_0', auto: true },
+      { cacheTypeK: 'q4_0', cacheTypeV: 'q4_0', auto: true },
+      { cacheTypeK: undefined, cacheTypeV: undefined, auto: false },
+    ]
+  }
+  if (freeDedicatedMb > 8192 && contextSize >= 65536) {
+    return [
+      { cacheTypeK: undefined, cacheTypeV: undefined, auto: false },
+      { cacheTypeK: 'q8_0', cacheTypeV: 'q8_0', auto: true },
+      { cacheTypeK: 'q4_0', cacheTypeV: 'q4_0', auto: true },
+    ]
+  }
+  return [{ cacheTypeK: undefined, cacheTypeV: undefined, auto: false }]
+}
+
 export function isMmprojFile(path: string): boolean {
   const name = basename(path)
   return /\.gguf$/i.test(name) && /(?:^|[-_.])mmproj(?:[-_.]|$)/i.test(name)

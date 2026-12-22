@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { HardwareDetector } from '../src/hardware/detector.js'
 import { getSharedLlamaRuntime } from '../src/providers/factory.js'
 import {
+  buildKvFallbackPlan,
   catalog,
   download,
   checkGGUF,
@@ -17,7 +18,6 @@ import {
   quantFit,
   recommend,
   recommendQuant,
-  recommendedKvCache,
   resolveContext,
   resolveQuant,
   type EngineConfig,
@@ -260,13 +260,15 @@ export async function activate(
         : selectedDevice && /GeForce|Radeon RX|Arc\(TM\) [AB]\d/i.test(selectedDevice.name)
           ? selectedDevice.freeMb
           : 0
-    const autoKv = !cpu && !hasExplicitKv ? recommendedKvCache(freeDedicatedMb, contextSize) : undefined
-    const kvAttempts: Array<{ cacheTypeK?: string; cacheTypeV?: string; auto: boolean }> = autoKv
-      ? [
-          { cacheTypeK: autoKv, cacheTypeV: autoKv, auto: true },
-          { cacheTypeK: undefined, cacheTypeV: undefined, auto: false },
-        ]
-      : [{ cacheTypeK: engine.cacheTypeK, cacheTypeV: engine.cacheTypeV, auto: false }]
+    const kvAttempts = cpu
+      ? [{ cacheTypeK: engine.cacheTypeK, cacheTypeV: engine.cacheTypeV, auto: false }]
+      : buildKvFallbackPlan(
+          freeDedicatedMb,
+          contextSize,
+          engine.cacheTypeK,
+          engine.cacheTypeV,
+          hasExtraKvFlag,
+        )
     const update = (text: string) => report('localProgress', { text })
     for (let i = 0; i < kvAttempts.length; i++) {
       const kvAttempt = kvAttempts[i]
@@ -318,8 +320,13 @@ export async function activate(
       } catch (error) {
         await stopLocal()
         signal.throwIfAborted()
-        if (kvAttempt.auto && i + 1 < kvAttempts.length) {
-          update(`GPU load with ${kvAttempt.cacheTypeK} KV cache failed. Retrying with default f16…`)
+        if (i + 1 < kvAttempts.length) {
+          const nextAttempt = kvAttempts[i + 1]
+          const triedLabel = kvAttempt.cacheTypeK || 'f16'
+          const nextLabel = nextAttempt.cacheTypeK || 'f16'
+          update(
+            `GPU load with ${triedLabel} KV cache failed at ${Math.round(contextSize / 1024)}K. Retrying with ${nextLabel}…`,
+          )
           continue
         }
         if (cpu) throw error

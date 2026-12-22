@@ -64,6 +64,8 @@ export type LocalState = {
   name?: string
   backend?: string
   context?: number
+  kvCache?: string
+  autoKv?: boolean
   thinking?: string
   thinkingCaps?: { supported: boolean; efforts: string[] }
   mmproj?: string
@@ -350,6 +352,7 @@ export function Library({
             <i className="live" />
             <span>
               {state.backend === 'cpu' ? 'CPU' : 'Vulkan'} · {Number(state.context) / 1024}K context
+              {state.kvCache && state.kvCache !== 'custom' ? ` · ${state.kvCache} KV` : ''}
               {state.vision ? ' · Vision' : ''}
             </span>
             <button onClick={() => command({ type: 'unload' })}>

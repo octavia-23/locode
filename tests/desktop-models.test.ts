@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  buildKvFallbackPlan,
   catalog,
   checkGGUF,
   download,
@@ -52,6 +53,43 @@ test('recommendedKvCache enables q8_0 only on constrained dedicated GPUs at >= 1
   assert.equal(recommendedKvCache(8192, 65536), 'q8_0');
   assert.equal(recommendedKvCache(8193, 65536), undefined);
   assert.equal(recommendedKvCache(12288, 65536), undefined);
+});
+
+test('buildKvFallbackPlan steps q8_0 -> q4_0 -> f16 on tight GPUs and f16 -> q8_0 -> q4_0 on large contexts while honoring explicit overrides', () => {
+  // 6 GB GPU at 128K tries q8_0, then q4_0 to preserve 128K, then default f16.
+  assert.deepEqual(buildKvFallbackPlan(6144, 131072), [
+    { cacheTypeK: 'q8_0', cacheTypeV: 'q8_0', auto: true },
+    { cacheTypeK: 'q4_0', cacheTypeV: 'q4_0', auto: true },
+    { cacheTypeK: undefined, cacheTypeV: undefined, auto: false },
+  ]);
+  // 6 GB GPU at 8K stays on default f16.
+  assert.deepEqual(buildKvFallbackPlan(6144, 8192), [
+    { cacheTypeK: undefined, cacheTypeV: undefined, auto: false },
+  ]);
+  // Spacious 12 GB GPU at 128K tries f16 first, then q8_0, then q4_0 before CPU fallback.
+  assert.deepEqual(buildKvFallbackPlan(12288, 131072), [
+    { cacheTypeK: undefined, cacheTypeV: undefined, auto: false },
+    { cacheTypeK: 'q8_0', cacheTypeV: 'q8_0', auto: true },
+    { cacheTypeK: 'q4_0', cacheTypeV: 'q4_0', auto: true },
+  ]);
+  // Spacious 12 GB GPU at 32K stays on default f16.
+  assert.deepEqual(buildKvFallbackPlan(12288, 32768), [
+    { cacheTypeK: undefined, cacheTypeV: undefined, auto: false },
+  ]);
+  // Explicit user selection (including forcing f16) and extra flags are never silently downgraded.
+  assert.deepEqual(buildKvFallbackPlan(6144, 131072, 'f16', 'f16', false), [
+    { cacheTypeK: 'f16', cacheTypeV: 'f16', auto: false },
+  ]);
+  assert.deepEqual(buildKvFallbackPlan(6144, 131072, 'q4_0', 'q4_0', false), [
+    { cacheTypeK: 'q4_0', cacheTypeV: 'q4_0', auto: false },
+  ]);
+  assert.deepEqual(buildKvFallbackPlan(6144, 131072, undefined, undefined, true), [
+    { cacheTypeK: undefined, cacheTypeV: undefined, auto: false },
+  ]);
+  // CPU mode never tries GPU KV quantization.
+  assert.deepEqual(buildKvFallbackPlan(0, 131072), [
+    { cacheTypeK: undefined, cacheTypeV: undefined, auto: false },
+  ]);
 });
 
 const bytes = Buffer.from('GGUF\x03\0\0\0example');

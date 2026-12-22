@@ -8,6 +8,7 @@ import Markdown from 'react-markdown'
 import {
   ArrowUp,
   Box,
+  Brain,
   Bug,
   Check,
   ChevronDown,
@@ -23,6 +24,8 @@ import {
   ListChecks,
   MessageSquare,
   Minus,
+  Monitor,
+  Moon,
   PanelLeft,
   Paperclip,
   Plus,
@@ -31,15 +34,33 @@ import {
   ShieldCheck,
   Square,
   SquarePen,
+  Sun,
   X,
   Zap,
 } from 'lucide-react'
 import '@fontsource-variable/inter/index.css'
 import Landscape from './Landscape'
-import { CONTEXT_PRESETS, Library, type LibraryData, type LocalState } from './Library'
+import {
+  CONTEXT_PRESETS,
+  Library,
+  THINKING_LEVELS,
+  type LibraryData,
+  type LocalState,
+  type ThinkingLevel,
+} from './Library'
 import mark from '../mark.svg'
 import './style.css'
 
+type EngineConfig = {
+  serverPath?: string
+  device?: string
+  nGpuLayers?: number
+  threads?: number
+  cacheTypeK?: string
+  cacheTypeV?: string
+  reasoningBudget?: number
+  extraArgs?: string
+}
 type Provider = { name: string; defaultModel: string; type: string }
 type Config = { provider: string; model: string; endpoint: string; gguf?: string }
 type ChatImage = { url?: string; name?: string }
@@ -89,6 +110,18 @@ function savedContext(): number | undefined {
     ? value
     : undefined
 }
+type ThemePref = 'system' | 'light' | 'dark'
+function savedThinking(): ThinkingLevel {
+  const value = saved<unknown>('thinking', 'medium')
+  return THINKING_LEVELS.some((t) => t.id === value) ? (value as ThinkingLevel) : 'medium'
+}
+function savedTheme(): ThemePref {
+  const value = saved<unknown>('theme', 'system')
+  return value === 'light' || value === 'dark' ? value : 'system'
+}
+function resolvedDark(pref: ThemePref): boolean {
+  return pref === 'dark' || (pref === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+}
 const formatCtx = (value?: number) => (value ? Math.round(value / 1024) + 'K' : 'Auto')
 const defaults: Config = { provider: 'llamacpp', model: 'Choose model', endpoint: '' }
 const labels: Record<string, string> = {
@@ -137,6 +170,8 @@ function App() {
   const [modal, setModal] = useState('')
   const [query, setQuery] = useState('')
   const [config, setConfig] = useState(() => saved('model', defaults))
+  const [engine, setEngine] = useState<EngineConfig>(() => saved<EngineConfig>('engine', {}))
+  const [engineDraft, setEngineDraft] = useState<EngineConfig>({})
   const [library, setLibrary] = useState<LibraryData>()
   const [local, setLocal] = useState<LocalState>({})
   const [draft, setDraft] = useState(config)
@@ -152,7 +187,12 @@ function App() {
   const [notice, setNotice] = useState('')
   const [approval, setApproval] = useState<AgentEvent>()
   const [metrics, setMetrics] = useState<Metrics>(emptyMetrics)
+  const [reasoningStream, setReasoningStream] = useState('')
+  const [reasoningSec, setReasoningSec] = useState(0)
   const [contextPref, setContextPref] = useState<number | undefined>(() => savedContext())
+  const [thinkingPref, setThinkingPref] = useState<ThinkingLevel>(() => savedThinking())
+  const [themePref, setThemePref] = useState<ThemePref>(() => savedTheme())
+  const [dark, setDark] = useState(() => resolvedDark(savedTheme()))
   const [mmprojMap, setMmprojMap] = useState<Record<string, string | null>>(() =>
     saved<Record<string, string | null>>('mmprojByModel', {}),
   )
@@ -161,22 +201,51 @@ function App() {
   const end = useRef<HTMLDivElement>(null)
   const running = useRef({ id: '', chat: '' })
   const contextRef = useRef(contextPref)
+  const thinkingRef = useRef(thinkingPref)
+  const engineRef = useRef(engine)
   const mmprojRef = useRef(mmprojMap)
   const streamTiming = useRef({ start: 0, chunks: 0 })
+  const reasoningTiming = useRef({ start: 0, text: '' })
   const selectedChat = chats.find((c) => c.id === selected)
   const ready = providers.length > 0
+  // Adapt available thinking levels strictly to what the active model natively supports.
+  const localCaps = config.provider === 'llamacpp' && !local.loading ? local.thinkingCaps : undefined
+  const availableThinking = (() => {
+    if (localCaps) {
+      if (!localCaps.supported) return []
+      if (localCaps.efforts.length > 0) {
+        return THINKING_LEVELS.filter((l) => l.id === 'off' || localCaps.efforts.includes(l.id))
+      }
+      return THINKING_LEVELS.filter((l) => l.id === 'off' || l.id === 'on')
+    }
+    return THINKING_LEVELS.filter((l) =>
+      ['off', 'low', 'medium', 'high', 'max'].includes(l.id),
+    )
+  })()
+  const effectiveThinking =
+    availableThinking.length === 0
+      ? undefined
+      : availableThinking.find((t) => t.id === thinkingPref) ||
+        availableThinking.find((t) => t.id === 'medium') ||
+        availableThinking[availableThinking.length - 1]
+  const thinkingSpec = effectiveThinking || THINKING_LEVELS[0]
   const activeContext =
     !local.loading && local.path && local.context
       ? local.context
       : contextPref ?? (config.provider === 'llamacpp' ? library?.hardware.context : undefined)
   contextRef.current = contextPref
+  thinkingRef.current = thinkingSpec.id
+  engineRef.current = engine
   mmprojRef.current = mmprojMap
 
   function finish() {
     running.current = { id: '', chat: '' }
     streamTiming.current = { start: 0, chunks: 0 }
+    reasoningTiming.current = { start: 0, text: '' }
     setBusy(false)
     setStream('')
+    setReasoningStream('')
+    setReasoningSec(0)
     setApproval(undefined)
     setStatus('')
   }
@@ -223,12 +292,14 @@ function App() {
     }
     if (event.type === 'ready') {
       setProviders(event.providers)
-      if (config.provider === 'llamacpp' && config.gguf)
+      if (config.provider === 'llamacpp' && config.gguf && !config.endpoint)
         command({
           type: 'load',
           path: config.gguf,
           context: contextRef.current,
           mmproj: mmprojRef.current[config.gguf],
+          thinking: thinkingRef.current,
+          engine: engineRef.current,
         })
       setNotice('')
       return
@@ -246,6 +317,14 @@ function App() {
       case 'status':
         setStatus(event.text)
         return
+      case 'reasoning': {
+        const now = performance.now()
+        if (!reasoningTiming.current.start) reasoningTiming.current.start = now
+        reasoningTiming.current.text += event.text
+        setReasoningStream(reasoningTiming.current.text)
+        setReasoningSec(Math.max(0.1, (now - reasoningTiming.current.start) / 1000))
+        return
+      }
       case 'token': {
         const now = performance.now()
         if (!streamTiming.current.start) {
@@ -277,6 +356,19 @@ function App() {
         finish()
         return
     }
+    if (reasoningTiming.current.text && (event.type === 'assistant' || event.type === 'tool')) {
+      const elapsed = reasoningTiming.current.start
+        ? Math.max(0.1, (performance.now() - reasoningTiming.current.start) / 1000)
+        : 0
+      append(run.chat, {
+        type: 'reasoning',
+        text: reasoningTiming.current.text,
+        name: 'Thought for ' + elapsed.toFixed(1) + 's',
+      })
+    }
+    reasoningTiming.current = { start: 0, text: '' }
+    setReasoningStream('')
+    setReasoningSec(0)
     streamTiming.current = { start: 0, chunks: 0 }
     setStream('')
     const { type, name, text, after, failed } = event
@@ -293,6 +385,18 @@ function App() {
       void subscription.then((unlisten) => unlisten())
     }
   }, [])
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    const apply = () => {
+      const isDark = themePref === 'dark' || (themePref === 'system' && mq.matches)
+      setDark(isDark)
+      document.documentElement.dataset.theme = isDark ? 'dark' : 'light'
+    }
+    apply()
+    localStorage.setItem('theme', JSON.stringify(themePref))
+    mq.addEventListener('change', apply)
+    return () => mq.removeEventListener('change', apply)
+  }, [themePref])
   useEffect(() => {
     try {
       localStorage.setItem('chats', JSON.stringify(persistChats(chats)))
@@ -391,6 +495,8 @@ function App() {
     modelId?: string
     context?: number
     mmproj?: string | null
+    thinking?: ThinkingLevel
+    engine?: EngineConfig
   }) {
     if (message.type === 'load') {
       const mmproj =
@@ -399,13 +505,24 @@ function App() {
           : message.path
             ? mmprojRef.current[message.path]
             : undefined
+      const thinking = message.thinking ?? thinkingRef.current
+      const engineCfg = message.engine ?? engineRef.current
       setLocal({ loading: true, text: 'Preparing model…' })
-      void send({ ...message, ...(mmproj !== undefined ? { mmproj } : {}) }).catch((error) =>
-        setLocal({ text: String(error) }),
-      )
+      void send({
+        ...message,
+        thinking,
+        engine: engineCfg,
+        ...(mmproj !== undefined ? { mmproj } : {}),
+      }).catch((error) => setLocal({ text: String(error) }))
       return
     }
     void send(message).catch((error) => setLocal({ text: String(error) }))
+  }
+  function changeThinking(next: ThinkingLevel) {
+    // Switched per-request on llama-server, OpenAI-compatible, Anthropic, Gemini, and Ollama — zero reload!
+    thinkingRef.current = next
+    setThinkingPref(next)
+    localStorage.setItem('thinking', JSON.stringify(next))
   }
   function changeMmproj(modelPath: string, mmproj: string | null) {
     const next = { ...mmprojRef.current, [modelPath]: mmproj }
@@ -435,18 +552,33 @@ function App() {
   }
   function providerSettings() {
     setDiscovery(undefined)
-    setDraft(
-      config.provider === 'llamacpp'
-        ? { provider: 'ollama', model: 'qwen2.5-coder:7b', endpoint: '' }
-        : config,
-    )
+    setDraft(config)
+    setEngineDraft(engineRef.current)
     setSecret(credential)
     setModal('Model settings')
   }
+  async function browseEngine() {
+    const path = await open({
+      title: 'Choose inference engine binary (e.g. llama-server.exe)',
+      filters: [{ name: 'Executable', extensions: ['exe', 'bin'] }],
+    })
+    if (path) setEngineDraft((prev) => ({ ...prev, serverPath: path }))
+  }
+  const orderedProviders = [...providers].sort((a, b) => {
+    const rank = (p: Provider) => {
+      if (p.name === 'llamacpp') return 0
+      if (p.name === 'lmstudio') return 1
+      if (p.name === 'vllm') return 2
+      if (p.name === 'ollama') return 9
+      return p.type === 'local' ? 3 : 5
+    }
+    return rank(a) - rank(b)
+  })
   async function submit() {
     const text = prompt.trim()
     if (!text || !ready || running.current.id) return
-    if (local.loading || (config.provider === 'llamacpp' && !config.gguf)) return settings()
+    if (local.loading || (config.provider === 'llamacpp' && !config.gguf && !config.endpoint))
+      return settings()
     if (pendingImages.length > 0 && config.provider === 'llamacpp' && !local.vision) {
       setNotice('Attach a vision projector (mmproj) in Models to send images to this local model.')
       return settings()
@@ -472,6 +604,9 @@ function App() {
     setMetrics(emptyMetrics)
     streamTiming.current = { start: 0, chunks: 0 }
     setStatus('Starting agent…')
+    reasoningTiming.current = { start: 0, text: '' }
+    setReasoningStream('')
+    setReasoningSec(0)
     try {
       await send({
         type: 'run',
@@ -482,6 +617,8 @@ function App() {
         ...(imagesToSend ? { images: imagesToSend } : {}),
         ...config,
         context: contextPref,
+        thinking: thinkingSpec.id,
+        engine,
         ...(config.gguf && mmprojRef.current[config.gguf] !== undefined
           ? { mmproj: mmprojRef.current[config.gguf] }
           : {}),
@@ -575,10 +712,10 @@ function App() {
             <Settings2 />
             Settings
           </button>
-          <div className="engine">
+          <button className="engine" disabled={busy} onClick={providerSettings} title="Inference engine settings">
             <i
               className={
-                ready && !local.loading && (config.provider !== 'llamacpp' || local.path)
+                ready && !local.loading && (config.provider !== 'llamacpp' || local.path || config.endpoint)
                   ? 'live'
                   : ''
               }
@@ -587,13 +724,13 @@ function App() {
               ? 'Connecting…'
               : local.loading
                 ? 'Preparing model…'
-                : local.path
+                : local.path || (config.provider === 'llamacpp' && config.endpoint)
                   ? 'Model ready'
                   : config.provider === 'llamacpp'
                     ? 'No model loaded'
                     : 'Engine ready'}
             <Cpu />
-          </div>
+          </button>
         </aside>
       )}
       <article>
@@ -634,7 +771,7 @@ function App() {
         <div className={'workspace ' + (selectedChat ? 'conversation' : 'welcome')}>
           {!selectedChat && (
             <>
-              <Landscape />
+              <Landscape dark={dark} />
               <h1>What should we build?</h1>
             </>
           )}
@@ -644,6 +781,17 @@ function App() {
                 {selectedChat.messages.map((m, i) => (
                   <MessageRow message={m} key={i} />
                 ))}
+                {reasoningStream && (
+                  <details className="thinking">
+                    <summary>
+                      <Brain />
+                      {stream
+                        ? 'Thought for ' + reasoningSec.toFixed(1) + 's'
+                        : 'Thinking… ' + reasoningSec.toFixed(1) + 's'}
+                    </summary>
+                    <pre>{reasoningStream}</pre>
+                  </details>
+                )}
                 {stream && <div className="response">{stream}</div>}
                 {approval && (
                   <div className="approval">
@@ -767,6 +915,18 @@ function App() {
                   <span>{formatCtx(activeContext)}</span>
                   <ChevronDown />
                 </button>
+                {availableThinking.length > 0 && (
+                  <button
+                    disabled={busy}
+                    className="ctx"
+                    title={'Thinking: ' + thinkingSpec.label + ' (' + thinkingSpec.detail + ')'}
+                    onClick={() => setModal('Thinking level')}
+                  >
+                    <Brain />
+                    <span>{thinkingSpec.short}</span>
+                    <ChevronDown />
+                  </button>
+                )}
                 <button
                   disabled={busy}
                   className="mode"
@@ -889,16 +1049,41 @@ function App() {
               <form
                 onSubmit={(e) => {
                   e.preventDefault()
-                  if (!draft.model.trim()) return
+                  const trimmedEndpoint = draft.endpoint.trim()
+                  const isManagedLlama = draft.provider === 'llamacpp' && !trimmedEndpoint
+                  const modelName = isManagedLlama
+                    ? draft.model || config.model || 'Choose model'
+                    : draft.model.trim()
+                  if (!modelName) return
                   const next = {
                     ...draft,
-                    model: draft.model.trim(),
-                    endpoint: draft.endpoint.trim(),
+                    model: modelName,
+                    endpoint: trimmedEndpoint,
                   }
+                  const nextEngine: EngineConfig = {
+                    ...engineDraft,
+                    serverPath: engineDraft.serverPath?.trim() || undefined,
+                    device: engineDraft.device || undefined,
+                    extraArgs: engineDraft.extraArgs?.trim() || undefined,
+                  }
+                  const engineChanged = JSON.stringify(nextEngine) !== JSON.stringify(engine)
                   setConfig(next)
-                  if (local.path) command({ type: 'unload' })
-                  setCredential(secret)
+                  setEngine(nextEngine)
+                  engineRef.current = nextEngine
                   localStorage.setItem('model', JSON.stringify(next))
+                  localStorage.setItem('engine', JSON.stringify(nextEngine))
+                  setCredential(secret)
+                  if (!isManagedLlama) {
+                    if (local.path) command({ type: 'unload' })
+                  } else if (engineChanged && (local.path || config.gguf)) {
+                    command({
+                      type: 'load',
+                      path: local.path || config.gguf,
+                      context: contextRef.current,
+                      thinking: thinkingRef.current,
+                      engine: nextEngine,
+                    })
+                  }
                   setModal('')
                 }}
               >
@@ -910,29 +1095,35 @@ function App() {
                       const provider = e.target.value
                       setDraft({
                         provider,
-                        model: providers.find((p) => p.name === provider)?.defaultModel || '',
+                        model:
+                          provider === 'llamacpp'
+                            ? config.provider === 'llamacpp'
+                              ? config.model
+                              : 'Choose model'
+                            : providers.find((p) => p.name === provider)?.defaultModel || '',
                         endpoint: '',
+                        ...(provider === 'llamacpp' && config.gguf ? { gguf: config.gguf } : {}),
                       })
                       setSecret('')
                     }}
                   >
-                    {providers
-                      .filter((p) => p.name !== 'llamacpp')
-                      .map((p) => (
-                        <option key={p.name} value={p.name}>
-                          {label(p.name)} · {p.type}
-                        </option>
-                      ))}
+                    {orderedProviders.map((p) => (
+                      <option key={p.name} value={p.name}>
+                        {label(p.name)} · {p.type}
+                      </option>
+                    ))}
                   </select>
                 </label>
-                <label>
-                  Model ID
-                  <input
-                    required
-                    value={draft.model}
-                    onChange={(e) => setDraft({ ...draft, model: e.target.value })}
-                  />
-                </label>
+                {(draft.provider !== 'llamacpp' || draft.endpoint.trim()) && (
+                  <label>
+                    Model ID
+                    <input
+                      required
+                      value={draft.model}
+                      onChange={(e) => setDraft({ ...draft, model: e.target.value })}
+                    />
+                  </label>
+                )}
                 {draft.provider === 'ollama' && (
                   <>
                     <button
@@ -967,21 +1158,135 @@ function App() {
                       ))}
                   </>
                 )}
-                {draft.provider !== 'llamacpp' && (
-                  <label>
-                    Server URL
-                    <input
-                      type="url"
-                      placeholder={
-                        draft.provider === 'ollama' ? 'http://127.0.0.1:11434' : 'Provider default'
-                      }
-                      value={draft.endpoint}
-                      onChange={(e) => {
-                        setDraft({ ...draft, endpoint: e.target.value })
-                        setSecret('')
-                      }}
-                    />
-                  </label>
+                <label>
+                  Server URL{draft.provider === 'llamacpp' ? ' · optional external engine' : ''}
+                  <input
+                    type="url"
+                    placeholder={
+                      draft.provider === 'ollama'
+                        ? 'http://127.0.0.1:11434'
+                        : draft.provider === 'llamacpp'
+                          ? 'Leave blank to use managed binary'
+                          : 'Provider default'
+                    }
+                    value={draft.endpoint}
+                    onChange={(e) => {
+                      setDraft({ ...draft, endpoint: e.target.value })
+                      setSecret('')
+                    }}
+                  />
+                </label>
+                {draft.provider === 'llamacpp' && !draft.endpoint.trim() && (
+                  <div className="engineBox">
+                    <div className="engineBinary">
+                      <span title={engineDraft.serverPath || 'Bundled llama.cpp (b13598)'}>
+                        Engine: {engineDraft.serverPath ? basename(engineDraft.serverPath) : 'Bundled llama.cpp (b13598)'}
+                      </span>
+                      <button type="button" onClick={browseEngine}>
+                        Browse…
+                      </button>
+                      {engineDraft.serverPath && (
+                        <button
+                          type="button"
+                          onClick={() => setEngineDraft((prev) => ({ ...prev, serverPath: undefined }))}
+                        >
+                          Reset
+                        </button>
+                      )}
+                    </div>
+                    <div className="engineGrid">
+                      <label>
+                        Device
+                        <select
+                          value={engineDraft.device || 'auto'}
+                          onChange={(e) =>
+                            setEngineDraft((prev) => ({
+                              ...prev,
+                              device: e.target.value === 'auto' ? undefined : e.target.value,
+                            }))
+                          }
+                        >
+                          <option value="auto">Auto (Vulkan)</option>
+                          {library?.hardware.devices?.map((d) => (
+                            <option key={d.id} value={d.id}>
+                              {d.id} · {d.name}
+                            </option>
+                          ))}
+                          <option value="cpu">CPU only</option>
+                        </select>
+                      </label>
+                      <label>
+                        GPU layers (-ngl)
+                        <input
+                          type="number"
+                          min={0}
+                          placeholder="999"
+                          value={engineDraft.nGpuLayers ?? ''}
+                          onChange={(e) =>
+                            setEngineDraft((prev) => ({
+                              ...prev,
+                              nGpuLayers: e.target.value === '' ? undefined : Number(e.target.value),
+                            }))
+                          }
+                        />
+                      </label>
+                      <label>
+                        KV cache
+                        <select
+                          value={engineDraft.cacheTypeK || 'f16'}
+                          onChange={(e) => {
+                            const val = e.target.value === 'f16' ? undefined : e.target.value
+                            setEngineDraft((prev) => ({ ...prev, cacheTypeK: val, cacheTypeV: val }))
+                          }}
+                        >
+                          <option value="f16">f16 (default)</option>
+                          <option value="q8_0">q8_0 (less VRAM)</option>
+                          <option value="q4_0">q4_0 (smallest)</option>
+                          <option value="bf16">bf16</option>
+                        </select>
+                      </label>
+                      <label>
+                        Threads (-t)
+                        <input
+                          type="number"
+                          min={1}
+                          placeholder="Auto"
+                          value={engineDraft.threads ?? ''}
+                          onChange={(e) =>
+                            setEngineDraft((prev) => ({
+                              ...prev,
+                              threads: e.target.value === '' ? undefined : Number(e.target.value),
+                            }))
+                          }
+                        />
+                      </label>
+                    </div>
+                    <label>
+                      Reasoning ceiling (tokens, -1 = unlimited)
+                      <input
+                        type="number"
+                        min={-1}
+                        placeholder="4096"
+                        value={engineDraft.reasoningBudget ?? ''}
+                        onChange={(e) =>
+                          setEngineDraft((prev) => ({
+                            ...prev,
+                            reasoningBudget: e.target.value === '' ? undefined : Number(e.target.value),
+                          }))
+                        }
+                      />
+                    </label>
+                    <label>
+                      Extra server flags
+                      <input
+                        placeholder="--flash-attn on --mlock"
+                        value={engineDraft.extraArgs ?? ''}
+                        onChange={(e) =>
+                          setEngineDraft((prev) => ({ ...prev, extraArgs: e.target.value }))
+                        }
+                      />
+                    </label>
+                  </div>
                 )}
                 {providers.find((p) => p.name === draft.provider)?.type === 'cloud' && (
                   <label>
@@ -997,23 +1302,73 @@ function App() {
                 )}
                 <p>
                   {draft.provider === 'llamacpp'
-                    ? 'Uses your existing Locode llama.cpp runtime configuration.'
+                    ? draft.endpoint.trim()
+                      ? 'Connects directly to an external llama-server, Strata, or OpenAI-compatible endpoint.'
+                      : 'Swap the engine binary (e.g. CUDA llama.cpp or Strata) or tune flags. Saving restarts the active model.'
                     : 'Use the model ID from your provider or local server.'}
                 </p>
                 <div className="actions">
                   <button type="button" onClick={() => setModal('')}>
                     Cancel
                   </button>
-                  <button className="primary">Save model</button>
+                  <button className="primary">
+                    {draft.provider === 'llamacpp' && !draft.endpoint.trim() && local.path
+                      ? 'Save & restart'
+                      : 'Save model'}
+                  </button>
                 </div>
               </form>
+            )}
+            {modal === 'Thinking level' && (
+              <>
+                {availableThinking.map((level) => (
+                  <button
+                    key={level.id}
+                    disabled={busy}
+                    onClick={() => {
+                      changeThinking(level.id)
+                      setModal('')
+                    }}
+                  >
+                    <Brain />
+                    {level.label}
+                    <span className="choiceHint">{level.detail}</span>
+                    {thinkingSpec.id === level.id && <Check />}
+                  </button>
+                ))}
+                <p>
+                  {localCaps
+                    ? localCaps.efforts.length > 0
+                      ? 'Showing the native reasoning effort levels reported by this model. Switches apply per message with no reload.'
+                      : 'This model supports toggling thinking on or off per message with no reload.'
+                    : 'Switches thinking level per message for supported models.'}
+                </p>
+              </>
             )}
             {modal === 'Settings' && (
               <>
                 <button disabled={busy} onClick={settings}>
                   <Box />
-                  Model settings
+                  Models
                 </button>
+                <button disabled={busy} onClick={providerSettings}>
+                  <Cpu />
+                  Inference engine
+                </button>
+                <h3>Appearance</h3>
+                {(
+                  [
+                    ['system', 'System', Monitor],
+                    ['light', 'Light', Sun],
+                    ['dark', 'Dark', Moon],
+                  ] as const
+                ).map(([value, name, Icon]) => (
+                  <button key={value} onClick={() => setThemePref(value)}>
+                    <Icon />
+                    {name}
+                    {themePref === value && <Check />}
+                  </button>
+                ))}
                 <h3>Tool approvals</h3>
                 {[false, true].map((value) => (
                   <button key={String(value)} disabled={busy} onClick={() => setAuto(value)}>
@@ -1098,6 +1453,16 @@ function MessageRow({ message: m }: { message: Message }) {
           </Markdown>
         </div>
       </div>
+    )
+  if (m.type === 'reasoning')
+    return (
+      <details className="thinking">
+        <summary>
+          <Brain />
+          {m.name || 'Thought'}
+        </summary>
+        <pre>{m.text}</pre>
+      </details>
     )
   if (m.type === 'tool' || m.type === 'diff')
     return (

@@ -3,7 +3,7 @@
   padding: 24px 26px;
 }
 .catalog .device {
-  background: #f3f2ec;
+  background: var(--surface-soft);
   border-radius: 12px;
   padding: 12px 14px;
 }
@@ -38,7 +38,7 @@
 }
 .device svg,
 .groupTitle button {
-  color: #817d73;
+  color: var(--muted);
 }
 .catalog .hint {
   font-size: 11px;
@@ -51,13 +51,13 @@
   gap: 10px;
   margin: 0 0 14px;
   font-size: 12px;
-  color: #6b675f;
+  color: var(--muted);
 }
 .ctxRow > div {
   display: flex;
   align-items: center;
   gap: 2px;
-  background: #f3f2ec;
+  background: var(--surface-soft);
   border-radius: 10px;
   padding: 3px;
 }
@@ -66,18 +66,16 @@
   font-size: 11.5px;
   font-weight: 500;
   border-radius: 7px;
-  color: #6a6760;
+  color: var(--text-control);
 }
 .ctxRow button:hover:enabled:not(.selected) {
-  background: #e8e6df;
-  color: #2f2e29;
+  background: var(--active);
+  color: var(--text-strong);
 }
 .ctxRow button.selected {
-  background: #fff;
-  color: #272622;
-  box-shadow:
-    0 1px 2px #34230d0d,
-    0 0 0 1px #e2dfd7;
+  background: var(--surface);
+  color: var(--text-strong);
+  box-shadow: var(--shadow-selected);
 }
 .groupTitle {
   font-size: 14px;
@@ -85,12 +83,12 @@
   margin: 12px 0 6px;
 }
 .groupTitle button {
-  color: #a34925;
+  color: var(--accent-ink);
 }
 .catalog .entry {
-  border: 1px solid #e5e1d9;
+  border: 1px solid var(--line);
   border-radius: 12px;
-  background: white;
+  background: var(--surface);
   margin: 9px 0;
   padding: 14px;
 }
@@ -108,8 +106,8 @@
 .entry em {
   font-style: normal;
   font-size: 10px;
-  color: #9d481d;
-  background: #fff1e4;
+  color: var(--accent-soft-ink);
+  background: var(--accent-soft);
   border-radius: 6px;
   display: inline-block;
   margin-left: 8px;
@@ -119,23 +117,23 @@
 .entry small {
   font-size: 11.5px;
   display: block;
-  color: #78746d;
+  color: var(--muted);
   margin-top: 5px;
 }
 .entry .emblem {
   display: grid;
   place-items: center;
   font: italic bold 23px Georgia;
-  background: #e3eeeb;
-  color: #2d6a58;
+  background: var(--emblem-lfm-bg);
+  color: var(--emblem-lfm-ink);
   width: 37px;
   height: 37px;
   flex: none;
   border-radius: 11px;
 }
 .entry .spark {
-  background: #f1ebfa;
-  color: #7853ab;
+  background: var(--emblem-spark-bg);
+  color: var(--emblem-spark-ink);
 }
 .entry button:not(.primary) {
   border: 1px solid var(--line);
@@ -151,7 +149,7 @@
   height: 14px;
 }
 .catalog .ready {
-  color: #307659;
+  color: var(--live-ink);
   font-size: 12px;
   font-weight: 560;
   gap: 5px;
@@ -159,11 +157,11 @@
 .localStatus,
 .localError {
   font-size: 12px;
-  color: #67635d;
+  color: var(--muted);
   margin: 15px 0;
 }
 .localError {
-  color: #ac471f;
+  color: var(--error);
   overflow-wrap: anywhere;
   max-height: 110px;
   overflow: auto;
@@ -178,7 +176,7 @@
   padding-top: 8px;
   border-top: 1px solid var(--line);
   font-size: 11.5px;
-  color: #77746e;
+  color: var(--muted);
   gap: 8px;
 }
 .visionRow svg {
@@ -194,12 +192,12 @@
 .visionRow button {
   padding: 4px 8px;
   font-size: 11.5px;
-  color: #6f6b63;
+  color: var(--text-control);
 }
 .visionRow .attachVision {
   margin-left: 0;
   padding-left: 0;
-  color: #a34925;
+  color: var(--accent-ink);
 }
 .visionRow .attachVision:hover:enabled {
   background: transparent;
@@ -212,7 +210,7 @@
   padding: 17px 0 0;
   width: 100%;
   justify-content: space-between;
-  color: #6d685f;
+  color: var(--muted);
 }
 .catalog .other:hover:enabled {
   background: transparent;

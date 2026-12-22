@@ -4,6 +4,17 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Locode</title>
+    <script>
+      (() => {
+        try {
+          const pref = JSON.parse(localStorage.getItem('theme') || '"system"')
+          const dark =
+            pref === 'dark' ||
+            (pref !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches)
+          document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+        } catch {}
+      })()
+    </script>
   </head>
   <body style="margin: 0">
     <div id="root"></div>

@@ -29,6 +29,7 @@ export type LibraryData = {
     available: number
     gpu: string
     device?: string
+    devices?: Array<{ id: string; name: string; freeMb: number }>
     vram: number
     recommended: string
     context: number
@@ -43,11 +44,29 @@ export type LocalState = {
   name?: string
   backend?: string
   context?: number
+  thinking?: string
+  thinkingCaps?: { supported: boolean; efforts: string[] }
   mmproj?: string
   vision?: boolean
   loading?: boolean
 }
 export const CONTEXT_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072] as const
+export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'on'
+export const THINKING_LEVELS: ReadonlyArray<{
+  id: ThinkingLevel
+  label: string
+  short: string
+  detail: string
+}> = [
+  { id: 'off', label: 'Off', short: 'Off', detail: 'No internal reasoning' },
+  { id: 'on', label: 'On', short: 'On', detail: 'Model reasoning enabled' },
+  { id: 'minimal', label: 'Minimal', short: 'Min', detail: 'Light reasoning' },
+  { id: 'low', label: 'Low', short: 'Low', detail: 'Brief reasoning' },
+  { id: 'medium', label: 'Medium', short: 'Med', detail: 'Balanced reasoning' },
+  { id: 'high', label: 'High', short: 'High', detail: 'Deeper reasoning' },
+  { id: 'xhigh', label: 'Extra High', short: 'XHigh', detail: 'Extended reasoning' },
+  { id: 'max', label: 'Max', short: 'Max', detail: 'Highest reasoning' },
+]
 type Props = {
   library?: LibraryData
   state: LocalState
@@ -61,6 +80,7 @@ type Props = {
     modelId?: string
     context?: number
     mmproj?: string | null
+    thinking?: ThinkingLevel
   }) => void
   providers: () => void
 }

@@ -216,6 +216,7 @@ async function run(task: Task) {
 const input = createInterface({ input: process.stdin })
 async function load(request: {
   modelId?: string
+  quantId?: string
   path?: string
   context?: number
   mmproj?: string | null

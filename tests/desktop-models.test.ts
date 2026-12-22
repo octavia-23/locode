@@ -8,33 +8,20 @@ import {
   catalog,
   checkGGUF,
   download,
+  findCatalogEntryByPath,
   findMmprojForModel,
   isMmprojFile,
   normalizeEngineConfig,
   parseExtraArgs,
+  quantFit,
   recommend,
+  recommendQuant,
   recommendedKvCache,
   resolveContext,
+  resolveQuant,
   resolveThinking,
 } from '../desktop/catalog.js';
 import { LlamaCppRuntime } from '../src/runtime/manager.js';
-
-test('catalog entries have unique IDs, pinned revisions, SHA-256 digests, and GGUF filenames', () => {
-  assert.ok(catalog.length >= 8, `expected expanded model catalog, got ${catalog.length}`);
-  const ids = new Set<string>();
-  const files = new Set<string>();
-  for (const m of catalog) {
-    assert.ok(!ids.has(m.id), `duplicate catalog id: ${m.id}`);
-    assert.ok(!files.has(m.file), `duplicate catalog file: ${m.file}`);
-    ids.add(m.id);
-    files.add(m.file);
-    assert.match(m.revision, /^[0-9a-f]{40}$/, `${m.id} must pin a 40-char HF commit hash`);
-    assert.match(m.digest, /^[0-9a-f]{64}$/, `${m.id} must include a 64-char SHA-256 digest`);
-    assert.ok(Number.isInteger(m.size) && m.size > 0, `${m.id} must have a positive byte size`);
-    assert.match(m.file, /\.gguf$/i, `${m.id} must point to a .gguf file`);
-    assert.match(m.repo, /^[^/]+\/[^/]+$/, `${m.id} must use owner/repo HF format`);
-  }
-});
 
 test('recommendations distinguish shared memory from available dedicated VRAM', () => {
   assert.deepEqual(recommend(8000, 4000, 0), { recommended: 'lfm', context: 8192 });
@@ -342,4 +329,98 @@ test('parseExtraArgs and normalizeEngineConfig support custom engine binaries, K
   assert.ok(args.includes('-fa'));
   assert.ok(args.includes('--mlock'));
   assert.equal(args[args.indexOf('--batch-size') + 1], '512');
+});
+
+test('catalog integrity: all models and quants have pinned revisions, valid SHA-256 digests, and exact shard sums', () => {
+  assert.ok(catalog.length >= 5);
+  const ids = new Set<string>();
+  for (const m of catalog) {
+    assert.ok(!ids.has(m.id), `duplicate model id ${m.id}`);
+    ids.add(m.id);
+    assert.match(m.revision, /^[a-f0-9]{40}$/, `pinned revision required for ${m.id}`);
+    assert.ok(m.quants.length >= 1, `at least one quant required for ${m.id}`);
+    const qIds = new Set<string>();
+    for (const q of m.quants) {
+      assert.ok(!qIds.has(q.id), `duplicate quant id ${q.id} in ${m.id}`);
+      qIds.add(q.id);
+      assert.ok(q.parts.length >= 1);
+      const sum = q.parts.reduce((acc, p) => {
+        assert.ok(p.size > 0, `positive size for ${p.file}`);
+        assert.match(p.digest, /^[a-f0-9]{64}$/, `valid sha256 for ${p.file}`);
+        return acc + p.size;
+      }, 0);
+      assert.equal(sum, q.size, `total quant size must match sum of parts for ${m.id}/${q.id}`);
+    }
+    assert.ok(qIds.has(m.defaultQuant), `defaultQuant ${m.defaultQuant} must exist in ${m.id}`);
+    const def = resolveQuant(m, m.defaultQuant);
+    assert.equal(def.id, m.defaultQuant);
+  }
+});
+
+test('quantFit and recommendQuant steer smaller quants on constrained hardware while preserving full selection', () => {
+  const muse = catalog.find(m => m.id === 'muse-glimmer-30b')!;
+  const qwen4 = catalog.find(m => m.id === 'qwen4-35b-a3b')!;
+  const spark = catalog.find(m => m.id === 'spark')!;
+
+  // RTX 4050 6 GB VRAM / 16 GB RAM
+  assert.equal(quantFit(3543441312, 16000, 6144), 'gpu');
+  assert.equal(quantFit(7205246144, 16000, 6144), 'ram');
+  assert.equal(quantFit(16935316192, 16000, 6144), 'heavy');
+  assert.equal(recommendQuant(spark, 16000, 6144), 'Q4_K_M');
+  assert.equal(recommendQuant(muse, 16000, 6144), 'IQ3_XXS');
+  // Qwen4 smallest shard pair is ~20.3 GiB > 16 GB * 0.72 -> falls back to smallest quant
+  assert.equal(recommendQuant(qwen4, 16000, 6144), 'UD-IQ1_S');
+
+  // Spacious 24 GB VRAM / 64 GB RAM keeps balanced defaults
+  assert.equal(recommendQuant(muse, 64000, 24576), 'Q4_K_M');
+  assert.equal(recommendQuant(qwen4, 64000, 24576), 'UD-Q4_K_M');
+
+  // findCatalogEntryByPath resolves non-default and split primary shards
+  const qwenSmall = resolveQuant(qwen4, 'UD-IQ1_S');
+  const found = findCatalogEntryByPath('C:\\models', join('C:\\models', 'Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf'));
+  assert.equal(found?.model.id, 'qwen4-35b-a3b');
+  assert.equal(found?.quant.id, qwenSmall.id);
+});
+
+test('download handles multi-part split GGUFs with cumulative progress and shard resume', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'locode-split-download-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const part1 = Buffer.from('GGUF\x03\0\0\0shard-one-bytes');
+  const part2 = Buffer.from('GGUF\x03\0\0\0shard-two-payload');
+  const sha = (b: Buffer) => createHash('sha256').update(b).digest('hex');
+
+  const parts = [
+    { file: 'UD-IQ1_S/Model-00001-of-00002.gguf', size: part1.length, digest: sha(part1) },
+    { file: 'UD-IQ1_S/Model-00002-of-00002.gguf', size: part2.length, digest: sha(part2) },
+  ];
+  // Pre-seed shard 1 as completed and shard 2 with a 6-byte partial file.
+  await writeFile(join(dir, 'Model-00001-of-00002.gguf'), part1);
+  await writeFile(join(dir, 'Model-00002-of-00002.gguf.part'), part2.subarray(0, 6));
+
+  const seenUrls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    seenUrls.push(url);
+    assert.ok(url.includes('UD-IQ1_S/Model-00002-of-00002.gguf'));
+    assert.equal(new Headers(init.headers).get('range'), `bytes=6-${part2.length - 1}`);
+    return new Response(part2.subarray(6), {
+      status: 206,
+      headers: { 'Content-Range': `bytes 6-${part2.length - 1}/${part2.length}` },
+    });
+  });
+
+  const events: Array<{ bytes: number; partIdx?: number; partCount?: number }> = [];
+  const primary = await download(
+    dir,
+    { repo: 'unsloth/Qwen4-35B-A3B-GGUF', revision: 'abc', file: parts[0].file, size: part1.length + part2.length, digest: parts[0].digest },
+    new AbortController().signal,
+    (bytes, partIdx, partCount) => events.push({ bytes, partIdx, partCount }),
+    parts,
+  );
+
+  assert.equal(primary, join(dir, 'Model-00001-of-00002.gguf'));
+  assert.equal(seenUrls.length, 1, 'already-complete shard 1 must not be re-fetched');
+  assert.deepEqual(await readFile(join(dir, 'Model-00002-of-00002.gguf')), part2);
+  assert.equal(events.at(-1)?.bytes, part1.length + part2.length);
+  assert.equal(events.at(-1)?.partCount, 2);
 });

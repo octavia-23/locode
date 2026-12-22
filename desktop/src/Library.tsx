@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
 import {
   ArrowRight,
@@ -13,15 +14,33 @@ import {
 } from 'lucide-react'
 import './library.css'
 
+export type QuantFit = 'gpu' | 'tight' | 'ram' | 'heavy'
+
+type ModelQuantOption = {
+  id: string
+  label: string
+  size: number
+  parts: number
+  path: string
+  installed: boolean
+  partial: number
+  fit: QuantFit
+}
+
 type Model = {
   id: string
   name: string
   publisher: string
+  tag?: string
+  defaultQuant?: string
+  recommendedQuant?: string
+  quants?: ModelQuantOption[]
   size: number
   path: string
   installed: boolean
   partial: number
 }
+
 export type LibraryData = {
   hardware: {
     cpu: string
@@ -36,6 +55,7 @@ export type LibraryData = {
   }
   models: Model[]
 }
+
 export type LocalState = {
   text?: string
   bytes?: number
@@ -50,6 +70,7 @@ export type LocalState = {
   vision?: boolean
   loading?: boolean
 }
+
 export const CONTEXT_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072] as const
 export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'on'
 export const THINKING_LEVELS: ReadonlyArray<{
@@ -67,6 +88,7 @@ export const THINKING_LEVELS: ReadonlyArray<{
   { id: 'xhigh', label: 'Extra High', short: 'XHigh', detail: 'Extended reasoning' },
   { id: 'max', label: 'Max', short: 'Max', detail: 'Highest reasoning' },
 ]
+
 type Props = {
   library?: LibraryData
   state: LocalState
@@ -78,13 +100,32 @@ type Props = {
     type: string
     path?: string
     modelId?: string
+    quantId?: string
     context?: number
     mmproj?: string | null
     thinking?: ThinkingLevel
   }) => void
   providers: () => void
 }
+
 const gb = (mb: number) => (mb / 1024).toFixed(1) + ' GB'
+const gbBytes = (bytes: number) => (bytes / 1e9).toFixed(bytes >= 10e9 ? 1 : 2) + ' GB'
+
+const FIT_LABELS: Record<QuantFit, string> = {
+  gpu: 'Fits VRAM',
+  tight: 'Tight VRAM',
+  ram: 'RAM offload',
+  heavy: 'Very tight',
+}
+
+const EMBLEMS: Record<string, string> = {
+  lfm: 'L',
+  spark: 'S',
+  'inkling-2-mini': 'I',
+  'muse-glimmer-30b': 'M',
+  'qwen4-35b-a3b': 'Q',
+}
+
 export function Library({
   library,
   state,
@@ -95,10 +136,20 @@ export function Library({
   command,
   providers,
 }: Props) {
+  const [chosenQuants, setChosenQuants] = useState<Record<string, string>>({})
   const pc = library?.hardware
   const loading = state.loading
   const loaded = loading ? undefined : state.path
   const file = loaded || selected
+
+  const isCatalogPath = (target?: string) =>
+    Boolean(
+      target &&
+        library?.models.some(
+          (m) => m.path === target || m.quants?.some((q) => q.path === target),
+        ),
+    )
+
   async function browse() {
     const path = await open({
       title: 'Choose a local model',
@@ -106,6 +157,7 @@ export function Library({
     })
     if (path) command({ type: 'load', path, context: contextPref })
   }
+
   async function browseMmproj() {
     if (!loaded) return
     const path = await open({
@@ -114,6 +166,7 @@ export function Library({
     })
     if (path) onMmprojChange(loaded, path)
   }
+
   return (
     <div className="catalog">
       <div className="device">
@@ -167,7 +220,7 @@ export function Library({
         </button>
       </div>
       <div className="modelList">
-        {file && !library?.models.some((m) => m.path === file) && (
+        {file && !isCatalogPath(file) && (
           <div className="entry">
             <HardDrive />
             <div>
@@ -190,40 +243,83 @@ export function Library({
           </div>
         )}
         {library?.models.map((m) => {
-          const family = m.id.startsWith('qwen')
-            ? 'qwen'
-            : m.id.startsWith('gemma')
-              ? 'gemma'
-              : m.id.startsWith('ministral')
-                ? 'ministral'
-                : m.id
+          const quants = m.quants || []
+          const loadedQuant = quants.find((q) => q.path === loaded)
+          const installedQuant = quants.find((q) => q.installed)
+          const activeQuantId =
+            chosenQuants[m.id] ||
+            loadedQuant?.id ||
+            installedQuant?.id ||
+            m.recommendedQuant ||
+            m.defaultQuant ||
+            quants[0]?.id
+          const activeQuant = quants.find((q) => q.id === activeQuantId) || quants[0]
+          const size = activeQuant?.size ?? m.size
+          const targetPath = activeQuant?.path ?? m.path
+          const installed = activeQuant?.installed ?? m.installed
+          const partial = activeQuant?.partial ?? m.partial
+          const fit = activeQuant?.fit
+          const partsCount = activeQuant?.parts ?? 1
+          const isReady = loaded === targetPath
+
           return (
             <div className="entry" key={m.id}>
-              <div className={'emblem ' + family}>{m.name[0]}</div>
-              <div>
+              <div className={'emblem ' + m.id}>{EMBLEMS[m.id] || m.name[0]}</div>
+              <div className="entryMeta">
                 <strong>
                   {m.name}
                   {m.id === pc?.recommended && <em>Recommended</em>}
+                  {m.tag && <span className="modelTag">{m.tag}</span>}
                 </strong>
                 <small>
-                  {m.publisher} · Q4_K_M · {(m.size / 1e9).toFixed(2)} GB
+                  {m.publisher} · {gbBytes(size)}
+                  {partsCount > 1 ? ` · ${partsCount} parts` : ''}
+                  {fit ? ` · ` : ''}
+                  {fit && <span className={'fit ' + fit}>{FIT_LABELS[fit]}</span>}
                 </small>
               </div>
-              {loaded === m.path ? (
-                <span className="ready">
-                  <Check />
-                  Ready
-                </span>
-              ) : (
-                <button
-                  className={m.id === pc?.recommended ? 'primary' : ''}
-                  disabled={loading}
-                  onClick={() => command({ type: 'load', modelId: m.id, context: contextPref })}
-                >
-                  {!m.installed && <Download />}
-                  {m.installed ? 'Load' : m.partial ? 'Resume' : 'Download'}
-                </button>
-              )}
+              <div className="entryActions">
+                {quants.length > 1 && (
+                  <select
+                    className="quantSelect"
+                    aria-label={`Quantization for ${m.name}`}
+                    disabled={loading}
+                    value={activeQuant?.id || ''}
+                    onChange={(e) =>
+                      setChosenQuants((prev) => ({ ...prev, [m.id]: e.target.value }))
+                    }
+                  >
+                    {quants.map((q) => (
+                      <option key={q.id} value={q.id}>
+                        {q.label} · {gbBytes(q.size)}
+                        {q.installed ? ' ✓' : ''}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {isReady ? (
+                  <span className="ready">
+                    <Check />
+                    Ready
+                  </span>
+                ) : (
+                  <button
+                    className={m.id === pc?.recommended ? 'primary' : ''}
+                    disabled={loading}
+                    onClick={() =>
+                      command({
+                        type: 'load',
+                        modelId: m.id,
+                        quantId: activeQuant?.id,
+                        context: contextPref,
+                      })
+                    }
+                  >
+                    {!installed && <Download />}
+                    {installed ? 'Load' : partial ? 'Resume' : 'Download'}
+                  </button>
+                )}
+              </div>
             </div>
           )
         })}
@@ -278,8 +374,8 @@ export function Library({
         </div>
       ) : (
         <p>
-          Downloads from Hugging Face are verified and started locally with llama.cpp. You can also
-          open a compatible GGUF from disk.
+          Downloads from Hugging Face are SHA-256 verified and started locally with llama.cpp. Larger
+          models include smaller quants you can try with RAM offload.
         </p>
       )}
       <button className="other" disabled={loading} onClick={providers}>

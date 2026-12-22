@@ -10,12 +10,16 @@ import {
   catalog,
   download,
   checkGGUF,
+  findCatalogEntryByPath,
   findMmprojForModel,
   isMmprojFile,
   normalizeEngineConfig,
+  quantFit,
   recommend,
+  recommendQuant,
   recommendedKvCache,
   resolveContext,
+  resolveQuant,
   type EngineConfig,
   type ThinkingLevel,
 } from './catalog.js'
@@ -108,17 +112,47 @@ export async function library(report: Report) {
   const hardware = await detection
   const models = await Promise.all(
     catalog.map(async (m) => {
-      const path = join(directory, m.file)
-      const installed = (await stat(path).catch(() => null))?.size === m.size
-      const partial = (await stat(path + '.part').catch(() => null))?.size || 0
+      const quants = await Promise.all(
+        m.quants.map(async (q) => {
+          let installedAll = true
+          let partialBytes = 0
+          for (const part of q.parts) {
+            const pPath = join(directory, basename(part.file))
+            const fullSize = (await stat(pPath).catch(() => null))?.size
+            if (fullSize === part.size) {
+              partialBytes += part.size
+            } else {
+              installedAll = false
+              partialBytes += (await stat(pPath + '.part').catch(() => null))?.size || 0
+            }
+          }
+          const primaryPath = join(directory, basename(q.parts[0].file))
+          return {
+            id: q.id,
+            label: q.label,
+            size: q.size,
+            parts: q.parts.length,
+            path: primaryPath,
+            installed: installedAll,
+            partial: installedAll ? 0 : partialBytes,
+            fit: quantFit(q.size, hardware.ram, hardware.vram),
+          }
+        }),
+      )
+      const recQuantId = recommendQuant(m, hardware.ram, hardware.vram)
+      const rec = quants.find((q) => q.id === recQuantId) || quants[0]
       return {
         id: m.id,
         name: m.name,
         publisher: m.publisher,
-        size: m.size,
-        path,
-        installed,
-        partial,
+        tag: m.tag,
+        defaultQuant: m.defaultQuant,
+        recommendedQuant: recQuantId,
+        quants,
+        size: rec.size,
+        path: rec.path,
+        installed: rec.installed,
+        partial: rec.partial,
       }
     }),
   )
@@ -162,9 +196,13 @@ export async function activate(
   } else {
     mmprojPath = await findMmprojForModel(path)
   }
-  const known = catalog.find((m) => join(directory, m.file) === path)
-  const name = known?.name || basename(path).replace(/\.gguf$/i, '')
-  const modelAlias = known?.id || 'locode-gguf'
+  const knownEntry = findCatalogEntryByPath(directory, path)
+  const name = knownEntry
+    ? knownEntry.model.quants.length > 1
+      ? `${knownEntry.model.name} (${knownEntry.quant.label})`
+      : knownEntry.model.name
+    : basename(path).replace(/\.gguf$/i, '')
+  const modelAlias = knownEntry?.model.id || 'locode-gguf'
   detection ??= detect()
   const {
     device: detectedDevice,
@@ -295,6 +333,7 @@ export async function activate(
 export async function loadLocal(
   request: {
     modelId?: string
+    quantId?: string
     path?: string
     context?: number
     mmproj?: string | null
@@ -307,10 +346,22 @@ export async function loadLocal(
   const item = catalog.find((m) => m.id === request.modelId)
   let path = request.path
   if (item) {
-    path = await download(directory, item, signal, (bytes) => {
-      const text = bytes === item.size ? 'Verifying checksum…' : 'Downloading ' + item.name
-      report('localProgress', { text, bytes, total: item.size })
-    })
+    const quant = resolveQuant(item, request.quantId)
+    const partSuffix = (idx?: number, count?: number) =>
+      count && count > 1 && idx !== undefined ? ` · part ${idx + 1}/${count}` : ''
+    path = await download(
+      directory,
+      item,
+      signal,
+      (bytes, partIdx, partCount) => {
+        const text =
+          bytes >= quant.size
+            ? 'Verifying checksum…'
+            : `Downloading ${item.name} (${quant.label}${partSuffix(partIdx, partCount)})`
+        report('localProgress', { text, bytes, total: quant.size })
+      },
+      quant.parts,
+    )
     await library(report)
   }
   if (!path) throw Error('Choose a GGUF model.')

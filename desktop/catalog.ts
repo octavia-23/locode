@@ -32,6 +32,98 @@ export const CONTEXT_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072] as cons
 export const MIN_CONTEXT = 2048
 export const MAX_CONTEXT = 262144
 
+export type EngineConfig = {
+  serverPath?: string
+  device?: string
+  nGpuLayers?: number
+  threads?: number
+  cacheTypeK?: string
+  cacheTypeV?: string
+  reasoningBudget?: number
+  extraArgs?: string
+}
+
+const VALID_KV_TYPES = new Set(['f16', 'q8_0', 'q4_0', 'q5_1', 'q5_0', 'bf16'])
+
+export function parseExtraArgs(raw?: string): string[] {
+  if (!raw || !raw.trim()) return []
+  const args: string[] = []
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(raw)) !== null) {
+    const token = m[1] ?? m[2] ?? m[3]
+    if (token) args.push(token)
+  }
+  return args
+}
+
+export function normalizeEngineConfig(raw?: EngineConfig): {
+  serverPath?: string
+  device?: string
+  nGpuLayers?: number
+  threads?: number
+  cacheTypeK?: string
+  cacheTypeV?: string
+  reasoningBudget: number
+  extraArgs: string[]
+  key: string
+} {
+  const serverPath = raw?.serverPath?.trim() || undefined
+  const device = raw?.device?.trim() || undefined
+  const nGpuLayers =
+    typeof raw?.nGpuLayers === 'number' && Number.isInteger(raw.nGpuLayers) && raw.nGpuLayers >= 0
+      ? raw.nGpuLayers
+      : undefined
+  const threads =
+    typeof raw?.threads === 'number' && Number.isInteger(raw.threads) && raw.threads > 0
+      ? raw.threads
+      : undefined
+  const cacheTypeK = raw?.cacheTypeK && VALID_KV_TYPES.has(raw.cacheTypeK) ? raw.cacheTypeK : undefined
+  const cacheTypeV = raw?.cacheTypeV && VALID_KV_TYPES.has(raw.cacheTypeV) ? raw.cacheTypeV : undefined
+  const reasoningBudget =
+    typeof raw?.reasoningBudget === 'number' &&
+    Number.isInteger(raw.reasoningBudget) &&
+    raw.reasoningBudget >= -1
+      ? raw.reasoningBudget
+      : 4096
+  const extraArgs = parseExtraArgs(raw?.extraArgs)
+  const key = JSON.stringify({
+    serverPath,
+    device,
+    nGpuLayers,
+    threads,
+    cacheTypeK,
+    cacheTypeV,
+    reasoningBudget,
+    extraArgs,
+  })
+  return { serverPath, device, nGpuLayers, threads, cacheTypeK, cacheTypeV, reasoningBudget, extraArgs, key }
+}
+
+export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'on'
+export const THINKING_PRESETS: ReadonlyArray<{
+  id: ThinkingLevel
+  label: string
+  short: string
+  detail: string
+  reasoning: 'on' | 'off' | 'auto'
+  budget: number
+  maxOutputTokens: number
+}> = [
+  { id: 'off', label: 'Off', short: 'Off', detail: 'No internal reasoning', reasoning: 'off', budget: 0, maxOutputTokens: 4096 },
+  { id: 'on', label: 'On', short: 'On', detail: 'Model reasoning enabled', reasoning: 'auto', budget: 4096, maxOutputTokens: 8192 },
+  { id: 'minimal', label: 'Minimal', short: 'Min', detail: 'Light reasoning', reasoning: 'auto', budget: 256, maxOutputTokens: 4096 },
+  { id: 'low', label: 'Low', short: 'Low', detail: 'Brief reasoning', reasoning: 'auto', budget: 512, maxOutputTokens: 4096 },
+  { id: 'medium', label: 'Medium', short: 'Med', detail: 'Balanced reasoning', reasoning: 'auto', budget: 1024, maxOutputTokens: 4096 },
+  { id: 'high', label: 'High', short: 'High', detail: 'Deeper reasoning', reasoning: 'auto', budget: 4096, maxOutputTokens: 8192 },
+  { id: 'xhigh', label: 'Extra High', short: 'XHigh', detail: 'Extended reasoning', reasoning: 'auto', budget: 8192, maxOutputTokens: 12288 },
+  { id: 'max', label: 'Max', short: 'Max', detail: 'Highest reasoning', reasoning: 'on', budget: -1, maxOutputTokens: 16384 },
+]
+
+export function resolveThinking(level: unknown) {
+  return THINKING_PRESETS.find((p) => p.id === level) || THINKING_PRESETS[4]
+}
+
 export function resolveContext(requested: unknown, recommended: number): number {
   if (requested === undefined || requested === null) return recommended
   if (

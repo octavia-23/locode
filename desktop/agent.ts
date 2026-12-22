@@ -3,11 +3,16 @@ import { readFile, stat } from 'node:fs/promises'
 import { basename, extname, isAbsolute, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { AgentLoop } from '../src/agent/loop.js'
-import { resolveContext } from './catalog.js'
+import {
+  resolveContext,
+  resolveThinking,
+  type EngineConfig,
+  type ThinkingLevel,
+} from './catalog.js'
 import { activate, activeModel, library, loadLocal, stopLocal, serverExited } from './local.js'
 import { TerminalRenderer } from '../src/ui/renderer.js'
 import { SUPPORTED_PROVIDERS, getSharedLlamaRuntime } from '../src/providers/factory.js'
-import type { AgentContext, ChatImage, ProviderType } from '../src/types.js'
+import type { AgentContext, ChatImage, ProviderType, ThinkingLevel as CoreThinkingLevel } from '../src/types.js'
 
 const IMAGE_MIMES: Record<string, string> = {
   '.png': 'image/png',
@@ -32,6 +37,8 @@ type Task = {
   gguf?: string
   context?: number
   mmproj?: string | null
+  thinking?: ThinkingLevel
+  engine?: EngineConfig
 }
 
 let current: { id: string; controller: AbortController } | undefined
@@ -109,6 +116,7 @@ async function run(task: Task) {
     ) {
       throw new Error('Select an existing project folder.')
     }
+    const thinkingSpec = resolveThinking(task.thinking)
     const context: AgentContext = {
       cwd: task.cwd,
       model: task.model,
@@ -119,9 +127,13 @@ async function run(task: Task) {
       autoApprove: task.auto === true,
       interactive: true,
       signal: controller.signal,
+      maxOutputTokens: thinkingSpec.maxOutputTokens,
+      thinkingLevel: (task.thinking || 'medium') as CoreThinkingLevel,
+      ...(thinkingSpec.budget > 0 ? { reasoningBudget: thinkingSpec.budget } : {}),
       fileCheckpointsOnly: true,
       sessionDir: join(process.argv[2], 'chats', task.chat),
       onToken: (text) => send('token', { text }),
+      onReasoning: (text) => send('reasoning', { text }),
       onUsage: (usage) =>
         send('usage', {
           tokens: usage.totalTokens,
@@ -145,20 +157,28 @@ async function run(task: Task) {
         }),
     }
     if (task.provider === 'llamacpp') {
-      if (!task.gguf) throw Error('Select a local file in Models before sending a message.')
-      context.numCtx = await activate(
-        task.gguf,
-        controller.signal,
-        (type, data) => {
-          if (type === 'localProgress') send('status', data)
-          else send(type, data)
-        },
-        task.context,
-        task.mmproj,
-      )
-      context.model = getSharedLlamaRuntime().getConfig().modelAlias
-      if (task.images && task.images.length > 0 && !activeModel()?.vision) {
-        throw Error('Attach a vision projector (mmproj) in Models to send images to this local model.')
+      if (task.endpoint && task.endpoint.trim()) {
+        // User pointed at an external llama-server / Strata / OpenAI-compatible engine.
+        context.apiBase = task.endpoint.trim()
+        if (task.context !== undefined) context.numCtx = resolveContext(task.context, task.context)
+      } else {
+        if (!task.gguf) throw Error('Select a local file in Models before sending a message.')
+        context.numCtx = await activate(
+          task.gguf,
+          controller.signal,
+          (type, data) => {
+            if (type === 'localProgress') send('status', data)
+            else send(type, data)
+          },
+          task.context,
+          task.mmproj,
+          thinkingSpec.id,
+          task.engine,
+        )
+        context.model = getSharedLlamaRuntime().getConfig().modelAlias
+        if (task.images && task.images.length > 0 && !activeModel()?.vision) {
+          throw Error('Attach a vision projector (mmproj) in Models to send images to this local model.')
+        }
       }
     } else if (task.context !== undefined) {
       context.numCtx = resolveContext(task.context, task.context)
@@ -194,7 +214,14 @@ async function run(task: Task) {
 }
 
 const input = createInterface({ input: process.stdin })
-async function load(request: { modelId?: string; path?: string; context?: number; mmproj?: string | null }) {
+async function load(request: {
+  modelId?: string
+  path?: string
+  context?: number
+  mmproj?: string | null
+  thinking?: ThinkingLevel
+  engine?: EngineConfig
+}) {
   if (loading || current) return
   loading = new AbortController()
   send('localProgress', { text: 'Preparing model…' })
@@ -231,8 +258,7 @@ input.on('line', (line) => {
   if (request.type === 'load') void load(request)
   if (request.type === 'cancelLoad') loading?.abort()
   if (request.type === 'unload' && !current && !loading) {
-    stopLocal()
-    send('unloaded')
+    void stopLocal().then(() => send('unloaded'))
   }
   if (request.type === 'run') {
     if (loading) {
@@ -278,6 +304,5 @@ input.on('line', (line) => {
 input.on('close', () => {
   loading?.abort()
   cancel()
-  stopLocal()
-  process.exit(0)
+  void stopLocal().finally(() => process.exit(0))
 })

@@ -12,9 +12,40 @@ import {
   checkGGUF,
   findMmprojForModel,
   isMmprojFile,
+  normalizeEngineConfig,
   recommend,
   resolveContext,
+  type EngineConfig,
+  type ThinkingLevel,
 } from './catalog.js'
+
+export type ThinkingCaps = {
+  supported: boolean
+  efforts: string[]
+}
+
+async function probeThinkingCaps(apiBase: string): Promise<ThinkingCaps> {
+  try {
+    const base = apiBase.replace(/\/v1\/?$/, '')
+    const res = await fetch(`${base}/props`, { signal: AbortSignal.timeout(2000) })
+    if (!res.ok) return { supported: true, efforts: [] }
+    const props = (await res.json()) as any
+    const caps = props?.chat_template_caps || {}
+    const tpl = typeof props?.chat_template === 'string' ? props.chat_template : ''
+    const efforts = Array.isArray(caps.reasoning_effort_levels)
+      ? caps.reasoning_effort_levels.filter((x: unknown): x is string => typeof x === 'string')
+      : []
+    const supported =
+      efforts.length > 0 ||
+      Boolean(caps.supports_reasoning_effort) ||
+      Boolean(caps.supports_preserve_reasoning) ||
+      tpl.includes('enable_thinking') ||
+      tpl.includes('<think>')
+    return { supported, efforts }
+  } catch {
+    return { supported: true, efforts: [] }
+  }
+}
 
 type Report = (type: string, data?: object) => void
 const server = fileURLToPath(new URL('./llama/llama-server.exe', import.meta.url))
@@ -29,6 +60,8 @@ let active:
       requestedContext?: number
       mmproj?: string
       vision: boolean
+      thinkingCaps: ThinkingCaps
+      engineKey: string
     }
   | undefined
 export function activeModel() {
@@ -60,6 +93,7 @@ async function detect() {
     available,
     gpu: gpu?.[2] || 'CPU mode',
     device: gpu?.[1],
+    devices: devices.map((match) => ({ id: match[1], name: match[2], freeMb: Number(match[4]) })),
     vram: dedicated ? profile.totalVramMb || Number(gpu?.[3]) : 0,
     ...recommend(ram, available, dedicated ? vram : 0),
   }
@@ -87,9 +121,9 @@ export async function library(report: Report) {
   report('library', { hardware, models })
 }
 
-export function stopLocal() {
+export async function stopLocal() {
   active = undefined
-  runtime.stop()
+  await runtime.stopAndWait()
 }
 
 export async function activate(
@@ -98,6 +132,8 @@ export async function activate(
   report: Report,
   requestedContext?: number,
   requestedMmproj?: string | null,
+  _requestedThinking?: ThinkingLevel,
+  requestedEngine?: EngineConfig,
 ) {
   if (!isAbsolute(path)) throw Error('Choose a local GGUF model.')
   if (isMmprojFile(path)) {
@@ -106,6 +142,12 @@ export async function activate(
     )
   }
   await checkGGUF(path)
+  const engine = normalizeEngineConfig(requestedEngine)
+  if (engine.serverPath) {
+    if (!isAbsolute(engine.serverPath)) throw Error('Choose an absolute path for the engine binary.')
+    const info = await stat(engine.serverPath).catch(() => null)
+    if (!info?.isFile()) throw Error('Custom engine binary not found: ' + engine.serverPath)
+  }
   let mmprojPath: string | undefined
   if (requestedMmproj === null) {
     mmprojPath = undefined
@@ -120,13 +162,14 @@ export async function activate(
   const name = known?.name || basename(path).replace(/\.gguf$/i, '')
   const modelAlias = known?.id || 'locode-gguf'
   detection ??= detect()
-  const { device, context: recommended } = await detection
+  const { device: detectedDevice, context: recommended } = await detection
   const targetContext = resolveContext(requestedContext, recommended)
   const currentActive = activeModel()
   if (
     currentActive &&
     currentActive.path === path &&
     currentActive.mmproj === mmprojPath &&
+    currentActive.engineKey === engine.key &&
     (currentActive.context === targetContext ||
       (requestedContext === undefined && currentActive.requestedContext === undefined)) &&
     (await runtime.checkExistingServer())
@@ -136,28 +179,44 @@ export async function activate(
     return runtime.getConfig().contextSize
   }
   signal.throwIfAborted()
-  stopLocal()
-  for (const backend of device ? [device, 'cpu'] : ['cpu']) {
+  await stopLocal()
+  const deviceChoice = engine.device
+  const backends =
+    deviceChoice === 'cpu'
+      ? ['cpu']
+      : deviceChoice && deviceChoice !== 'auto'
+        ? [deviceChoice, 'cpu']
+        : detectedDevice
+          ? [detectedDevice, 'cpu']
+          : ['cpu']
+  for (const backend of backends) {
     const cpu = backend === 'cpu'
     const contextSize =
       requestedContext === undefined && cpu ? Math.min(targetContext, 8192) : targetContext
     runtime.setConfig({
       managed: true,
-      serverPath: server,
+      serverPath: engine.serverPath || server,
       modelPath: path,
       modelAlias,
       port: 8081,
       host: '127.0.0.1',
       autoPort: true,
       device: backend,
-      nGpuLayers: cpu ? 0 : 999,
+      nGpuLayers: cpu ? 0 : (engine.nGpuLayers ?? 999),
+      threads: engine.threads,
+      cacheTypeK: engine.cacheTypeK,
+      cacheTypeV: engine.cacheTypeV,
+      extraArgs: engine.extraArgs,
       contextSize,
       mmprojPath,
+      reasoning: engine.reasoningBudget === 0 ? 'off' : 'auto',
+      reasoningBudget: engine.reasoningBudget,
     })
     const update = (text: string) => report('localProgress', { text })
     try {
       await runtime.ensureReady(update, signal)
       signal.throwIfAborted()
+      const thinkingCaps = await probeThinkingCaps(runtime.getApiBase())
       active = {
         path,
         name,
@@ -166,11 +225,13 @@ export async function activate(
         requestedContext,
         mmproj: mmprojPath,
         vision: Boolean(mmprojPath),
+        thinkingCaps,
+        engineKey: engine.key,
       }
       report('localReady', active)
       return runtime.getConfig().contextSize
     } catch (error) {
-      stopLocal()
+      await stopLocal()
       signal.throwIfAborted()
       if (cpu) throw error
       update('GPU load failed. Trying CPU…')
@@ -180,7 +241,14 @@ export async function activate(
 }
 
 export async function loadLocal(
-  request: { modelId?: string; path?: string; context?: number; mmproj?: string | null },
+  request: {
+    modelId?: string
+    path?: string
+    context?: number
+    mmproj?: string | null
+    thinking?: ThinkingLevel
+    engine?: EngineConfig
+  },
   signal: AbortSignal,
   report: Report,
 ) {
@@ -194,7 +262,7 @@ export async function loadLocal(
     await library(report)
   }
   if (!path) throw Error('Choose a GGUF model.')
-  await activate(path, signal, report, request.context, request.mmproj)
+  await activate(path, signal, report, request.context, request.mmproj, request.thinking, request.engine)
 }
 
 export function serverExited() {

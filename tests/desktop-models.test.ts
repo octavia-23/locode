@@ -10,8 +10,11 @@ import {
   download,
   findMmprojForModel,
   isMmprojFile,
+  normalizeEngineConfig,
+  parseExtraArgs,
   recommend,
   resolveContext,
+  resolveThinking,
 } from '../desktop/catalog.js';
 import { LlamaCppRuntime } from '../src/runtime/manager.js';
 
@@ -113,7 +116,7 @@ test('managed runtime caps reasoning budget to prevent empty length-exhausted tu
   });
   const budgetIdx = args.indexOf('--reasoning-budget');
   assert.ok(budgetIdx >= 0, 'managed args must set --reasoning-budget');
-  assert.equal(args[budgetIdx + 1], '1024');
+  assert.equal(args[budgetIdx + 1], '4096');
   assert.ok(args.includes('--reasoning-budget-message'));
   assert.ok(!args.includes('--mmproj'));
 
@@ -186,4 +189,115 @@ test('isMmprojFile and findMmprojForModel match valid projectors without guessin
   await writeFile(badModel, gguf);
   await writeFile(join(badDir, 'mmproj-broken.gguf'), 'not gguf');
   assert.equal(await findMmprojForModel(badModel), undefined);
+});
+
+test('resolveThinking maps all thinking levels to valid llama-server args and safe output caps', () => {
+  const flags = {
+    cacheTypeK: true, cacheTypeV: true, nCpuMoe: false, flashAttn: true,
+    mlock: true, mmap: true, parallel: true, jinja: true, batchSize: true, ubatchSize: true
+  };
+  assert.equal(resolveThinking('unknown').id, 'medium');
+
+  const off = resolveThinking('off');
+  const offArgs = new LlamaCppRuntime({
+    managed: true, modelPath: 'a.gguf', modelAlias: 'a', host: '127.0.0.1', port: 8081,
+    contextSize: 8192, device: 'Vulkan0', nGpuLayers: 999,
+    reasoning: off.reasoning, reasoningBudget: off.budget
+  }).buildArgs(flags);
+  assert.equal(offArgs[offArgs.indexOf('--reasoning') + 1], 'off');
+  assert.equal(offArgs[offArgs.indexOf('--reasoning-budget') + 1], '0');
+
+  const high = resolveThinking('high');
+  assert.ok(high.maxOutputTokens > high.budget, 'maxOutputTokens must exceed thinking budget');
+  const highArgs = new LlamaCppRuntime({
+    managed: true, modelPath: 'a.gguf', modelAlias: 'a', host: '127.0.0.1', port: 8081,
+    contextSize: 16384, device: 'Vulkan0', nGpuLayers: 999,
+    reasoning: high.reasoning, reasoningBudget: high.budget
+  }).buildArgs(flags);
+  assert.equal(highArgs[highArgs.indexOf('--reasoning-budget') + 1], '4096');
+  assert.ok(highArgs.includes('--reasoning-budget-message'));
+
+  const max = resolveThinking('max');
+  const maxArgs = new LlamaCppRuntime({
+    managed: true, modelPath: 'a.gguf', modelAlias: 'a', host: '127.0.0.1', port: 8081,
+    contextSize: 32768, device: 'Vulkan0', nGpuLayers: 999,
+    reasoning: max.reasoning, reasoningBudget: max.budget
+  }).buildArgs(flags);
+  assert.equal(maxArgs[maxArgs.indexOf('--reasoning') + 1], 'on');
+  assert.equal(maxArgs[maxArgs.indexOf('--reasoning-budget') + 1], '-1');
+});
+
+test('stopAndWait awaits child exit cleanly before returning', async () => {
+  const { EventEmitter } = await import('node:events');
+  const runtime = new LlamaCppRuntime({ managed: true, modelAlias: 'spark' });
+  const fakeProc = Object.assign(new EventEmitter(), {
+    exitCode: null as number | null,
+    signalCode: null as string | null,
+    killed: false,
+    kill() {
+      this.killed = true;
+      setTimeout(() => {
+        this.exitCode = 0;
+        this.emit('exit', 0, null);
+      }, 25);
+      return true;
+    }
+  });
+  (runtime as any).process = fakeProc;
+  (runtime as any).isOwnedProcess = true;
+  (runtime as any).existingServerActive = true;
+  const start = Date.now();
+  await runtime.stopAndWait();
+  assert.ok(Date.now() - start >= 20, 'stopAndWait must wait for process exit event');
+  assert.equal(fakeProc.killed, true);
+  assert.equal(runtime.getStatus().isRunning, false);
+  assert.equal(runtime.getStatus().isReady, false);
+});
+
+test('parseExtraArgs and normalizeEngineConfig support custom engine binaries, KV quant, and flags', () => {
+  assert.deepEqual(
+    parseExtraArgs('--mlock --ctx-size "16384" --lora \'my file.bin\''),
+    ['--mlock', '--ctx-size', '16384', '--lora', 'my file.bin']
+  );
+
+  const normalized = normalizeEngineConfig({
+    serverPath: ' C:\\engines\\strata-server.exe ',
+    device: 'Vulkan0',
+    nGpuLayers: 24,
+    threads: 8,
+    cacheTypeK: 'q8_0',
+    cacheTypeV: 'q8_0',
+    reasoningBudget: 2048,
+    extraArgs: '--mlock --batch-size 512'
+  });
+  assert.equal(normalized.serverPath, 'C:\\engines\\strata-server.exe');
+  assert.equal(normalized.threads, 8);
+  assert.equal(normalized.cacheTypeK, 'q8_0');
+  assert.equal(normalized.reasoningBudget, 2048);
+
+  const args = new LlamaCppRuntime({
+    managed: true,
+    modelPath: 'C:\\models\\spark.gguf',
+    modelAlias: 'spark',
+    host: '127.0.0.1',
+    port: 8081,
+    contextSize: 32768,
+    device: normalized.device,
+    nGpuLayers: normalized.nGpuLayers,
+    threads: normalized.threads,
+    cacheTypeK: normalized.cacheTypeK,
+    cacheTypeV: normalized.cacheTypeV,
+    reasoningBudget: normalized.reasoningBudget,
+    extraArgs: normalized.extraArgs
+  }).buildArgs({
+    cacheTypeK: true, cacheTypeV: true, nCpuMoe: false, flashAttn: true,
+    mlock: true, mmap: true, parallel: true, jinja: true, batchSize: true, ubatchSize: true
+  });
+  assert.equal(args[args.indexOf('-ngl') + 1], '24');
+  assert.equal(args[args.indexOf('-t') + 1], '8');
+  assert.equal(args[args.indexOf('--cache-type-k') + 1], 'q8_0');
+  assert.equal(args[args.indexOf('--cache-type-v') + 1], 'q8_0');
+  assert.ok(args.includes('-fa'));
+  assert.ok(args.includes('--mlock'));
+  assert.equal(args[args.indexOf('--batch-size') + 1], '512');
 });

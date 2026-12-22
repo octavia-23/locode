@@ -317,3 +317,123 @@ test('LlamaCppTurboQuantProvider - formats image attachments as OpenAI multimoda
     server.close();
   }
 });
+
+test('LlamaCppTurboQuantProvider - sends per-request thinking controls matched to /props capabilities and streams onReasoning', async () => {
+  const bodies: any[] = [];
+  const server = http.createServer((req, res) => {
+    if (req.url === '/props') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        chat_template_caps: {
+          supports_reasoning_effort: true,
+          reasoning_effort_levels: ['low', 'high'],
+          supports_preserve_reasoning: true
+        }
+      }));
+      return;
+    }
+    if (req.url === '/v1/chat/completions' && req.method === 'POST') {
+      let raw = '';
+      req.on('data', chunk => raw += chunk);
+      req.on('end', () => {
+        bodies.push(JSON.parse(raw));
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'Step 1. ' } }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Done' }, finish_reason: 'stop' }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+  const port = (server.address() as any).port;
+
+  try {
+    const runtime = new LlamaCppRuntime({ port, autoStart: false, modelAlias: 'spark' });
+    const provider = new LlamaCppTurboQuantProvider(runtime, 'spark', 16384);
+    let streamedReasoning = '';
+
+    await provider.chat(
+      [{ role: 'user', content: 'hi' }],
+      [],
+      () => {},
+      { thinking: { type: 'disabled', budget_tokens: 0, effort: 'none' } }
+    );
+    await provider.chat(
+      [{ role: 'user', content: 'hi' }],
+      [],
+      () => {},
+      {
+        thinking: { type: 'enabled', effort: 'high', budget_tokens: 4096 },
+        onReasoning: (t) => { streamedReasoning += t; }
+      }
+    );
+    await provider.chat(
+      [{ role: 'user', content: 'hi' }],
+      [],
+      () => {},
+      { thinking: { type: 'enabled', effort: 'medium', budget_tokens: 1024 } }
+    );
+
+    assert.deepEqual(bodies[0].chat_template_kwargs, { enable_thinking: false });
+    assert.equal(bodies[0].reasoning_effort, undefined);
+
+    assert.deepEqual(bodies[1].chat_template_kwargs, { enable_thinking: true });
+    assert.equal(bodies[1].reasoning_effort, 'high');
+    assert.equal(streamedReasoning, 'Step 1. ');
+
+    // Template rejects 'medium', so provider must map cleanly to a supported level ('low').
+    assert.equal(bodies[2].reasoning_effort, 'low');
+  } finally {
+    server.close();
+  }
+});
+
+test('Cloud providers honor explicit thinking off/on/budget settings', async t => {
+  const { AnthropicProvider } = await import('../src/providers/anthropic.js');
+  const { GeminiProvider } = await import('../src/providers/gemini.js');
+  const captured: Array<{ url: string; body: any }> = [];
+
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    captured.push({ url, body: init?.body ? JSON.parse(String(init.body)) : {} });
+    if (url.includes('anthropic')) {
+      return Response.json({
+        content: [{ type: 'text', text: 'ok' }],
+        usage: { input_tokens: 5, output_tokens: 2 },
+        stop_reason: 'end_turn'
+      });
+    }
+    return Response.json({
+      candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+      usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 2, totalTokenCount: 7 }
+    });
+  });
+
+  const anthropic = new AnthropicProvider('claude-sonnet-4', 'key', 'https://api.anthropic.com');
+  await anthropic.chat([{ role: 'user', content: 'hi' }], [], undefined, {
+    thinking: { type: 'disabled', budget_tokens: 0, effort: 'none' }
+  });
+  await anthropic.chat([{ role: 'user', content: 'hi' }], [], undefined, {
+    maxTokens: 2048,
+    thinking: { type: 'enabled', budget_tokens: 4096, effort: 'high' }
+  });
+
+  assert.deepEqual(captured[0].body.thinking, { type: 'disabled' });
+  assert.deepEqual(captured[1].body.thinking, { type: 'enabled', budget_tokens: 4096 });
+  assert.ok(captured[1].body.max_tokens > 4096, 'Anthropic max_tokens must exceed thinking budget_tokens');
+
+  const gemini = new GeminiProvider('gemini-2.5-flash', 'key', 'https://generativelanguage.googleapis.com');
+  await gemini.chat([{ role: 'user', content: 'hi' }], [], undefined, {
+    thinking: { type: 'disabled', budget_tokens: 0, effort: 'none' }
+  });
+  await gemini.chat([{ role: 'user', content: 'hi' }], [], undefined, {
+    thinking: { type: 'enabled', effort: 'max' }
+  });
+  assert.deepEqual(captured[2].body.generationConfig.thinkingConfig, { thinkingBudget: 0 });
+  assert.deepEqual(captured[3].body.generationConfig.thinkingConfig, { thinkingBudget: -1 });
+});

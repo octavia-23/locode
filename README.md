@@ -2,10 +2,10 @@
 
 Locode is a local-first AI coding agent available as both a **Windows desktop app** (Tauri + Rust + bundled Vulkan `llama.cpp`) and a **terminal CLI**. It runs quantized `.gguf` models directly on your machine or connects to frontier cloud APIs, with multi-strategy file editing, approval gates, pre-edit rollback snapshots, automated verification, and live hardware telemetry.
 
-[![Release](https://img.shields.io/github/v/release/octavia-23/locode?color=ed6231&label=Desktop)](https://github.com/octavia-23/locode/releases/tag/v0.2.0)
+[![Release](https://img.shields.io/github/v/release/octavia-23/locode?color=ed6231&label=Desktop)](https://github.com/octavia-23/locode/releases/tag/v0.2.1)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.0+-blue.svg)](https://www.typescriptlang.org/)
 [![Rust](https://img.shields.io/badge/Tauri%20%2B%20Rust-Desktop-orange.svg)](https://tauri.app/)
-[![Tests: 288 Passing](https://img.shields.io/badge/Tests-288%20Passing-brightgreen.svg)](#testing)
+[![Tests: 292 Passing](https://img.shields.io/badge/Tests-292%20Passing-brightgreen.svg)](#testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 <p align="center">
@@ -41,8 +41,8 @@ Running `Spark X2.6 4B` locally on an RTX 4050 Laptop GPU (`Vulkan`, `64K` conte
 
 ## What's Inside
 
-- **Zero-setup local desktop app (Windows x64):** Download [`Locode_0.2.0_x64-setup.exe`](https://github.com/octavia-23/locode/releases/tag/v0.2.0) — ships with Node and a pinned Vulkan `llama.cpp` (`b13598`) runtime. No Ollama required.
-- **One-click GGUF models & BYO weights:** Download verified catalog models (`LFM3 1.7B`, `Spark X2.6 4B`) with SHA-256 checking and resumable downloads, or click **Open GGUF** to load any compatible `.gguf` file directly.
+- **Zero-setup local desktop app (Windows x64):** Download [`Locode_0.2.1_x64-setup.exe`](https://github.com/octavia-23/locode/releases/tag/v0.2.1) — ships with Node and a pinned Vulkan `llama.cpp` (`b13598`) runtime. No Ollama required.
+- **11-model GGUF catalog with multi-quant picker & split-GGUF downloads:** Verified SHA-256 resumable downloads across 11 curated models (`LFM3 1.7B`, `Spark X2.6 4B`, `Qwen3.5 4B`, `Gemma 4 E4B`, `Qwen3.5 9B`, `Gemma 4 12B`, `Ministral 3 14B`, `Inkling 2 Mini`, `Muse Glimmer 1.5 30B`, `Qwen3-Coder 30B-A3B`, `Qwen4 35B A3B`) with hardware-aware fit labels (`Fits VRAM`, `Tight VRAM`, `RAM offload`, `Very tight`), multi-part shard support, or **Open GGUF** for any local file.
 - **Vision projector support (`mmproj`):** Auto-detects matching `mmproj*.gguf` files or lets you attach one manually for multimodal prompts in chat.
 - **Adaptive thinking levels:** Queries `llama-server`'s `/props` (`chat_template_caps`) and switches per-request `enable_thinking` and `reasoning_effort` (`Off`, `Min`, `Low`, `Med`, `High`, `XHigh`, `Max`) with zero server reload. Streams live reasoning cleanly and automatically disables thinking for one recovery turn if a model exhausts its output budget inside reasoning.
 - **Context window & speed telemetry:** Switch between `Auto`, `4K`, `8K`, `16K`, `32K`, `64K`, and `128K` context windows and inspect per-turn **prefill** and **generation** speeds (`tok/s`).
@@ -125,10 +125,10 @@ Running `Spark X2.6 4B` locally on an RTX 4050 Laptop GPU (`Vulkan`, `64K` conte
 
 ### Desktop App (Windows x64)
 
-Download the pre-built installer from [GitHub Releases (`v0.2.0`)](https://github.com/octavia-23/locode/releases/tag/v0.2.0):
+Download the pre-built installer from [GitHub Releases (`v0.2.1`)](https://github.com/octavia-23/locode/releases/tag/v0.2.1):
 
-- **Installer:** `Locode_0.2.0_x64-setup.exe` (`44.99 MiB`)
-- **SHA-256:** `B20C1B1A690D6BF2578733B03D8B1016D1B2954A3BCFCD3BB0C2F539F84C6AE1`
+- **Installer:** `Locode_0.2.1_x64-setup.exe` (`45.00 MiB`)
+- **SHA-256:** `EC134D377CF6EA17201BB476B8B01639BBC481DE33A740586D35514BE7CE3C15`
 
 See [desktop/README.md](desktop/README.md) for building the desktop app from source.
 
@@ -243,7 +243,7 @@ Options:
 ## Testing
 
 ```bash
-# Run full unit and integration test suite (288 tests)
+# Run full unit and integration test suite (292 tests)
 npm test
 
 # Typecheck core package

@@ -262,9 +262,17 @@ export function Library({
           const partsCount = activeQuant?.parts ?? 1
           const isReady = loaded === targetPath
 
+          const family = m.id.startsWith('qwen')
+            ? 'qwen'
+            : m.id.startsWith('gemma')
+              ? 'gemma'
+              : m.id.startsWith('ministral')
+                ? 'ministral'
+                : m.id
+
           return (
             <div className="entry" key={m.id}>
-              <div className={'emblem ' + m.id}>{EMBLEMS[m.id] || m.name[0]}</div>
+              <div className={'emblem ' + family}>{EMBLEMS[m.id] || m.name[0]}</div>
               <div className="entryMeta">
                 <strong>
                   {m.name}
@@ -272,7 +280,9 @@ export function Library({
                   {m.tag && <span className="modelTag">{m.tag}</span>}
                 </strong>
                 <small>
-                  {m.publisher} · {gbBytes(size)}
+                  {m.publisher}
+                  {quants.length === 1 && activeQuant ? ` · ${activeQuant.label}` : ''}
+                  {` · ${gbBytes(size)}`}
                   {partsCount > 1 ? ` · ${partsCount} parts` : ''}
                   {fit ? ` · ` : ''}
                   {fit && <span className={'fit ' + fit}>{FIT_LABELS[fit]}</span>}

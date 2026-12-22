@@ -332,7 +332,7 @@ test('parseExtraArgs and normalizeEngineConfig support custom engine binaries, K
 });
 
 test('catalog integrity: all models and quants have pinned revisions, valid SHA-256 digests, and exact shard sums', () => {
-  assert.ok(catalog.length >= 5);
+  assert.ok(catalog.length >= 11);
   const ids = new Set<string>();
   for (const m of catalog) {
     assert.ok(!ids.has(m.id), `duplicate model id ${m.id}`);

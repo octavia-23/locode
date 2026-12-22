@@ -86,7 +86,7 @@
   color: var(--accent-ink);
 }
 .modelList {
-  max-height: 410px;
+  max-height: min(410px, 48vh);
   overflow-y: auto;
   padding-right: 4px;
   margin-right: -4px;
@@ -209,9 +209,20 @@
   background: var(--emblem-spark-bg);
   color: var(--emblem-spark-ink);
 }
+.entry .qwen {
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface-soft));
+  color: var(--accent-ink);
+}
+.entry .gemma {
+  background: color-mix(in srgb, var(--live) 15%, var(--surface-soft));
+  color: var(--live-ink);
+}
+.entry .ministral {
+  background: color-mix(in srgb, var(--text) 10%, var(--surface-soft));
+  color: var(--text-strong);
+}
 .entry .inkling-2-mini,
-.entry .muse-glimmer-30b,
-.entry .qwen4-35b-a3b {
+.entry .muse-glimmer-30b {
   background: var(--surface-soft);
   border: 1px solid var(--line);
   color: var(--accent-ink);

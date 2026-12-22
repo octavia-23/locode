@@ -231,10 +231,10 @@ export interface ExternalModelConfig {
  * Loads custom provider & model definitions from ~/.config/opencode/opencode.json
  * and ~/.locode/config.json for seamless cross-harness compatibility.
  */
-export function loadOpenCodeConfig(): ExternalModelConfig[] {
+export function loadOpenCodeConfig(homeDir: string = os.homedir()): ExternalModelConfig[] {
   const candidates = [
-    path.join(os.homedir(), '.config', 'opencode', 'opencode.json'),
-    path.join(os.homedir(), '.locode', 'config.json')
+    path.join(homeDir, '.config', 'opencode', 'opencode.json'),
+    path.join(homeDir, '.locode', 'config.json')
   ];
 
   const configs: ExternalModelConfig[] = [];

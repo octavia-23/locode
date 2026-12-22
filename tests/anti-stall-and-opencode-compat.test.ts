@@ -112,10 +112,34 @@ test('Hierarchical Rules: loadProjectRules loads global and local rules', async 
   }
 });
 
-test('OpenCode Compatibility: loadOpenCodeConfig parses providers and models', () => {
-  const configs = loadOpenCodeConfig();
-  assert.ok(Array.isArray(configs), 'Expected configs to be an array');
-  // If opencode.json exists in user environment, verify it loaded
-  const hasLlamaServer = configs.some(c => c.providerName === 'llama.cpp');
-  assert.ok(hasLlamaServer, 'Expected llama.cpp to be discovered from user opencode.json');
+test('OpenCode Compatibility: loadOpenCodeConfig parses providers and models', async () => {
+  const tmpHome = await fs.mkdtemp(path.join(os.tmpdir(), 'locode-opencode-home-'));
+  try {
+    const configDir = path.join(tmpHome, '.config', 'opencode');
+    await fs.mkdir(configDir, { recursive: true });
+    await fs.writeFile(
+      path.join(configDir, 'opencode.json'),
+      JSON.stringify({
+        provider: {
+          'llama.cpp': {
+            options: { baseURL: 'http://127.0.0.1:8081/v1' },
+            models: {
+              'spark-4b': { name: 'Spark 4B', limit: { context: 32768, output: 4096 } }
+            }
+          }
+        }
+      }),
+      'utf8'
+    );
+
+    const configs = loadOpenCodeConfig(tmpHome);
+    assert.ok(Array.isArray(configs), 'Expected configs to be an array');
+    const llama = configs.find(c => c.providerName === 'llama.cpp');
+    assert.ok(llama, 'Expected llama.cpp provider to be parsed from opencode.json');
+    assert.equal(llama.modelId, 'spark-4b');
+    assert.equal(llama.baseURL, 'http://127.0.0.1:8081/v1');
+    assert.equal(llama.contextLimit, 32768);
+  } finally {
+    await fs.rm(tmpHome, { recursive: true, force: true }).catch(() => {});
+  }
 });

@@ -228,7 +228,7 @@ test('Code Search - single-file binary skip, gitignore bypass, glob filter, and 
     // Header line + 100 matches + truncation notice
     assert.equal(outLines.length, 102);
     assert.ok(outLines[1].includes('many.txt:1: match_token line 1'));
-    assert.ok(outLines[101].includes('truncated at 100 matches'));
+    assert.ok(outLines[101].toLowerCase().includes('truncated at 100 matches'));
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }

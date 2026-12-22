@@ -152,8 +152,32 @@ test('Security Phase 1 - classifyCommandSecurity detects base64 decode piped to 
   assert.equal(res2.decision, 'ask');
 });
 
-test('Security Phase 1 - resolveSandboxWrapper falls back cleanly when OS sandbox unavailable', async () => {
-  const result = await resolveSandboxWrapper('npm test', process.cwd());
+test('Security Phase 1 - resolveSandboxWrapper uses safe sh -c argv when available and falls back cleanly otherwise', async () => {
+  const compound = `echo "a | b" && echo 'done'`;
+  const result = await resolveSandboxWrapper(compound, process.cwd());
   assert.ok(result.command);
   assert.equal(typeof result.isSandboxed, 'boolean');
+  if (result.isSandboxed) {
+    assert.ok(result.file === 'bwrap' || result.file === 'sandbox-exec');
+    assert.ok(Array.isArray(result.args));
+    assert.deepEqual(result.args!.slice(-3), ['sh', '-c', compound]);
+  } else {
+    assert.equal(result.command, compound);
+  }
+});
+
+test('run_command does not force NODE_ENV=test onto arbitrary commands', async () => {
+  const { runCommandTool } = await import('../src/tools/terminal.js');
+  const prevNodeEnv = process.env.NODE_ENV;
+  delete process.env.NODE_ENV;
+  try {
+    const res = await runCommandTool.execute(
+      { command: 'node -e "console.log(process.env.NODE_ENV ?? \'unset\')"' },
+      { cwd: process.cwd(), autoApprove: true, model: 'test' }
+    );
+    assert.equal(res.isError, undefined);
+    assert.match(res.result, /\bunset\b/);
+  } finally {
+    if (prevNodeEnv !== undefined) process.env.NODE_ENV = prevNodeEnv;
+  }
 });

@@ -307,14 +307,14 @@ export class RepoMapGenerator {
       const relativePath = path.relative(this.cwd, fullPath).replace(/\\/g, '/');
       const ext = path.extname(fullPath).toLowerCase();
 
-      // For TS / JS files, use compiler-grade TypeScript AST parser
+      // For TS / JS files, extract symbols & imports via fast line-based regex scanner
       if (['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'].includes(ext)) {
-        const astRes = this.extractTypeScriptAstSymbols(fullPath, content, relativePath);
+        const res = this.extractTypeScriptSymbols(fullPath, content, relativePath);
         return {
           relativePath,
-          symbols: astRes.symbols,
-          references: astRes.references,
-          imports: astRes.imports,
+          symbols: res.symbols,
+          references: res.references,
+          imports: res.imports,
           lineCount: lines.length
         };
       }
@@ -392,10 +392,10 @@ export class RepoMapGenerator {
   }
 
   /**
-   * Compiler-grade AST symbol extractor for TypeScript and JavaScript files.
-   * Extracts functions, classes, interfaces, types, exported variables, imports, and cross-file references.
+   * Regex-based symbol and import extractor for TypeScript and JavaScript files.
+   * Extracts single-line functions, classes, interfaces, types, exported variables, imports, and references.
    */
-  private extractTypeScriptAstSymbols(
+  private extractTypeScriptSymbols(
     fullPath: string,
     content: string,
     relativePath: string

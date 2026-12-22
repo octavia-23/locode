@@ -5,20 +5,43 @@ import { resolveSafePath, classifyCommandSecurity, isDangerousCommand } from './
 import { isCloudProvider } from '../providers/factory.js';
 import { HarnessExecutionProfile } from '../runtime/profiles.js';
 
+export interface SandboxResolution {
+  command: string;
+  file?: string;
+  args?: string[];
+  isSandboxed: boolean;
+  sandboxType?: 'bwrap' | 'sandbox-exec';
+}
+
 /**
  * Resolves an optional lightweight OS sandbox wrapper (bwrap on Linux, sandbox-exec on macOS).
- * Returns the wrapped command string or original command if sandboxing is not active/available.
+ * Uses explicit argv arrays with `sh -c <command>` so compound shell syntax and metacharacters
+ * are never interpolated into an outer shell string.
  */
 export async function resolveSandboxWrapper(
   command: string,
   cwd: string,
   _profile?: HarnessExecutionProfile
-): Promise<{ command: string; isSandboxed: boolean; sandboxType?: string }> {
+): Promise<SandboxResolution> {
   if (process.platform === 'linux') {
     try {
-      await execa('which bwrap', { shell: true });
-      const bwrapCmd = `bwrap --ro-bind / / --bind "${cwd}" "${cwd}" --dev /dev --proc /proc --tmpfs /tmp ${command}`;
-      return { command: bwrapCmd, isSandboxed: true, sandboxType: 'bwrap' };
+      await execa('which', ['bwrap']);
+      const args = [
+        '--ro-bind', '/', '/',
+        '--bind', cwd, cwd,
+        '--dev', '/dev',
+        '--proc', '/proc',
+        '--tmpfs', '/tmp',
+        '--',
+        'sh', '-c', command
+      ];
+      return {
+        command: `bwrap --ro-bind / / --bind ${JSON.stringify(cwd)} ${JSON.stringify(cwd)} --dev /dev --proc /proc --tmpfs /tmp -- sh -c ${JSON.stringify(command)}`,
+        file: 'bwrap',
+        args,
+        isSandboxed: true,
+        sandboxType: 'bwrap'
+      };
     } catch {
       return { command, isSandboxed: false };
     }
@@ -26,9 +49,16 @@ export async function resolveSandboxWrapper(
 
   if (process.platform === 'darwin') {
     try {
-      await execa('which sandbox-exec', { shell: true });
-      const sandboxCmd = `sandbox-exec -p '(version 1)(allow default)(deny file-write* (regex #"^/(System|bin|sbin|usr|etc)"))' ${command}`;
-      return { command: sandboxCmd, isSandboxed: true, sandboxType: 'sandbox-exec' };
+      await execa('which', ['sandbox-exec']);
+      const profile = '(version 1)(allow default)(deny file-write* (regex #"^/(System|bin|sbin|usr|etc)"))';
+      const args = ['-p', profile, 'sh', '-c', command];
+      return {
+        command: `sandbox-exec -p '${profile}' sh -c ${JSON.stringify(command)}`,
+        file: 'sandbox-exec',
+        args,
+        isSandboxed: true,
+        sandboxType: 'sandbox-exec'
+      };
     } catch {
       return { command, isSandboxed: false };
     }
@@ -153,21 +183,37 @@ export const runCommandTool: ToolDefinition = {
       let lastOutputLine = '';
       const startTime = Date.now();
 
+      // Optionally wrap command in OS sandbox (bwrap on Linux, sandbox-exec on macOS) via argv array.
+      const sandbox = isWindows
+        ? { command: args.command, isSandboxed: false as const }
+        : await resolveSandboxWrapper(args.command, effectiveCwd);
+
+      // Preserve user's NODE_ENV so builds, bundlers, and dev servers behave normally.
+      const childEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        CI: process.env.CI ?? 'true',
+        PYTHONUNBUFFERED: '1',
+        FORCE_COLOR: '0'
+      };
+
       // Spawn child process with stdin: 'ignore' to prevent interactive stalls
-      const child = execa(args.command, {
-        cwd: effectiveCwd,
-        shell: shellExecutable,
-        stdin: 'ignore',
-        reject: false,
-        all: true,
-        env: {
-          ...process.env,
-          CI: 'true',
-          PYTHONUNBUFFERED: '1',
-          NODE_ENV: 'test',
-          FORCE_COLOR: '0'
-        }
-      });
+      const child = sandbox.isSandboxed && sandbox.file && sandbox.args
+        ? execa(sandbox.file, sandbox.args, {
+            cwd: effectiveCwd,
+            shell: false,
+            stdin: 'ignore',
+            reject: false,
+            all: true,
+            env: childEnv
+          })
+        : execa(args.command, {
+            cwd: effectiveCwd,
+            shell: shellExecutable,
+            stdin: 'ignore',
+            reject: false,
+            all: true,
+            env: childEnv
+          });
 
       // Stream stdout/stderr in real-time and expose progress
       if (child.all) {

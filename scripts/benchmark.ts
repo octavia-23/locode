@@ -379,7 +379,7 @@ async function main() {
   console.log(chalk.green(`  ✔ Device: ${hwProfile.deviceName} | RAM: ${hwProfile.totalRamMb}MB | Context: ${hwProfile.recommendedCtx}`));
   console.log(chalk.gray(`    Offload: ${hwProfile.measuredGpuOffloadVerified ? 'Measured' : 'Estimated'} | KV: ${hwProfile.recommendedKvCache}\n`));
 
-  // 2. Real Self-Repair Benchmark Execution
+  // 2. Deterministic Self-Repair Harness Check (scripted edits, not a live LLM coding eval)
   const repairMetrics = await runSelfRepairBenchmark();
 
   // 3. Inference Benchmark (if Ollama live)
@@ -429,11 +429,12 @@ async function main() {
         measuredGpuOffloadVerified: hwProfile.measuredGpuOffloadVerified,
         estimatedFullOffload7B: hwProfile.estimatedFullOffload7B
       },
+      mode: 'deterministic-harness',
       selfRepair: repairMetrics,
       liveInferenceSpeed: liveTps
     }, null, 2)
   );
-  console.log(chalk.gray(`Saved verifiable benchmark results to: ${ledgerPath}\n`));
+  console.log(chalk.gray(`Saved deterministic harness results to: ${ledgerPath}\n`));
 }
 
 if (process.argv[1]?.endsWith('benchmark.ts') || process.argv[1]?.endsWith('benchmark.js')) {

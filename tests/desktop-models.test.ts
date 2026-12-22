@@ -19,6 +19,23 @@ import {
 } from '../desktop/catalog.js';
 import { LlamaCppRuntime } from '../src/runtime/manager.js';
 
+test('catalog entries have unique IDs, pinned revisions, SHA-256 digests, and GGUF filenames', () => {
+  assert.ok(catalog.length >= 8, `expected expanded model catalog, got ${catalog.length}`);
+  const ids = new Set<string>();
+  const files = new Set<string>();
+  for (const m of catalog) {
+    assert.ok(!ids.has(m.id), `duplicate catalog id: ${m.id}`);
+    assert.ok(!files.has(m.file), `duplicate catalog file: ${m.file}`);
+    ids.add(m.id);
+    files.add(m.file);
+    assert.match(m.revision, /^[0-9a-f]{40}$/, `${m.id} must pin a 40-char HF commit hash`);
+    assert.match(m.digest, /^[0-9a-f]{64}$/, `${m.id} must include a 64-char SHA-256 digest`);
+    assert.ok(Number.isInteger(m.size) && m.size > 0, `${m.id} must have a positive byte size`);
+    assert.match(m.file, /\.gguf$/i, `${m.id} must point to a .gguf file`);
+    assert.match(m.repo, /^[^/]+\/[^/]+$/, `${m.id} must use owner/repo HF format`);
+  }
+});
+
 test('recommendations distinguish shared memory from available dedicated VRAM', () => {
   assert.deepEqual(recommend(8000, 4000, 0), { recommended: 'lfm', context: 8192 });
   assert.equal(recommend(16000, 2000, 1024).recommended, 'lfm');

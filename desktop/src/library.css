@@ -85,6 +85,12 @@
 .groupTitle button {
   color: var(--accent-ink);
 }
+.modelList {
+  max-height: min(360px, 46vh);
+  overflow-y: auto;
+  padding-right: 4px;
+  margin-right: -4px;
+}
 .catalog .entry {
   border: 1px solid var(--line);
   border-radius: 12px;
@@ -134,6 +140,18 @@
 .entry .spark {
   background: var(--emblem-spark-bg);
   color: var(--emblem-spark-ink);
+}
+.entry .qwen {
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface-soft));
+  color: var(--accent-ink);
+}
+.entry .gemma {
+  background: color-mix(in srgb, var(--live) 15%, var(--surface-soft));
+  color: var(--live-ink);
+}
+.entry .ministral {
+  background: color-mix(in srgb, var(--text) 10%, var(--surface-soft));
+  color: var(--text-strong);
 }
 .entry button:not(.primary) {
   border: 1px solid var(--line);

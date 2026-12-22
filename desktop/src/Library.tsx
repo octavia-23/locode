@@ -166,57 +166,68 @@ export function Library({
           Open GGUF
         </button>
       </div>
-      {file && !library?.models.some((m) => m.path === file) && (
-        <div className="entry">
-          <HardDrive />
-          <div>
-            <strong title={file}>{file.split(/[\\/]/).pop()}</strong>
-            <small>Local GGUF</small>
+      <div className="modelList">
+        {file && !library?.models.some((m) => m.path === file) && (
+          <div className="entry">
+            <HardDrive />
+            <div>
+              <strong title={file}>{file.split(/[\\/]/).pop()}</strong>
+              <small>Local GGUF</small>
+            </div>
+            {loaded ? (
+              <span className="ready">
+                <Check />
+                Ready
+              </span>
+            ) : (
+              <button
+                disabled={loading}
+                onClick={() => command({ type: 'load', path: file, context: contextPref })}
+              >
+                Load
+              </button>
+            )}
           </div>
-          {loaded ? (
-            <span className="ready">
-              <Check />
-              Ready
-            </span>
-          ) : (
-            <button
-              disabled={loading}
-              onClick={() => command({ type: 'load', path: file, context: contextPref })}
-            >
-              Load
-            </button>
-          )}
-        </div>
-      )}
-      {library?.models.map((m) => (
-        <div className="entry" key={m.id}>
-          <div className={'emblem ' + m.id}>{m.id === 'lfm' ? 'L' : 'S'}</div>
-          <div>
-            <strong>
-              {m.name}
-              {m.id === pc?.recommended && <em>Recommended</em>}
-            </strong>
-            <small>
-              {m.publisher} · Q4_K_M · {(m.size / 1e9).toFixed(2)} GB
-            </small>
-          </div>
-          {loaded === m.path ? (
-            <span className="ready">
-              <Check />
-              Ready
-            </span>
-          ) : (
-            <button
-              className={m.id === pc?.recommended ? 'primary' : ''}
-              disabled={loading}
-              onClick={() => command({ type: 'load', modelId: m.id, context: contextPref })}
-            >
-              {!m.installed && <Download />}
-              {m.installed ? 'Load' : m.partial ? 'Resume' : 'Download'}
-            </button>
-          )}
-        </div>
-      ))}
+        )}
+        {library?.models.map((m) => {
+          const family = m.id.startsWith('qwen')
+            ? 'qwen'
+            : m.id.startsWith('gemma')
+              ? 'gemma'
+              : m.id.startsWith('ministral')
+                ? 'ministral'
+                : m.id
+          return (
+            <div className="entry" key={m.id}>
+              <div className={'emblem ' + family}>{m.name[0]}</div>
+              <div>
+                <strong>
+                  {m.name}
+                  {m.id === pc?.recommended && <em>Recommended</em>}
+                </strong>
+                <small>
+                  {m.publisher} · Q4_K_M · {(m.size / 1e9).toFixed(2)} GB
+                </small>
+              </div>
+              {loaded === m.path ? (
+                <span className="ready">
+                  <Check />
+                  Ready
+                </span>
+              ) : (
+                <button
+                  className={m.id === pc?.recommended ? 'primary' : ''}
+                  disabled={loading}
+                  onClick={() => command({ type: 'load', modelId: m.id, context: contextPref })}
+                >
+                  {!m.installed && <Download />}
+                  {m.installed ? 'Load' : m.partial ? 'Resume' : 'Download'}
+                </button>
+              )}
+            </div>
+          )
+        })}
+      </div>
       {!loading && state.text && <div className="localError">{state.text}</div>}
       {loading ? (
         <div className="localStatus">

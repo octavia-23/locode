@@ -2,10 +2,10 @@
 
 Locode is a local-first AI coding agent available as both a **Windows desktop app** (Tauri + Rust + bundled Vulkan `llama.cpp`) and a **terminal CLI**. It runs quantized `.gguf` models directly on your machine or connects to frontier cloud APIs, with multi-strategy file editing, approval gates, pre-edit rollback snapshots, automated verification, and live hardware telemetry.
 
-[![Release](https://img.shields.io/github/v/release/octavia-23/locode?color=ed6231&label=Desktop)](https://github.com/octavia-23/locode/releases/tag/v0.1.0)
+[![Release](https://img.shields.io/github/v/release/octavia-23/locode?color=ed6231&label=Desktop)](https://github.com/octavia-23/locode/releases/tag/v0.2.0)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.0+-blue.svg)](https://www.typescriptlang.org/)
 [![Rust](https://img.shields.io/badge/Tauri%20%2B%20Rust-Desktop-orange.svg)](https://tauri.app/)
-[![Tests: 284 Passing](https://img.shields.io/badge/Tests-284%20Passing-brightgreen.svg)](#testing)
+[![Tests: 288 Passing](https://img.shields.io/badge/Tests-288%20Passing-brightgreen.svg)](#testing)
 [![License: Non--Commercial](https://img.shields.io/badge/License-Non--Commercial-orange.svg)](#license)
 
 <p align="center">
@@ -41,13 +41,14 @@ Running `Spark X2.6 4B` locally on an RTX 4050 Laptop GPU (`Vulkan`, `64K` conte
 
 ## What's Inside
 
-- **Zero-setup local desktop app (Windows x64):** Download [`Locode_0.1.0_x64-setup.exe`](https://github.com/octavia-23/locode/releases/tag/v0.1.0) — ships with Node and a pinned Vulkan `llama.cpp` (`b13598`) runtime. No Ollama required.
+- **Zero-setup local desktop app (Windows x64):** Download [`Locode_0.2.0_x64-setup.exe`](https://github.com/octavia-23/locode/releases/tag/v0.2.0) — ships with Node and a pinned Vulkan `llama.cpp` (`b13598`) runtime. No Ollama required.
 - **One-click GGUF models & BYO weights:** Download verified catalog models (`LFM3 1.7B`, `Spark X2.6 4B`) with SHA-256 checking and resumable downloads, or click **Open GGUF** to load any compatible `.gguf` file directly.
 - **Vision projector support (`mmproj`):** Auto-detects matching `mmproj*.gguf` files or lets you attach one manually for multimodal prompts in chat.
 - **Adaptive thinking levels:** Queries `llama-server`'s `/props` (`chat_template_caps`) and switches per-request `enable_thinking` and `reasoning_effort` (`Off`, `Min`, `Low`, `Med`, `High`, `XHigh`, `Max`) with zero server reload. Streams live reasoning cleanly and automatically disables thinking for one recovery turn if a model exhausts its output budget inside reasoning.
 - **Context window & speed telemetry:** Switch between `Auto`, `4K`, `8K`, `16K`, `32K`, `64K`, and `128K` context windows and inspect per-turn **prefill** and **generation** speeds (`tok/s`).
 - **Custom inference engines:** Swap the bundled `llama.cpp` binary for a CUDA build, **Strata**, or any OpenAI-compatible server URL, and tune device, GPU layers (`-ngl`), KV cache (`f16`/`q8_0`/`q4_0`), threads (`-t`), reasoning ceiling, and extra CLI flags.
-- **Lightweight Rust hardware monitor:** Tracks host CPU, RAM, system-wide GPU dedicated VRAM (via Windows PDH), and exact per-process VRAM/RAM for `Locode`, `Agent`, and `llama-server`. Polls only while open.
+- **Lightweight Rust hardware monitor:** Tracks host CPU, RAM, system-wide GPU dedicated VRAM (via Windows PDH), and exact per-process VRAM/RAM for `Locode`, `Agent`, and `llama-server` with a wider, cleaner layout and readable process names. Polls only while open.
+- **v0.2.0 polish:** Automatically selects `q8_0` KV cache on 4–8 GB dedicated GPUs at `>=16K` context (with automatic `f16` GPU retry before CPU fallback), fixes single-file `search_code` targeting, aligns `verification_completed` journal summaries and categories with the exact run status, and refines the Hardware Monitor modal spacing and labels.
 - **Warm-paper light & espresso-ink dark themes:** Respects system preference or toggles between light and dark palettes.
 - **Reliable agent harness:**
   - **Multi-strategy editing:** Exact, whitespace-tolerant, contextual line-anchor, and unified-diff fallbacks while preserving CRLF line endings on Windows.
@@ -124,10 +125,10 @@ Running `Spark X2.6 4B` locally on an RTX 4050 Laptop GPU (`Vulkan`, `64K` conte
 
 ### Desktop App (Windows x64)
 
-Download the pre-built installer from [GitHub Releases (`v0.1.0`)](https://github.com/octavia-23/locode/releases/tag/v0.1.0):
+Download the pre-built installer from [GitHub Releases (`v0.2.0`)](https://github.com/octavia-23/locode/releases/tag/v0.2.0):
 
-- **Installer:** `Locode_0.1.0_x64-setup.exe` (`44.99 MiB`)
-- **SHA-256:** `82DCFF6AAA3E36B598B088CD2352B90AADE7F9397F520AF496C0273C789D6B9B`
+- **Installer:** `Locode_0.2.0_x64-setup.exe` (`44.99 MiB`)
+- **SHA-256:** `B20C1B1A690D6BF2578733B03D8B1016D1B2954A3BCFCD3BB0C2F539F84C6AE1`
 
 See [desktop/README.md](desktop/README.md) for building the desktop app from source.
 
@@ -242,7 +243,7 @@ Options:
 ## Testing
 
 ```bash
-# Run full unit and integration test suite (284 tests)
+# Run full unit and integration test suite (288 tests)
 npm test
 
 # Typecheck core package

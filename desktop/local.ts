@@ -14,6 +14,7 @@ import {
   isMmprojFile,
   normalizeEngineConfig,
   recommend,
+  recommendedKvCache,
   resolveContext,
   type EngineConfig,
   type ThinkingLevel,
@@ -62,6 +63,8 @@ let active:
       vision: boolean
       thinkingCaps: ThinkingCaps
       engineKey: string
+      kvCache: string
+      autoKv: boolean
     }
   | undefined
 export function activeModel() {
@@ -95,6 +98,7 @@ async function detect() {
     device: gpu?.[1],
     devices: devices.map((match) => ({ id: match[1], name: match[2], freeMb: Number(match[4]) })),
     vram: dedicated ? profile.totalVramMb || Number(gpu?.[3]) : 0,
+    freeVram: dedicated ? vram : 0,
     ...recommend(ram, available, dedicated ? vram : 0),
   }
 }
@@ -162,7 +166,12 @@ export async function activate(
   const name = known?.name || basename(path).replace(/\.gguf$/i, '')
   const modelAlias = known?.id || 'locode-gguf'
   detection ??= detect()
-  const { device: detectedDevice, context: recommended } = await detection
+  const {
+    device: detectedDevice,
+    devices: detectedDevices,
+    freeVram: detectedFreeVram,
+    context: recommended,
+  } = await detection
   const targetContext = resolveContext(requestedContext, recommended)
   const currentActive = activeModel()
   if (
@@ -189,52 +198,95 @@ export async function activate(
         : detectedDevice
           ? [detectedDevice, 'cpu']
           : ['cpu']
+  const hasExtraKvFlag = engine.extraArgs.some(
+    (arg) =>
+      arg === '--cache-type-k' ||
+      arg === '-ctk' ||
+      arg === '--cache-type-v' ||
+      arg === '-ctv' ||
+      arg.startsWith('--cache-type-k=') ||
+      arg.startsWith('--cache-type-v=') ||
+      arg.startsWith('-ctk=') ||
+      arg.startsWith('-ctv='),
+  )
+  const hasExplicitKv = Boolean(engine.cacheTypeK || engine.cacheTypeV || hasExtraKvFlag)
   for (const backend of backends) {
     const cpu = backend === 'cpu'
     const contextSize =
       requestedContext === undefined && cpu ? Math.min(targetContext, 8192) : targetContext
-    runtime.setConfig({
-      managed: true,
-      serverPath: engine.serverPath || server,
-      modelPath: path,
-      modelAlias,
-      port: 8081,
-      host: '127.0.0.1',
-      autoPort: true,
-      device: backend,
-      nGpuLayers: cpu ? 0 : (engine.nGpuLayers ?? 999),
-      threads: engine.threads,
-      cacheTypeK: engine.cacheTypeK,
-      cacheTypeV: engine.cacheTypeV,
-      extraArgs: engine.extraArgs,
-      contextSize,
-      mmprojPath,
-      reasoning: engine.reasoningBudget === 0 ? 'off' : 'auto',
-      reasoningBudget: engine.reasoningBudget,
-    })
+    const selectedDevice = detectedDevices.find((d) => d.id === backend)
+    const freeDedicatedMb = cpu
+      ? 0
+      : backend === detectedDevice
+        ? detectedFreeVram
+        : selectedDevice && /GeForce|Radeon RX|Arc\(TM\) [AB]\d/i.test(selectedDevice.name)
+          ? selectedDevice.freeMb
+          : 0
+    const autoKv = !cpu && !hasExplicitKv ? recommendedKvCache(freeDedicatedMb, contextSize) : undefined
+    const kvAttempts: Array<{ cacheTypeK?: string; cacheTypeV?: string; auto: boolean }> = autoKv
+      ? [
+          { cacheTypeK: autoKv, cacheTypeV: autoKv, auto: true },
+          { cacheTypeK: undefined, cacheTypeV: undefined, auto: false },
+        ]
+      : [{ cacheTypeK: engine.cacheTypeK, cacheTypeV: engine.cacheTypeV, auto: false }]
     const update = (text: string) => report('localProgress', { text })
-    try {
-      await runtime.ensureReady(update, signal)
-      signal.throwIfAborted()
-      const thinkingCaps = await probeThinkingCaps(runtime.getApiBase())
-      active = {
-        path,
-        name,
-        backend,
-        context: runtime.getConfig().contextSize,
-        requestedContext,
-        mmproj: mmprojPath,
-        vision: Boolean(mmprojPath),
-        thinkingCaps,
-        engineKey: engine.key,
+    for (let i = 0; i < kvAttempts.length; i++) {
+      const kvAttempt = kvAttempts[i]
+      runtime.setConfig({
+        managed: true,
+        serverPath: engine.serverPath || server,
+        modelPath: path,
+        modelAlias,
+        port: 8081,
+        host: '127.0.0.1',
+        autoPort: true,
+        device: backend,
+        nGpuLayers: cpu ? 0 : (engine.nGpuLayers ?? 999),
+        threads: engine.threads,
+        cacheTypeK: kvAttempt.cacheTypeK,
+        cacheTypeV: kvAttempt.cacheTypeV,
+        extraArgs: engine.extraArgs,
+        contextSize,
+        mmprojPath,
+        reasoning: engine.reasoningBudget === 0 ? 'off' : 'auto',
+        reasoningBudget: engine.reasoningBudget,
+      })
+      try {
+        await runtime.ensureReady(update, signal)
+        signal.throwIfAborted()
+        const thinkingCaps = await probeThinkingCaps(runtime.getApiBase())
+        const kvK = kvAttempt.cacheTypeK
+        const kvV = kvAttempt.cacheTypeV
+        const kvCache = hasExtraKvFlag
+          ? 'custom'
+          : kvK === kvV
+            ? kvK || 'f16'
+            : `${kvK || 'f16'}/${kvV || 'f16'}`
+        active = {
+          path,
+          name,
+          backend,
+          context: runtime.getConfig().contextSize,
+          requestedContext,
+          mmproj: mmprojPath,
+          vision: Boolean(mmprojPath),
+          thinkingCaps,
+          engineKey: engine.key,
+          kvCache,
+          autoKv: kvAttempt.auto,
+        }
+        report('localReady', active)
+        return runtime.getConfig().contextSize
+      } catch (error) {
+        await stopLocal()
+        signal.throwIfAborted()
+        if (kvAttempt.auto && i + 1 < kvAttempts.length) {
+          update(`GPU load with ${kvAttempt.cacheTypeK} KV cache failed. Retrying with default f16…`)
+          continue
+        }
+        if (cpu) throw error
+        update('GPU load failed. Trying CPU…')
       }
-      report('localReady', active)
-      return runtime.getConfig().contextSize
-    } catch (error) {
-      await stopLocal()
-      signal.throwIfAborted()
-      if (cpu) throw error
-      update('GPU load failed. Trying CPU…')
     }
   }
   throw Error('Unable to load this GGUF.')

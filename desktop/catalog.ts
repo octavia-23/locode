@@ -146,6 +146,22 @@ export function recommend(ram: number, available: number, freeDedicated: number)
   }
 }
 
+// Automatically quantize KV cache on constrained dedicated GPUs (<= 8 GiB free)
+// at long contexts (>= 16K) to prevent VRAM exhaustion; leave spacious GPUs and
+// small contexts on llama.cpp's default f16.
+export function recommendedKvCache(freeDedicatedMb: number, contextSize: number): 'q8_0' | undefined {
+  if (
+    !Number.isFinite(freeDedicatedMb) ||
+    !Number.isFinite(contextSize) ||
+    freeDedicatedMb <= 0 ||
+    freeDedicatedMb > 8192 ||
+    contextSize < 16384
+  ) {
+    return undefined
+  }
+  return 'q8_0'
+}
+
 export function isMmprojFile(path: string): boolean {
   const name = basename(path)
   return /\.gguf$/i.test(name) && /(?:^|[-_.])mmproj(?:[-_.]|$)/i.test(name)

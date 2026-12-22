@@ -35,6 +35,13 @@ const formatBytes = (bytes: number) => {
 }
 const pct = (used: number, total: number) =>
   total > 0 ? Math.min(100, Math.max(0, (used / total) * 100)) : 0
+const PROC_LABELS: Record<string, string> = {
+  msedgewebview2: 'WebView2',
+}
+const displayProcName = (name: string) => {
+  const key = name.trim().toLowerCase().replace(/\.exe$/, '')
+  return PROC_LABELS[key] ?? name
+}
 
 export function Hardware() {
   const [snap, setSnap] = useState<SystemSnapshot>()
@@ -133,7 +140,7 @@ export function Hardware() {
       <div className="hwProcs">
         {snap.processes.map((proc) => (
           <div className="hwProc" key={proc.pid}>
-            <span>{proc.name}</span>
+            <span title={proc.name}>{displayProcName(proc.name)}</span>
             <small>PID {proc.pid}</small>
             <small>{proc.cpu_percent.toFixed(1)}%</small>
             <small>{proc.vram_bytes > 0 ? formatBytes(proc.vram_bytes) + ' VRAM' : '—'}</small>

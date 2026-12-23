@@ -1,5 +1,5 @@
 import { arch, cpus, freemem, homedir, platform, release, totalmem } from 'node:os'
-import { basename } from 'node:path'
+import { posix } from 'node:path'
 import type { MemoryEstimate, OptimizationMode } from './catalog.js'
 import { summarizeByModel, type InferenceMetric, type ModelMetricSummary } from './metrics.js'
 
@@ -87,6 +87,10 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+export function extractFileName(filePath: string): string {
+  return posix.basename(filePath.replace(/\\/g, '/'))
+}
+
 export function sanitizeDiagnosticPath(raw: string, home = homedir()): string {
   let out = raw
   if (home && home.length > 2) {
@@ -148,7 +152,7 @@ export function buildDiagnosticReport(input: DiagnosticInput = {}): DiagnosticRe
   const activeModel = input.activeModel
     ? {
         name: input.activeModel.name ? redactDiagnosticText(input.activeModel.name) : undefined,
-        fileName: input.activeModel.path ? basename(input.activeModel.path) : undefined,
+        fileName: input.activeModel.path ? extractFileName(input.activeModel.path) : undefined,
         backend: input.activeModel.backend,
         context: input.activeModel.context,
         kvCache: input.activeModel.kvCache,

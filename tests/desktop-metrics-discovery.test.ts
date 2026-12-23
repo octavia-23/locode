@@ -292,6 +292,17 @@ test('diagnostics redacts secrets, home paths, env vars, and emits JSON + Markdo
     assert.equal(JSON.parse(bundle.json).appVersion, '0.2.1')
     assert.match(bundle.markdown, /## Locode Diagnostic Report/)
     assert.match(bundle.markdown, /started ok/)
+
+    const posixReport = buildDiagnosticReport({
+      activeModel: { path: '/home/bob/models/LFM3-1.7B-Q4_K_M.gguf' },
+    })
+    assert.equal(posixReport.activeModel?.fileName, 'LFM3-1.7B-Q4_K_M.gguf')
+    assert.ok(!JSON.stringify(posixReport).includes('bob'))
+    const mixedReport = buildDiagnosticReport({
+      activeModel: { path: 'D:\\Users/carol\\models\\model.gguf' },
+    })
+    assert.equal(mixedReport.activeModel?.fileName, 'model.gguf')
+    assert.ok(!JSON.stringify(mixedReport).includes('carol'))
   } finally {
     delete process.env.TEST_SUPER_SECRET_KEY
   }

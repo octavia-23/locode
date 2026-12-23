@@ -66,6 +66,44 @@ export interface TaskState {
   recentEdits?: string[];
 }
 
+export interface ContextSessionTokens {
+  files: number;
+  shell: number;
+  thinking: number;
+  checkpoint: number;
+  chat: number;
+}
+
+export interface ContextSetupTokens {
+  toolCatalog: number;
+  repoMap: number;
+  rules: number;
+  memory: number;
+  system: number;
+  mcp: number;
+}
+
+export interface ContextTurnPoint {
+  turn: number;
+  addedTokens: number;
+  totalTokens: number;
+  cachedTokens?: number;
+  byCategory: ContextSessionTokens;
+}
+
+export interface ContextTopItem {
+  kind: 'file' | 'shell' | 'rule' | 'tool';
+  label: string;
+  tokens: number;
+}
+
+export interface ContextCompactionEvent {
+  turn: number;
+  beforeTokens: number;
+  afterTokens: number;
+  timestamp: string;
+}
+
 export interface ContextBudgetBreakdown {
   maxTokens: number;
   responseReserveTokens: number;
@@ -80,6 +118,13 @@ export interface ContextBudgetBreakdown {
   utilization: number;
   overBudget: boolean;
   shouldCompact: boolean;
+  cacheHitRate?: number;
+  cachedTokens?: number;
+  sessionTokens: ContextSessionTokens;
+  setupTokens: ContextSetupTokens;
+  turnHistory: ContextTurnPoint[];
+  topItems: ContextTopItem[];
+  compactionEvents: ContextCompactionEvent[];
 }
 
 export interface ContextStats {
@@ -112,6 +157,11 @@ export class ContextEngine {
   private taskState: TaskState;
   private durableDecisions: string[] = [];
   private latestCheckpoint: string = '';
+  private turnHistory: ContextTurnPoint[] = [];
+  private compactionEvents: ContextCompactionEvent[] = [];
+  private lastCachedTokens?: number;
+  private lastCacheHitRate?: number;
+  private systemSectionHints?: Partial<Omit<ContextSetupTokens, 'toolCatalog' | 'system'>>;
   private stats: ContextStats = {
     totalTokensEstimated: 0,
     budgetTokens: 0,
@@ -343,9 +393,130 @@ export class ContextEngine {
     };
   }
 
+  setSystemSectionSizes(sections: Partial<Omit<ContextSetupTokens, 'toolCatalog' | 'system'>> | undefined): void {
+    this.systemSectionHints = sections ? { ...sections } : undefined;
+  }
+
+  recordCacheUsage(cachedTokens: number | undefined, promptTokens: number | undefined): void {
+    if (typeof cachedTokens !== 'number' || !Number.isFinite(cachedTokens) || cachedTokens < 0) return;
+    const cached = Math.floor(cachedTokens);
+    this.lastCachedTokens = cached;
+    if (typeof promptTokens === 'number' && Number.isFinite(promptTokens) && promptTokens > 0) {
+      this.lastCacheHitRate = Math.min(1, Math.max(0, cached / promptTokens));
+    }
+  }
+
+  recordTurnSnapshot(input: {
+    turn: number;
+    totalTokens: number;
+    byCategory: ContextSessionTokens;
+    cachedTokens?: number;
+    promptTokens?: number;
+  }): void {
+    const prevTotal = this.turnHistory.length > 0 ? this.turnHistory[this.turnHistory.length - 1].totalTokens : 0;
+    const addedTokens = Math.max(0, input.totalTokens - prevTotal);
+    const point: ContextTurnPoint = {
+      turn: input.turn,
+      addedTokens,
+      totalTokens: input.totalTokens,
+      byCategory: { ...input.byCategory },
+      ...(typeof input.cachedTokens === 'number' && Number.isFinite(input.cachedTokens) && input.cachedTokens >= 0
+        ? { cachedTokens: Math.floor(input.cachedTokens) }
+        : {})
+    };
+    this.turnHistory.push(point);
+    if (this.turnHistory.length > 100) {
+      this.turnHistory = this.turnHistory.slice(-100);
+    }
+    if (point.cachedTokens !== undefined) {
+      this.recordCacheUsage(point.cachedTokens, input.promptTokens);
+    }
+  }
+
+  recordCompactionEvent(event: { turn: number; beforeTokens: number; afterTokens: number; timestamp?: string }): ContextCompactionEvent {
+    const entry: ContextCompactionEvent = {
+      turn: event.turn,
+      beforeTokens: Math.max(0, Math.floor(event.beforeTokens)),
+      afterTokens: Math.max(0, Math.floor(event.afterTokens)),
+      timestamp: event.timestamp || new Date().toISOString()
+    };
+    this.compactionEvents.push(entry);
+    if (this.compactionEvents.length > 50) {
+      this.compactionEvents = this.compactionEvents.slice(-50);
+    }
+    return entry;
+  }
+
+  resetTelemetry(): void {
+    this.turnHistory = [];
+    this.compactionEvents = [];
+    this.lastCachedTokens = undefined;
+    this.lastCacheHitRate = undefined;
+  }
+
+  getTurnHistory(): ContextTurnPoint[] {
+    return this.turnHistory.map(p => ({ ...p, byCategory: { ...p.byCategory } }));
+  }
+
+  getCompactionEvents(): ContextCompactionEvent[] {
+    return this.compactionEvents.map(e => ({ ...e }));
+  }
+
+  private parseSystemSections(systemText: string, totalSystemTokens: number): {
+    repoMap: number;
+    rules: number;
+    memory: number;
+    mcp: number;
+    system: number;
+    ruleItems: ContextTopItem[];
+  } {
+    const ruleItems: ContextTopItem[] = [];
+    if (totalSystemTokens <= 0) {
+      return { repoMap: 0, rules: 0, memory: 0, mcp: 0, system: 0, ruleItems };
+    }
+
+    // Collect rule guideline sections even when explicit hints are supplied (for topItems)
+    const guidelineRe = /## Guidelines \(([^)]+)\):\n([\s\S]*?)(?=\n## |\nYour core principles:|$)/g;
+    let gMatch: RegExpExecArray | null;
+    let parsedRules = 0;
+    while ((gMatch = guidelineRe.exec(systemText)) !== null) {
+      const source = gMatch[1].trim();
+      const bodyTokens = this.estimateTokens(gMatch[0]);
+      parsedRules += bodyTokens;
+      ruleItems.push({ kind: 'rule', label: source, tokens: bodyTokens });
+    }
+
+    const extractSectionTokens = (re: RegExp): number => {
+      const m = re.exec(systemText);
+      return m ? this.estimateTokens(m[0]) : 0;
+    };
+
+    const parsedRepoMap = extractSectionTokens(/## Repository Codebase Map[^\n]*\n[\s\S]*?(?=\n## |\nYour core principles:|$)/);
+    const parsedMemory = extractSectionTokens(/## Project Memory:\n[\s\S]*?(?=\n## |\nYour core principles:|$)/);
+    const parsedMcp = extractSectionTokens(/## MCP[^\n]*\n[\s\S]*?(?=\n## |\nYour core principles:|$)/);
+
+    let repoMap = this.systemSectionHints?.repoMap ?? parsedRepoMap;
+    let rules = this.systemSectionHints?.rules ?? parsedRules;
+    let memory = this.systemSectionHints?.memory ?? parsedMemory;
+    let mcp = this.systemSectionHints?.mcp ?? parsedMcp;
+
+    // Normalize proportionally if section estimates ever exceed totalSystemTokens
+    const sumSections = repoMap + rules + memory + mcp;
+    if (sumSections > totalSystemTokens && sumSections > 0) {
+      const scale = totalSystemTokens / sumSections;
+      repoMap = Math.floor(repoMap * scale);
+      rules = Math.floor(rules * scale);
+      memory = Math.floor(memory * scale);
+      mcp = Math.floor(mcp * scale);
+    }
+    const system = Math.max(0, totalSystemTokens - repoMap - rules - memory - mcp);
+    return { repoMap, rules, memory, mcp, system, ruleItems };
+  }
+
   /**
-   * Computes exact per-bucket context budget accounting for system prompt, tool schemas,
-   * working-set file observations/edits, conversation history, and remaining free budget.
+   * Computes exact per-bucket and per-category context budget accounting for system prompt,
+   * tool catalog, rules/memory/repoMap/MCP, session categories (files/shell/thinking/checkpoint/chat),
+   * top contributors, turn history, compaction events, and KV cache hit rate.
    */
   getBudgetBreakdown(
     messages: ChatMessage[],
@@ -355,31 +526,183 @@ export class ContextEngine {
     const { responseReserveTokens, safetySlackTokens } = this.getReserves();
     const toolsTokens = this.estimateToolsTokens(tools);
     let systemTokens = systemPromptOverride !== undefined ? this.estimateTokens(systemPromptOverride) : 0;
+    const systemTexts: string[] = systemPromptOverride !== undefined ? [systemPromptOverride] : [];
     let workingSetTokens = 0;
     let historyTokens = 0;
 
+    const sessionTokens: ContextSessionTokens = {
+      files: 0,
+      shell: 0,
+      thinking: 0,
+      checkpoint: 0,
+      chat: 0
+    };
+
+    const itemTotals = new Map<string, ContextTopItem>();
+    const addItem = (kind: ContextTopItem['kind'], label: string, tokens: number) => {
+      const cleanLabel = label.trim().slice(0, 80);
+      if (!cleanLabel || tokens <= 0) return;
+      const key = `${kind}:${cleanLabel}`;
+      const existing = itemTotals.get(key);
+      if (existing) existing.tokens += tokens;
+      else itemTotals.set(key, { kind, label: cleanLabel, tokens });
+    };
+
+    const fileToolNames = new Set([
+      'view_file', 'batch_read_files', 'edit_file', 'write_file',
+      'multi_edit_file', 'semantic_search', 'search_code', 'list_dir', 'patch_file'
+    ]);
+
+    const toolCallMeta = new Map<string, { name: string; args: Record<string, any> }>();
+    let lastSingleTool: { name: string; args: Record<string, any> } | undefined;
+
     for (const msg of messages || []) {
-      let msgTokens = this.estimateTokens(msg.content);
-      if (msg.images?.length) msgTokens += msg.images.length * 768;
-      if (msg.tool_calls) msgTokens += this.estimateTokens(JSON.stringify(msg.tool_calls));
+      const rawContent = msg.content || '';
+      const imageTokens = (msg.images?.length || 0) * 768;
+      const toolCallsTokens = msg.tool_calls ? this.estimateTokens(JSON.stringify(msg.tool_calls)) : 0;
+
+      if (msg.role === 'assistant' && msg.tool_calls) {
+        lastSingleTool = undefined;
+        for (const tc of msg.tool_calls) {
+          let parsedArgs: Record<string, any> = {};
+          const rawArgs = tc.function?.arguments;
+          if (rawArgs && typeof rawArgs === 'object') {
+            parsedArgs = rawArgs as Record<string, any>;
+          } else if (typeof rawArgs === 'string') {
+            try { parsedArgs = JSON.parse(rawArgs); } catch {}
+          }
+          const meta = { name: tc.function?.name || '', args: parsedArgs };
+          if (tc.id) toolCallMeta.set(tc.id, meta);
+          if (msg.tool_calls.length === 1) lastSingleTool = meta;
+        }
+      }
 
       if (msg.role === 'system') {
         if (systemPromptOverride === undefined) {
-          systemTokens += msgTokens;
+          systemTokens += this.estimateTokens(rawContent) + imageTokens + toolCallsTokens;
+          if (rawContent) systemTexts.push(rawContent);
         }
-      } else if (
+        continue;
+      }
+
+      const contentTokens = this.estimateTokens(rawContent);
+      const msgTokens = contentTokens + imageTokens + toolCallsTokens;
+
+      const isWorkingSet =
         msg.role === 'tool' &&
-        msg.content &&
-        !msg.content.startsWith('[Superseded ') &&
-        !msg.content.startsWith('[File inspection:') &&
-        (/^File:\s+\S+/.test(msg.content.trim()) ||
-          /^(?:✓\s+)?Successfully\s+(?:updated|wrote)/i.test(msg.content.trim()))
+        rawContent &&
+        !rawContent.startsWith('[Superseded ') &&
+        !rawContent.startsWith('[File inspection:') &&
+        (/^File:\s+\S+/.test(rawContent.trim()) ||
+          /^(?:✓\s+)?Successfully\s+(?:updated|wrote)/i.test(rawContent.trim()));
+
+      if (isWorkingSet) workingSetTokens += msgTokens;
+      else historyTokens += msgTokens;
+
+      const trimmed = rawContent.trim();
+
+      // Checkpoint / compacted summary blocks
+      if (
+        trimmed.includes('<context_checkpoint>') ||
+        trimmed.startsWith('[SESSION CONTEXT RESTORED FROM COMPACT STATE]') ||
+        trimmed.startsWith('[RESUMPTION DIRECTIVE]') ||
+        trimmed.startsWith('[Superseded view_file') ||
+        trimmed.startsWith('[File inspection:')
       ) {
-        workingSetTokens += msgTokens;
-      } else {
-        historyTokens += msgTokens;
+        sessionTokens.checkpoint += msgTokens;
+        continue;
+      }
+
+      // Tool outputs -> files / shell / chat
+      if (msg.role === 'tool') {
+        const matched = (msg.tool_call_id ? toolCallMeta.get(msg.tool_call_id) : undefined) ?? lastSingleTool;
+        const toolName = (msg.name || matched?.name || '').toLowerCase();
+        const args = matched?.args || {};
+        const fileHeaderMatch = /^File:\s+([^\s\n]+)/.exec(trimmed);
+        const editHeaderMatch = /^(?:✓\s+)?Successfully\s+(?:updated|wrote(?:\s+\d+\s+characters\s+to)?)\s+([^\s\n]+)/i.exec(trimmed);
+
+        if (toolName === 'run_command') {
+          sessionTokens.shell += msgTokens;
+          const cmdLabel = typeof args.command === 'string' && args.command.trim()
+            ? args.command.trim().replace(/\s+/g, ' ').slice(0, 60)
+            : 'run_command';
+          addItem('shell', cmdLabel, msgTokens);
+        } else if (fileToolNames.has(toolName) || fileHeaderMatch || editHeaderMatch) {
+          sessionTokens.files += msgTokens;
+          const label =
+            (typeof args.path === 'string' && args.path) ||
+            fileHeaderMatch?.[1] ||
+            editHeaderMatch?.[1] ||
+            (typeof args.query === 'string' && args.query ? `${toolName}: ${args.query}` : '') ||
+            (typeof args.pattern === 'string' && args.pattern ? `${toolName}: ${args.pattern}` : '') ||
+            toolName ||
+            'file';
+          addItem('file', label, msgTokens);
+        } else {
+          sessionTokens.chat += msgTokens;
+          if (toolName) addItem('tool', toolName, msgTokens);
+        }
+        continue;
+      }
+
+      // Assistant messages: separate <think>...</think> blocks & reasoningContent into `thinking`
+      if (msg.role === 'assistant') {
+        const thinkMatches = rawContent.match(/<think>[\s\S]*?<\/think>/gi);
+        let thinkingTokens = 0;
+        let strippedContent = rawContent;
+        if (thinkMatches && thinkMatches.length > 0) {
+          for (const block of thinkMatches) {
+            thinkingTokens += this.estimateTokens(block);
+          }
+          strippedContent = rawContent.replace(/<think>[\s\S]*?<\/think>/gi, '');
+        }
+        const extraReasoning = (msg as any).reasoningContent ?? (msg as any).reasoning_content;
+        const reasoningTokens = typeof extraReasoning === 'string' && extraReasoning
+          ? this.estimateTokens(extraReasoning)
+          : 0;
+        const cappedThinking = Math.min(contentTokens, thinkingTokens);
+        sessionTokens.thinking += cappedThinking;
+        if (reasoningTokens > 0) {
+          // reasoningContent is not part of msg.content; count cleanly in thinking without breaking history+workingSet invariant
+          sessionTokens.thinking += 0;
+        }
+        const remaining = Math.max(0, msgTokens - cappedThinking);
+        sessionTokens.chat += remaining;
+        void strippedContent;
+        continue;
+      }
+
+      sessionTokens.chat += msgTokens;
+    }
+
+    // Tool catalog items
+    if (Array.isArray(tools)) {
+      for (const t of tools) {
+        const tChars = (t.name?.length || 0) + (t.description?.length || 0) + JSON.stringify(t.parameters || {}).length;
+        const tTok = Math.ceil(tChars / 2.5);
+        if (t?.name && tTok > 0) {
+          addItem('tool', String(t.name), tTok);
+        }
       }
     }
+
+    const parsedSections = this.parseSystemSections(systemTexts.join('\n\n'), systemTokens);
+    for (const ri of parsedSections.ruleItems) {
+      addItem(ri.kind, ri.label, ri.tokens);
+    }
+
+    const setupTokens: ContextSetupTokens = {
+      toolCatalog: toolsTokens,
+      repoMap: parsedSections.repoMap,
+      rules: parsedSections.rules,
+      memory: parsedSections.memory,
+      system: parsedSections.system,
+      mcp: parsedSections.mcp
+    };
+
+    const topItems = Array.from(itemTotals.values())
+      .sort((a, b) => b.tokens - a.tokens)
+      .slice(0, 12);
 
     const usedTokens = systemTokens + toolsTokens + historyTokens + workingSetTokens;
     const usableTotal = Math.max(0, this.maxTokens - responseReserveTokens - safetySlackTokens);
@@ -401,7 +724,14 @@ export class ContextEngine {
       availableForConversation,
       utilization,
       overBudget: usedTokens > usableTotal,
-      shouldCompact: conversationTokens >= availableForConversation
+      shouldCompact: conversationTokens >= availableForConversation,
+      ...(this.lastCacheHitRate !== undefined ? { cacheHitRate: this.lastCacheHitRate } : {}),
+      ...(this.lastCachedTokens !== undefined ? { cachedTokens: this.lastCachedTokens } : {}),
+      sessionTokens,
+      setupTokens,
+      turnHistory: this.getTurnHistory(),
+      topItems,
+      compactionEvents: this.getCompactionEvents()
     };
   }
 

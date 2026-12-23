@@ -481,3 +481,178 @@ test('Context Compaction - compactToolOutput stays bounded even when every line 
   assert.ok(compacted.length <= maxLen + 160, `compacted length ${compacted.length} should stay bounded near ${maxLen}`);
   assert.ok(compacted.includes('ERROR line 0'), 'first critical error must survive compaction');
 });
+
+test('Context Inspector - getBudgetBreakdown classifies session & setup categories with exact reconciliation', () => {
+  const cm = new ContextManager(32768);
+  const sysPrompt = [
+    'You are Locode, a coding assistant.',
+    '## Guidelines (AGENTS.md):\nAlways keep diffs minimal and verified.\n',
+    '## Project Memory:\n- test: npm test\n- convention: Use strict TypeScript\n',
+    '## Repository Codebase Map (Exported Symbols & Architecture):\n• src/index.ts (40 lines):\n    function main()\n',
+    '## MCP Servers:\n- github: connected\n',
+    'Your core principles:\n1. Be concise.'
+  ].join('\n');
+
+  const messages: any[] = [
+    { role: 'system', content: sysPrompt },
+    { role: 'user', content: 'Fix the failing auth test in src/auth.ts' },
+    {
+      role: 'assistant',
+      content: '<think>Need to inspect auth.ts and run tests first.</think>Let me check.',
+      tool_calls: [
+        { id: 'c_read', function: { name: 'view_file', arguments: { path: 'src/auth.ts' } } },
+        { id: 'c_sh', function: { name: 'run_command', arguments: { command: 'npm test' } } }
+      ]
+    },
+    { role: 'tool', tool_call_id: 'c_read', name: 'view_file', content: 'File: src/auth.ts (lines 1-20 of 20)\n' + '1: export const ok = true;\n'.repeat(20) },
+    { role: 'tool', tool_call_id: 'c_sh', name: 'run_command', content: 'FAIL tests/auth.test.ts\nAssertionError: expected false to equal true\n' },
+    { role: 'user', content: '[SESSION CONTEXT RESTORED FROM COMPACT STATE]\n<context_checkpoint>\nGoal: fix auth\n</context_checkpoint>' }
+  ];
+
+  const tools = [
+    { name: 'view_file', description: 'Read a file', parameters: { type: 'object', properties: { path: { type: 'string' } } } },
+    { name: 'run_command', description: 'Run shell command', parameters: { type: 'object', properties: { command: { type: 'string' } } } }
+  ];
+
+  const b = cm.getBudgetBreakdown(messages, tools);
+
+  assert.ok(b.sessionTokens.files > 0, 'files tokens must be counted');
+  assert.ok(b.sessionTokens.shell > 0, 'shell tokens must be counted');
+  assert.ok(b.sessionTokens.thinking > 0, 'thinking tokens must be counted');
+  assert.ok(b.sessionTokens.checkpoint > 0, 'checkpoint tokens must be counted');
+  assert.ok(b.sessionTokens.chat > 0, 'chat tokens must be counted');
+
+  assert.ok(b.setupTokens.toolCatalog > 0, 'toolCatalog must be counted');
+  assert.ok(b.setupTokens.rules > 0, 'rules must be counted');
+  assert.ok(b.setupTokens.memory > 0, 'memory must be counted');
+  assert.ok(b.setupTokens.repoMap > 0, 'repoMap must be counted');
+  assert.ok(b.setupTokens.mcp > 0, 'mcp must be counted');
+  assert.ok(b.setupTokens.system > 0, 'base system must be counted');
+
+  const sessionSum =
+    b.sessionTokens.files + b.sessionTokens.shell + b.sessionTokens.thinking + b.sessionTokens.checkpoint + b.sessionTokens.chat;
+  const setupSum =
+    b.setupTokens.toolCatalog + b.setupTokens.repoMap + b.setupTokens.rules + b.setupTokens.memory + b.setupTokens.system + b.setupTokens.mcp;
+
+  assert.equal(sessionSum, b.historyTokens + b.workingSetTokens, 'sessionTokens must reconcile to history+workingSet');
+  assert.equal(setupSum, b.systemTokens + b.toolsTokens, 'setupTokens must reconcile to system+tools');
+  assert.equal(sessionSum + setupSum, b.usedTokens, 'session+setup must equal usedTokens');
+
+  assert.ok(b.topItems.length > 0 && b.topItems.length <= 12);
+  for (let i = 1; i < b.topItems.length; i++) {
+    assert.ok(b.topItems[i - 1].tokens >= b.topItems[i].tokens, 'topItems must be sorted descending');
+  }
+  assert.ok(b.topItems.some(item => item.kind === 'file' && item.label === 'src/auth.ts'));
+  assert.ok(b.topItems.some(item => item.kind === 'shell' && item.label === 'npm test'));
+});
+
+test('Context Inspector - turnHistory deltas, cacheHitRate, 100-turn cap, and compactionEvents', () => {
+  const cm = new ContextManager(16384);
+  const byCat = { files: 100, shell: 50, thinking: 20, checkpoint: 0, chat: 30 };
+
+  for (let t = 1; t <= 105; t++) {
+    cm.recordTurnSnapshot({
+      turn: t,
+      totalTokens: t * 100,
+      byCategory: { ...byCat, files: t * 50 },
+      cachedTokens: t * 60,
+      promptTokens: t * 100
+    });
+  }
+  cm.recordCompactionEvent({ turn: 50, beforeTokens: 5000, afterTokens: 1800 });
+
+  const b = cm.getBudgetBreakdown([{ role: 'user', content: 'hi' }], []);
+  assert.equal(b.turnHistory.length, 100, 'turnHistory must cap at 100 turns');
+  assert.equal(b.turnHistory[0].turn, 6);
+  assert.equal(b.turnHistory[b.turnHistory.length - 1].turn, 105);
+  assert.equal(b.turnHistory[b.turnHistory.length - 1].addedTokens, 100);
+  assert.equal(b.cachedTokens, 6300);
+  assert.ok(Math.abs((b.cacheHitRate || 0) - 0.6) < 0.001, 'cacheHitRate should match cached/prompt ratio');
+  assert.equal(b.compactionEvents.length, 1);
+  assert.equal(b.compactionEvents[0].beforeTokens, 5000);
+  assert.equal(b.compactionEvents[0].afterTokens, 1800);
+});
+
+test('Context Inspector - AgentLoop forceCompact, onCompacted, and redacted getRawContextPreview', async () => {
+  const { AgentLoop } = await import('../src/agent/loop.js');
+  const { TerminalRenderer } = await import('../src/ui/renderer.js');
+  const fs = await import('node:fs/promises');
+  const path = await import('node:path');
+  const os = await import('node:os');
+
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'locode-ctx-insp-'));
+  try {
+    let step = 0;
+    const provider: any = {
+      getModel: () => 'lfm',
+      setModel: () => {},
+      getNumCtx: () => 8192,
+      setNumCtx: () => {},
+      isHealthy: async () => true,
+      getAvailableModels: async () => ['lfm'],
+      getCapabilities: () => ({
+        supportsToolCalling: true,
+        supportsStreaming: false,
+        supportsStructuredOutput: false,
+        supportsThinking: false,
+        supportsUsageReporting: true,
+        maxContextTokens: 8192,
+        maxOutputTokens: 512,
+        defaultOutputTokens: 512
+      }),
+      chat: async () => {
+        step++;
+        return {
+          content: step === 1 ? 'First reply with key sk-1234567890abcdefghijklmnop' : 'Done.',
+          stopReason: 'stop',
+          usage: {
+            promptTokens: 500,
+            completionTokens: 40,
+            totalTokens: 540,
+            durationMs: 120,
+            tokensPerSecond: 33.3,
+            cachedTokens: 350
+          }
+        };
+      }
+    };
+
+    const agent = new AgentLoop({
+      cwd,
+      provider: 'llamacpp',
+      model: 'lfm',
+      ollamaHost: '',
+      autoApprove: false,
+      fileCheckpointsOnly: true
+    }, new TerminalRenderer(), provider);
+
+    const events: any[] = [];
+    agent.setOnCompacted(evt => events.push(evt));
+
+    try {
+      await agent.init();
+      await agent.run('say hello 1');
+      await agent.run('say hello 2');
+      await agent.run('say hello 3');
+      await agent.run('say hello 4');
+
+      const preview = agent.getRawContextPreview();
+      assert.ok(preview.toolNames.length > 0);
+      assert.ok(preview.messagesCount >= 5);
+      assert.ok(!JSON.stringify(preview.messages).includes('sk-1234567890abcdefghijklmnop'), 'raw preview must redact secrets');
+      assert.ok(preview.breakdown.turnHistory.length >= 4);
+      assert.equal(preview.breakdown.cachedTokens, 350);
+      assert.ok(Math.abs((preview.breakdown.cacheHitRate || 0) - 0.7) < 0.001);
+
+      const compacted = agent.forceCompact({ keepRecentMessages: 2 });
+      assert.ok(compacted.breakdown.compactionEvents.length >= 1);
+      assert.equal(events.length, 1);
+      assert.equal(events[0].beforeTokens, compacted.beforeTokens);
+      assert.equal(events[0].afterTokens, compacted.afterTokens);
+    } finally {
+      await agent.close();
+    }
+  } finally {
+    await fs.rm(cwd, { recursive: true, force: true });
+  }
+});

@@ -173,6 +173,28 @@ let current: { id: string; controller: AbortController } | undefined
 let loading: AbortController | undefined
 const approvals = new Map<string, (allowed: boolean) => void>()
 const allowedImagePaths = new Set<string>()
+const MAX_RETAINED_CONTEXT_AGENTS = 3
+const contextAgents = new Map<string, AgentLoop>()
+let lastContextChatId: string | undefined
+
+function rememberContextAgent(chatId: string, agent: AgentLoop) {
+  contextAgents.delete(chatId)
+  contextAgents.set(chatId, agent)
+  lastContextChatId = chatId
+  while (contextAgents.size > MAX_RETAINED_CONTEXT_AGENTS) {
+    const oldestKey = contextAgents.keys().next().value
+    if (oldestKey !== undefined) contextAgents.delete(oldestKey)
+    else break
+  }
+}
+
+function getContextAgent(chatId?: string): { chatId: string; agent: AgentLoop } | undefined {
+  const key = chatId && chatId.trim() ? chatId.trim() : lastContextChatId
+  if (!key) return undefined
+  const found = contextAgents.get(key)
+  if (found) return { chatId: key, agent: found }
+  return undefined
+}
 
 function requireString(value: unknown, label: string): string {
   if (typeof value !== 'string' || !value.trim()) throw Error(`Invalid ${label}.`)
@@ -473,6 +495,16 @@ async function run(task: Task) {
       }
     }
     agent = new AgentLoop(context, new DesktopRenderer())
+    rememberContextAgent(targetChatId, agent)
+    agent.setOnCompacted((evt) => {
+      send('compacted', {
+        chatId: targetChatId,
+        turn: evt.turn,
+        beforeTokens: evt.beforeTokens,
+        afterTokens: evt.afterTokens,
+        timestamp: evt.timestamp,
+      })
+    })
     const requestedMode =
       typeof task.mode === 'string' &&
       task.mode !== 'auto' &&
@@ -1258,6 +1290,38 @@ async function handleVector(request: Record<string, any>) {
   }
 }
 
+async function handleContext(request: Record<string, any>) {
+  const op = requireString(request.op, 'context operation')
+  const chatId = optionalString(request.chatId)
+  const entry = getContextAgent(chatId)
+  switch (op) {
+    case 'raw':
+      if (!entry) return null
+      return entry.agent.getRawContextPreview(
+        typeof request.maxCharsPerMessage === 'number' ? request.maxCharsPerMessage : undefined,
+        typeof request.maxMessages === 'number' ? request.maxMessages : undefined,
+      )
+    case 'compact': {
+      if (!entry) {
+        return {
+          beforeTokens: 0,
+          afterTokens: 0,
+          compacted: false,
+          event: null,
+          breakdown: null,
+        }
+      }
+      const result = entry.agent.forceCompact(
+        request.options && typeof request.options === 'object' ? request.options : undefined,
+      )
+      send('contextBudget', { chatId: entry.chatId, budget: result.breakdown })
+      return result
+    }
+    default:
+      throw Error(`Unknown context operation: ${op}`)
+  }
+}
+
 async function handleChats(request: Record<string, any>) {
   const op = requireString(request.op, 'chats operation')
   const file = join(dataDir, 'chats.json')
@@ -1362,6 +1426,7 @@ input.on('line', (line) => {
     prompts: handlePrompts,
     memory: handleMemory,
     vector: handleVector,
+    context: handleContext,
     chats: handleChats,
   }
 

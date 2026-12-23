@@ -12,6 +12,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  Gauge,
   GitBranch,
   GitCompare,
   Maximize2,
@@ -34,6 +35,7 @@ import {
 import {
   BridgeError,
   changesApi,
+  contextApi,
   gitApi,
   terminalApi,
   vectorApi,
@@ -54,6 +56,7 @@ import GitPanel, {
   type GitStatusData,
 } from './GitPanel'
 import ActivityTimeline, { type ActivityChecklistItem, type ActivityStep } from './ActivityTimeline'
+import ContextInspector, { type ContextInspectorData } from './ContextInspector'
 import './workspace.css'
 
 const Code = lazy(() => import('./Code'))
@@ -253,7 +256,7 @@ export function Shell(props: ShellProps) {
   )
 }
 
-export type Panel = 'Files' | 'Activity' | 'Changes' | 'Git' | ''
+export type Panel = 'Files' | 'Activity' | 'Changes' | 'Git' | 'Context' | ''
 export type Step = ActivityStep
 export type Calibration = {
   phase: string
@@ -309,6 +312,7 @@ export const tabs = [
   ['Git', GitBranch],
   ['Activity', Activity],
   ['Changes', GitCompare],
+  ['Context', Gauge],
   ['Terminal', SquareTerminal],
 ] as const
 
@@ -1433,6 +1437,9 @@ export type DockProps = {
   phaseLabel?: string
   onRetry?: () => void
   onStop?: () => void
+  contextData?: ContextInspectorData
+  chatId?: string
+  onContextUpdated?: (budget: ContextInspectorData) => void
 }
 
 export function Dock({
@@ -1462,10 +1469,14 @@ export function Dock({
   phaseLabel,
   onRetry,
   onStop,
+  contextData,
+  chatId,
+  onContextUpdated,
 }: DockProps) {
   const [confirm, setConfirm] = useState('')
   const [saving, save] = useState(false)
   const [error, setError] = useState('')
+  const [compactingCtx, setCompactingCtx] = useState(false)
   const [hunkStateByChange, setHunkStateByChange] = useState<
     Record<string, Record<number, 'accepted' | 'rejected' | 'pending'>>
   >({})
@@ -1672,6 +1683,44 @@ export function Dock({
 
       {panel === 'Git' && (
         <GitView cwd={cwd} revision={revision} openFile={open} />
+      )}
+
+      {panel === 'Context' && (
+        <div className="dockScroll">
+          {contextData ? (
+            <ContextInspector
+              data={contextData}
+              compacting={compactingCtx}
+              onLoadRaw={() => contextApi.raw(chatId)}
+              onCompact={async () => {
+                setCompactingCtx(true)
+                setError('')
+                try {
+                  const res = await contextApi.compact(chatId)
+                  if (res?.breakdown) onContextUpdated?.(res.breakdown)
+                } catch (e) {
+                  setError(e instanceof Error ? e.message : String(e))
+                } finally {
+                  setCompactingCtx(false)
+                }
+              }}
+              onOpenFile={open}
+              onExport={(snapshot) => {
+                const blob = new Blob([JSON.stringify(snapshot, null, 2)], {
+                  type: 'application/json',
+                })
+                const url = URL.createObjectURL(blob)
+                const a = document.createElement('a')
+                a.href = url
+                a.download = `locode-context-${chatId || 'session'}.json`
+                a.click()
+                URL.revokeObjectURL(url)
+              }}
+            />
+          ) : (
+            <p className="dockNote">Open or start a conversation to inspect context usage.</p>
+          )}
+        </div>
       )}
 
       {panel === 'Activity' && (

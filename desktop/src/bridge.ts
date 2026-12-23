@@ -510,3 +510,34 @@ export const vectorApi = {
     call<VectorChunkHit[]>('vector', { op: 'search', cwd, query, ...options }),
   clear: (cwd: string) => call<{ ok: boolean }>('vector', { op: 'clear', cwd }),
 }
+
+export type ContextCompactionEvent = {
+  turn: number
+  beforeTokens: number
+  afterTokens: number
+  timestamp: string
+}
+
+export type RawContextPreview = {
+  system: string
+  toolNames: string[]
+  messagesCount: number
+  breakdown: any
+  messages: { role: string; name?: string; content: string; truncated?: boolean }[]
+}
+
+export const contextApi = {
+  raw: (chatId?: string, options?: { maxCharsPerMessage?: number; maxMessages?: number }) =>
+    call<RawContextPreview | null>('context', { op: 'raw', chatId, ...options }),
+  compact: (
+    chatId?: string,
+    options?: { keepRecentMessages?: number; synthesizedFindings?: string },
+  ) =>
+    call<{
+      beforeTokens: number
+      afterTokens: number
+      compacted: boolean
+      event: ContextCompactionEvent | null
+      breakdown: any | null
+    }>('context', { op: 'compact', chatId, options }),
+}

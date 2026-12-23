@@ -4356,3 +4356,500 @@ header .project {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+/* Context Inspector & Inline Session UX Primitives */
+:root {
+  --ctx-files: #4e7396;
+  --ctx-shell: #588267;
+  --ctx-thinking: #b5843c;
+  --ctx-checkpoint: #756b96;
+  --ctx-chat: #7e776f;
+  --ctx-setup: #497d85;
+}
+:root[data-theme='dark'] {
+  --ctx-files: #7ca4cb;
+  --ctx-shell: #7fb291;
+  --ctx-thinking: #d8a75c;
+  --ctx-checkpoint: #a69cc9;
+  --ctx-chat: #a39a90;
+  --ctx-setup: #74b0b8;
+}
+
+.cxi {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  color: var(--text);
+  font-size: 12px;
+}
+.cxiHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+.cxiHeadStat {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.cxiHeadText {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.cxiHeadText strong {
+  font-size: 13px;
+  font-weight: 620;
+  color: var(--text-strong);
+  font-variant-numeric: tabular-nums;
+}
+.cxiHeadSub {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.cxiHeadActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.cxiHeadActions button {
+  padding: 4px 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  gap: 4px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface-soft);
+  color: var(--text-soft);
+}
+.cxiHeadActions button.active {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-color: var(--accent-ring);
+}
+.cxiHeadActions button:disabled {
+  opacity: 0.5;
+}
+.cxiHeadActions svg {
+  width: 13px;
+  height: 13px;
+}
+.cxiRingTrack {
+  stroke: var(--active);
+}
+.cxiRingFill {
+  stroke: var(--ctx-files);
+}
+.cxiRing.warn .cxiRingFill {
+  stroke: var(--accent);
+}
+.cxiRingBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 99px;
+  border: 1px solid var(--line);
+  background: var(--surface-soft);
+  color: var(--text-soft);
+  font-size: 11.5px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+}
+.cxiRingBtn.active {
+  background: var(--surface);
+  border-color: var(--line-strong);
+  color: var(--text-strong);
+}
+.cxiRingBtn.warn {
+  color: var(--accent-ink);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--line));
+}
+.cxiStripBar {
+  display: flex;
+  height: 5px;
+  border-radius: 99px;
+  overflow: hidden;
+  background: var(--active);
+}
+.cxiStripBar i {
+  display: block;
+  width: auto;
+  height: 100%;
+  border-radius: 0;
+}
+.cxiSection {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 2px;
+}
+.cxiSectionHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted-heading);
+}
+.cxiSectionHead small {
+  font-weight: 500;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.cxiTreemap {
+  display: flex;
+  gap: 5px;
+  min-height: 116px;
+}
+.cxiTreeCol {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.cxiTile {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  min-height: 30px;
+  min-width: 0;
+  overflow: hidden;
+}
+.cxiTileTop {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--text-strong);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cxiTileSwatch {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  flex: none;
+}
+.cxiTileVal {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  margin-top: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.cxiTileVal strong {
+  font-size: 13px;
+  font-weight: 620;
+  color: var(--text-strong);
+}
+.cxiTileVal small {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.cxiSeg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface-soft);
+}
+.cxiSeg button {
+  padding: 2px 7px;
+  font-size: 10.5px;
+  font-weight: 550;
+  border-radius: 5px;
+  color: var(--muted);
+}
+.cxiSeg button.active {
+  background: var(--surface);
+  color: var(--text-strong);
+}
+.cxiBars {
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: 82px;
+  padding: 8px 6px 4px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface-soft);
+}
+.cxiBarSlot {
+  flex: 1;
+  min-width: 4px;
+  height: 100%;
+  display: flex;
+  align-items: flex-end;
+}
+.cxiBarStack {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  border-radius: 3px 3px 1px 1px;
+  overflow: hidden;
+  background: var(--active);
+}
+.cxiBarStack i {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 0;
+}
+.cxiCacheHit {
+  background: var(--ctx-shell);
+}
+.cxiCacheMiss {
+  background: var(--line-strong);
+}
+.cxiChartFoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.cxiTable {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.cxiRow {
+  display: grid;
+  grid-template-columns: 15px minmax(0, 1fr) 72px 54px 36px;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  font-size: 12px;
+}
+.cxiRow + .cxiRow {
+  border-top: 1px solid var(--line);
+}
+.cxiRowIcon {
+  width: 13px;
+  height: 13px;
+  color: var(--muted-icon);
+}
+.cxiRowLabel {
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cxiMicroBar {
+  height: 5px;
+  border-radius: 99px;
+  background: var(--active);
+  overflow: hidden;
+}
+.cxiMicroBar i {
+  display: block;
+  height: 100%;
+  width: auto;
+  border-radius: 99px;
+}
+.cxiRowVal {
+  text-align: right;
+  font-weight: 550;
+  color: var(--text-strong);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+}
+.cxiRowPct {
+  text-align: right;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+}
+.cxiTopList {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.cxiTopRow {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 7px;
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface);
+  font-size: 11.5px;
+  text-align: left;
+}
+.cxiTopRow:hover:enabled {
+  background: var(--hover-soft);
+}
+.cxiTopRow svg {
+  width: 13px;
+  height: 13px;
+  color: var(--muted-icon);
+}
+.cxiTopLabel {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-strong);
+  font-family: 'Cascadia Mono', Consolas, monospace;
+  font-size: 11px;
+}
+.cxiTopKind {
+  font-size: 10px;
+  color: var(--muted);
+  background: var(--surface-soft);
+  padding: 1px 5px;
+  border-radius: 4px;
+  flex: none;
+}
+.cxiTopRow b {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-soft);
+  font-weight: 600;
+  flex: none;
+}
+.cxiRawBox {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface-soft);
+  overflow: hidden;
+}
+.cxiRawHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--muted);
+}
+.cxiRawHead button {
+  padding: 2px 7px;
+  font-size: 11px;
+  gap: 4px;
+  color: var(--text-control);
+}
+.cxiRawHead svg {
+  width: 12px;
+  height: 12px;
+}
+.cxiRawPre {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 460px;
+  overflow: auto;
+  font-family: 'Cascadia Mono', Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  background: var(--surface);
+  color: var(--text-soft);
+  border-radius: 0;
+}
+.cxiEmpty {
+  padding: 18px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+}
+.cxiCompList {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.cxiCompactDiv {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 6px 0;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.cxiCompactLine {
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+.cxiCompactLabel {
+  white-space: nowrap;
+  padding: 2px 8px;
+  border-radius: 99px;
+  border: 1px solid var(--line);
+  background: var(--surface-soft);
+}
+.cxiActBar {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 2px 0;
+}
+.cxiActToggle {
+  align-self: flex-start;
+  padding: 3px 6px;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted);
+  border-radius: 6px;
+}
+.cxiActToggle:hover:enabled {
+  background: var(--hover-soft);
+  color: var(--text-strong);
+}
+.cxiActToggle svg {
+  width: 13px;
+  height: 13px;
+}
+.cxiActList {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 8px 6px 14px;
+  border-left: 1px solid var(--line);
+  margin-left: 10px;
+}
+.cxiActRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-soft);
+}
+.cxiActRow small {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.cxiActFileBtn {
+  padding: 2px 4px;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-soft);
+}
+.cxiActFileBtn svg {
+  width: 12px;
+  height: 12px;
+  color: var(--muted-icon);
+}

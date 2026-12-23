@@ -92,6 +92,11 @@ import {
   type MentionItem,
   type QueuedPrompt,
 } from './ChatEnhancements'
+import {
+  CompactionDivider,
+  ContextRingButton,
+  type ContextInspectorData,
+} from './ContextInspector'
 import './experience.css'
 
 const LazyLibrary = lazy(() => import('./Library').then((m) => ({ default: m.Library })))
@@ -169,6 +174,9 @@ type Message = {
   name?: string
   after?: string
   failed?: boolean
+  beforeTokens?: number
+  afterTokens?: number
+  turn?: number
 }
 type Chat = {
   id: string
@@ -185,7 +193,10 @@ type Metrics = { tokens: number; prefillTps?: number; genTps?: number; liveGenTp
 type AgentEvent = Message & {
   id?: string
   chatId?: string
-  budget?: ContextBudget
+  budget?: ContextInspectorData
+  beforeTokens?: number
+  afterTokens?: number
+  turn?: number
   providers: Provider[]
   ticket: string
   reason: string
@@ -867,7 +878,7 @@ function App() {
     savedOptimizationMode(),
   )
   const [agentMode, setAgentMode] = useState<AgentMode>(() => savedAgentMode())
-  const [backendBudgets, setBackendBudgets] = useState<Record<string, ContextBudget>>({})
+  const [backendBudgets, setBackendBudgets] = useState<Record<string, ContextInspectorData>>({})
   const [engineDraft, setEngineDraft] = useState<EngineConfig>({})
   const [library, setLibrary] = useState<LibraryData>()
   const [local, setLocal] = useState<LocalState>({})
@@ -1424,6 +1435,32 @@ function App() {
       if (targetChatId) {
         const nextBudget = event.budget
         setBackendBudgets((prev) => ({ ...prev, [targetChatId]: nextBudget }))
+      }
+      return
+    }
+    if (event.type === 'compacted') {
+      const targetChatId =
+        (typeof event.chatId === 'string' && event.chatId) || running.current.chat
+      if (targetChatId) {
+        setChats((prev) =>
+          prev.map((c) =>
+            c.id === targetChatId
+              ? {
+                  ...c,
+                  messages: [
+                    ...c.messages,
+                    {
+                      type: 'compacted',
+                      text: 'Compacted',
+                      beforeTokens: event.beforeTokens,
+                      afterTokens: event.afterTokens,
+                      turn: event.turn,
+                    },
+                  ],
+                }
+              : c,
+          ),
+        )
       }
       return
     }
@@ -2311,6 +2348,17 @@ function App() {
         },
       },
       {
+        id: 'ws.context',
+        label: 'Open Context Inspector',
+        group: 'Workspace',
+        disabled: !cwd,
+        keywords: ['tokens', 'kv', 'cache', 'treemap', 'compact', 'budget'],
+        run: () => {
+          widen(false)
+          setPanel('Context')
+        },
+      },
+      {
         id: 'ws.refresh',
         label: 'Refresh workspace files',
         group: 'Workspace',
@@ -2810,6 +2858,13 @@ function App() {
         onDirtyChange={handleDirtyChange}
         onFileSaved={() => refresh()}
         onAskSelection={handleAskSelection}
+        contextData={contextMeterData?.budget}
+        chatId={selectedChat?.id}
+        onContextUpdated={(nextBudget) => {
+          if (selectedChat?.id) {
+            setBackendBudgets((prev) => ({ ...prev, [selectedChat.id]: nextBudget }))
+          }
+        }}
         attach={(file) => {
           setPrompt((p) => p + '@"' + file + '" ')
           setMentionTrigger(null)
@@ -2856,6 +2911,26 @@ function App() {
                 <span className="chatTopTitle" title={selectedChat.title}>
                   {selectedChat.title}
                 </span>
+                {contextMeterData && (
+                  <ContextRingButton
+                    usedTokens={contextMeterData.budget.usedTokens}
+                    maxTokens={
+                      contextMeterData.budget.maxTokens ||
+                      activeContext ||
+                      Math.max(
+                        1,
+                        contextMeterData.budget.usedTokens +
+                          Math.max(0, contextMeterData.budget.freeBudgetTokens),
+                      )
+                    }
+                    utilization={contextMeterData.budget.utilization}
+                    active={panel === 'Context'}
+                    onClick={() => {
+                      widen(false)
+                      setPanel(panel === 'Context' ? '' : 'Context')
+                    }}
+                  />
+                )}
                 <button
                   type="button"
                   title={selectedChat.pinned ? 'Unpin chat' : 'Pin chat'}
@@ -2919,6 +2994,15 @@ function App() {
                             onFork={() => forkChatFrom(selectedChat, i)}
                           />
                         </div>
+                      )
+                    }
+                    if (m.type === 'compacted') {
+                      return (
+                        <CompactionDivider
+                          key={`${selectedChat.id}-${i}`}
+                          beforeTokens={m.beforeTokens ?? 0}
+                          afterTokens={m.afterTokens ?? 0}
+                        />
                       )
                     }
                     return <MessageRow message={m} key={`${selectedChat.id}-${i}`} />

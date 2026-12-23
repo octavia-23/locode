@@ -10,7 +10,7 @@ import { redactSecrets, redactSecretsFromMessages } from '../utils/secret-redact
 import { ILLMProvider, getModelCapabilities } from '../providers/types.js';
 import { createLLMProvider, isCloudProvider, resolveProvider } from '../providers/factory.js';
 import { estimateUsageCost, estimatePreflightCost, reconcileUsageCost } from '../runtime/pricing.js';
-import { ContextEngine, ContextBudgetBreakdown } from './context.js';
+import { ContextEngine, ContextBudgetBreakdown, ContextCompactionEvent } from './context.js';
 import { TerminalRenderer } from '../ui/renderer.js';
 import { buildSystemPrompt } from './prompt.js';
 import {
@@ -119,6 +119,7 @@ export class AgentLoop {
   private activeMode?: AgentTaskMode;
   private lastPromptKey: string = '';
   private smallModelHistory: ToolCallRecord[] = [];
+  private onCompactedCallback?: (evt: ContextCompactionEvent) => void;
   private stagnationDetector: StagnationDetector;
   private state: ExecutionState = 'idle';
   private executionProfile: HarnessExecutionProfile;
@@ -339,6 +340,133 @@ export class AgentLoop {
     return this.contextEngine.getBudgetBreakdown(this.messages, activeTools);
   }
 
+  setOnCompacted(cb: ((evt: ContextCompactionEvent) => void) | undefined): void {
+    this.onCompactedCallback = cb;
+  }
+
+  /**
+   * Returns a redacted, bounded snapshot of the current model context for the Context Inspector Raw tab.
+   */
+  getRawContextPreview(maxCharsPerMessage = 4000, maxMessages = 60): {
+    system: string;
+    toolNames: string[];
+    messagesCount: number;
+    breakdown: ContextBudgetBreakdown;
+    messages: Array<{ role: ChatMessage['role']; name?: string; content: string; truncated?: boolean }>;
+  } {
+    const mode = this.getMode();
+    const objective = this.contextEngine.getTaskState().objective || '';
+    const activeTools = requestTools(
+      this.context,
+      allTools,
+      this.executionProfile.privacyPolicy.allowWebAccess,
+      objective,
+      mode
+    );
+    const breakdown = this.contextEngine.getBudgetBreakdown(this.messages, activeTools);
+    const redacted = redactSecretsFromMessages(this.messages);
+    const sysMsg = redacted.find(m => m.role === 'system')?.content || '';
+    const nonSys = redacted.filter(m => m.role !== 'system');
+    const sliced = nonSys.slice(-Math.max(1, maxMessages)).map(m => {
+      const content = m.content || '';
+      if (content.length > maxCharsPerMessage) {
+        return {
+          role: m.role,
+          ...(m.name ? { name: m.name } : {}),
+          content: content.slice(0, maxCharsPerMessage) + '\n... [truncated for preview]',
+          truncated: true
+        };
+      }
+      return {
+        role: m.role,
+        ...(m.name ? { name: m.name } : {}),
+        content
+      };
+    });
+
+    return {
+      system: sysMsg.length > maxCharsPerMessage * 2
+        ? sysMsg.slice(0, maxCharsPerMessage * 2) + '\n... [truncated for preview]'
+        : sysMsg,
+      toolNames: activeTools.map(t => t.name),
+      messagesCount: this.messages.length,
+      breakdown,
+      messages: sliced
+    };
+  }
+
+  /**
+   * Runs compaction immediately on demand (e.g. from the Context Inspector Compact button)
+   * and records/emits a compaction event when tokens are actually reclaimed.
+   */
+  forceCompact(options?: { keepRecentMessages?: number; synthesizedFindings?: string }): {
+    beforeTokens: number;
+    afterTokens: number;
+    compacted: boolean;
+    event: ContextCompactionEvent;
+    breakdown: ContextBudgetBreakdown;
+  } {
+    const mode = this.getMode();
+    const objective = this.contextEngine.getTaskState().objective || '';
+    const activeTools = requestTools(
+      this.context,
+      allTools,
+      this.executionProfile.privacyPolicy.allowWebAccess,
+      objective,
+      mode
+    );
+    const toolTokens = this.contextEngine.estimateToolsTokens(activeTools);
+    const beforeTokens = this.contextEngine.estimateMessagesTokens(this.messages);
+    const runsBefore = this.contextEngine.getStats().compactionRuns;
+
+    const pruned = this.contextEngine.compact(this.messages, {
+      keepRecentMessages: options?.keepRecentMessages ?? 6,
+      synthesizedFindings: options?.synthesizedFindings,
+      toolOverhead: toolTokens,
+      activeGoal: objective || undefined
+    });
+    if (pruned !== this.messages) {
+      this.messages = pruned;
+    }
+
+    let afterTokens = this.contextEngine.estimateMessagesTokens(this.messages);
+    // If history was still below automatic threshold, still allow manual stale-output pruning + folding when > 4 msgs
+    if (afterTokens >= beforeTokens && this.messages.length > 6) {
+      const keepRecent = options?.keepRecentMessages ?? 4;
+      const checkpoint = this.contextEngine.generateCheckpoint(options?.synthesizedFindings);
+      const sys = this.messages[0];
+      const firstUser = this.messages.find(m => m.role === 'user');
+      let tailStart = Math.max(1, this.messages.length - keepRecent);
+      while (tailStart > 1 && this.messages[tailStart].role === 'tool') tailStart--;
+      const tail = this.messages.slice(tailStart).filter(m => m !== sys && m !== firstUser && m.role !== 'system');
+      this.messages = [
+        ...(sys ? [sys] : []),
+        ...(firstUser ? [firstUser] : []),
+        { role: 'user', content: `[SESSION CONTEXT RESTORED FROM COMPACT STATE]\n${checkpoint}` },
+        ...tail
+      ];
+      afterTokens = this.contextEngine.estimateMessagesTokens(this.messages);
+    }
+
+    const compacted = this.contextEngine.getStats().compactionRuns > runsBefore || afterTokens < beforeTokens;
+    if (compacted) {
+      this.smallModelHistory = [];
+    }
+    const event = this.contextEngine.recordCompactionEvent({
+      turn: this.stats.turns || this.stats.modelCalls || 0,
+      beforeTokens,
+      afterTokens
+    });
+    this.onCompactedCallback?.(event);
+    return {
+      beforeTokens,
+      afterTokens,
+      compacted,
+      event,
+      breakdown: this.contextEngine.getBudgetBreakdown(this.messages, activeTools)
+    };
+  }
+
   private async refreshSystemPrompt(mode?: AgentTaskMode): Promise<void> {
     if (this.messages.length > 0 && this.messages[0].role === 'system') {
       try {
@@ -517,6 +645,7 @@ export class AgentLoop {
 
   async clearHistory() {
     this.smallModelHistory = [];
+    this.contextEngine.resetTelemetry();
     this.messages = [{
       role: 'system',
       content: await this.buildCurrentSystemPrompt()
@@ -865,6 +994,7 @@ export class AgentLoop {
 
       // Compact context respecting prefix stability
       const compactionRunsBefore = this.contextEngine.getStats().compactionRuns;
+      const tokensBeforeCompaction = this.contextEngine.estimateMessagesTokens(this.messages);
       const compacted = this.contextEngine.compact(this.messages, {
         synthesizedFindings,
         toolOverhead: toolTokens,
@@ -878,6 +1008,13 @@ export class AgentLoop {
       // view_file (leaving only edit tools) and the model can never recover the contents it just lost.
       const justCompacted = this.contextEngine.getStats().compactionRuns > compactionRunsBefore;
       if (justCompacted) {
+        const tokensAfterCompaction = this.contextEngine.estimateMessagesTokens(this.messages);
+        const compactionEvent = this.contextEngine.recordCompactionEvent({
+          turn: stepCount,
+          beforeTokens: tokensBeforeCompaction,
+          afterTokens: tokensAfterCompaction
+        });
+        this.onCompactedCallback?.(compactionEvent);
         progress.fileReadTurns.clear();
         progress.singleFileObsession = false;
         progress.obsessedFilePath = '';
@@ -1092,6 +1229,21 @@ export class AgentLoop {
         this.stats.promptTokens += outcome.usage.promptTokens;
         this.stats.completionTokens += outcome.usage.completionTokens;
         this.stats.totalDurationMs += outcome.usage.durationMs;
+
+        // Capture real KV/prompt cache stats & per-turn category breakdown
+        const rawCached =
+          (outcome.usage as any).cachedTokens ??
+          (outcome.usage as any).promptTokensDetails?.cachedTokens ??
+          rawResponse?.timings?.cache_n;
+        const turnBreakdown = this.contextEngine.getBudgetBreakdown(this.messages, activeTools);
+        this.contextEngine.recordTurnSnapshot({
+          turn: this.stats.turns,
+          totalTokens: turnBreakdown.usedTokens,
+          byCategory: turnBreakdown.sessionTokens,
+          cachedTokens: typeof rawCached === 'number' && Number.isFinite(rawCached) ? rawCached : undefined,
+          promptTokens: outcome.usage.promptTokens
+        });
+
         this.context.onUsage?.(outcome.usage);
 
         if (reconciled.isKnown) {

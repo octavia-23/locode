@@ -1,5 +1,6 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { mkdir, stat, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:net'
 import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import type { GGUFArchitectureInfo } from './gguf.js'
@@ -464,4 +465,227 @@ export async function prepareStrataPack(options: {
     throw new Error('Strata pack preparation did not produce native_experts.txt.')
   }
   return verified
+}
+
+export function mapKvTypeToStrataKvMode(kvType?: string): StrataKvMode {
+  switch (kvType) {
+    case 'f16':
+    case 'bf16':
+      return 'fp16'
+    case 'q4_0':
+      return 'q4_0'
+    case 'q8_0':
+    default:
+      return 'int8'
+  }
+}
+
+export type StrataServerConfigInput = {
+  runtime: StrataRuntimeInfo
+  pack: StrataPackPaths
+  modelAlias: string
+  args: string[]
+  env?: Record<string, string>
+  arch?: string
+}
+
+export function buildStrataServerConfig(input: StrataServerConfigInput): Record<string, unknown> {
+  if (!input.runtime.exePath) {
+    throw new Error('Strata engine executable path is missing.')
+  }
+  return {
+    exe: input.runtime.exePath,
+    args: input.args,
+    cwd: input.pack.dir,
+    tokenizer: join(input.pack.packDir, 'tokenizer'),
+    model_name: input.modelAlias,
+    arch: input.arch || 'qwen4exp',
+    parallel: 1,
+    offline: true,
+    ...(input.env && Object.keys(input.env).length > 0 ? { env: input.env } : {}),
+  }
+}
+
+async function allocateLoopbackPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createServer()
+    srv.unref()
+    srv.on('error', reject)
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address()
+      const port = typeof addr === 'object' && addr ? addr.port : 0
+      srv.close((err) => {
+        if (err) reject(err)
+        else resolve(port)
+      })
+    })
+  })
+}
+
+async function terminateProcessTree(proc: ChildProcess): Promise<void> {
+  if (proc.exitCode !== null || proc.killed) return
+  const pid = proc.pid
+  if (process.platform === 'win32' && pid) {
+    await execFileAsync('taskkill', ['/pid', String(pid), '/T', '/F'], {
+      windowsHide: true,
+      timeout: 5000,
+    }).catch(() => {
+      try {
+        proc.kill('SIGTERM')
+      } catch {
+        // already exited
+      }
+    })
+  } else {
+    try {
+      proc.kill('SIGTERM')
+    } catch {
+      // already exited
+    }
+  }
+  await new Promise<void>((resolve) => {
+    if (proc.exitCode !== null) return resolve()
+    const timer = setTimeout(() => {
+      try {
+        proc.kill('SIGKILL')
+      } catch {
+        // already exited
+      }
+      resolve()
+    }, 3000)
+    proc.once('exit', () => {
+      clearTimeout(timer)
+      resolve()
+    })
+  })
+}
+
+export class StrataServerProcess {
+  private proc: ChildProcess | undefined
+  private port = 0
+  private modelAlias = 'strata-local'
+  private apiBase = ''
+
+  isRunning(): boolean {
+    return Boolean(this.proc && this.proc.exitCode === null && this.port > 0)
+  }
+
+  getApiBase(): string {
+    return this.apiBase
+  }
+
+  getModelAlias(): string {
+    return this.modelAlias
+  }
+
+  getPort(): number {
+    return this.port
+  }
+
+  async checkHealth(timeoutMs = 2000): Promise<boolean> {
+    if (!this.isRunning() || !this.apiBase) return false
+    try {
+      const res = await fetch(`${this.apiBase}/health`, {
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      return res.ok
+    } catch {
+      return false
+    }
+  }
+
+  async start(options: {
+    runtime: StrataRuntimeInfo
+    pack: StrataPackPaths
+    modelAlias: string
+    args: string[]
+    env?: Record<string, string>
+    arch?: string
+    timeoutMs?: number
+    signal?: AbortSignal
+    onProgress?: (text: string) => void
+  }): Promise<{ apiBase: string; port: number; configPath: string }> {
+    const { runtime, pack, modelAlias, args, env, arch, signal, onProgress } = options
+    if (!runtime.installed || !runtime.exePath || !runtime.pythonPath || !runtime.serveScript) {
+      throw new Error('Strata OpenAI server runtime (python + serve/server.py + strata.exe) is incomplete.')
+    }
+    if (!pack.ready) {
+      throw new Error('Strata pack is not prepared for this model.')
+    }
+    await this.stopAndWait()
+    signal?.throwIfAborted()
+
+    const port = await allocateLoopbackPort()
+    const configPath = join(pack.dir, 'strata-locode.json')
+    const cfg = buildStrataServerConfig({ runtime, pack, modelAlias, args, env, arch })
+    await mkdir(pack.dir, { recursive: true })
+    await writeFile(configPath, JSON.stringify(cfg, null, 2), 'utf8')
+
+    onProgress?.(`Starting Strata server on 127.0.0.1:${port}…`)
+    const childEnv: NodeJS.ProcessEnv = { ...process.env, ...env }
+    const proc = spawn(
+      runtime.pythonPath,
+      [
+        runtime.serveScript,
+        '--engine',
+        'strata',
+        '--config',
+        configPath,
+        '--host',
+        '127.0.0.1',
+        '--port',
+        String(port),
+        '--offline',
+        '--any-model',
+      ],
+      {
+        cwd: runtime.controlDir || pack.dir,
+        env: childEnv,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    )
+    this.proc = proc
+    this.port = port
+    this.modelAlias = modelAlias
+    this.apiBase = `http://127.0.0.1:${port}`
+
+    let stderrTail = ''
+    const appendLog = (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-2048)
+    }
+    proc.stderr?.on('data', appendLog)
+    proc.stdout?.on('data', appendLog)
+
+    const timeoutMs = options.timeoutMs ?? 120_000
+    const startMs = Date.now()
+    try {
+      while (Date.now() - startMs < timeoutMs) {
+        signal?.throwIfAborted()
+        if (proc.exitCode !== null) {
+          throw new Error(
+            `Strata server exited early (code ${proc.exitCode}): ${stderrTail.trim().slice(-400)}`,
+          )
+        }
+        if (await this.checkHealth(1500)) {
+          return { apiBase: this.apiBase, port, configPath }
+        }
+        await new Promise((r) => setTimeout(r, 400))
+      }
+      throw new Error(`Strata server timed out waiting for /health after ${Math.round(timeoutMs / 1000)}s.`)
+    } catch (err) {
+      await this.stopAndWait()
+      throw err
+    }
+  }
+
+  async stopAndWait(): Promise<void> {
+    const proc = this.proc
+    this.proc = undefined
+    this.port = 0
+    this.apiBase = ''
+    if (proc) {
+      await terminateProcessTree(proc)
+    }
+  }
 }

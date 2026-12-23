@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   chatsApi,
+  inferenceApi,
   memoryApi,
   promptsApi,
   route,
@@ -122,6 +123,7 @@ const THINKING_LEVELS: ReadonlyArray<{
 ]
 
 type EngineConfig = {
+  preferredEngine?: 'auto' | 'llamacpp' | 'strata'
   serverPath?: string
   device?: string
   nGpuLayers?: number
@@ -882,6 +884,13 @@ function App() {
   const [agentMode, setAgentMode] = useState<AgentMode>(() => savedAgentMode())
   const [backendBudgets, setBackendBudgets] = useState<Record<string, ContextInspectorData>>({})
   const [engineDraft, setEngineDraft] = useState<EngineConfig>({})
+  const [strataStatus, setStrataStatus] = useState<{
+    installed: boolean
+    canPreparePack: boolean
+    canServeOpenAI: boolean
+  } | null>(null)
+  const [strataBusy, setStrataBusy] = useState(false)
+  const [strataNote, setStrataNote] = useState('')
   const [library, setLibrary] = useState<LibraryData>()
   const [local, setLocal] = useState<LocalState>({})
   const [draft, setDraft] = useState(config)
@@ -2001,7 +2010,12 @@ function App() {
     setDraft(config)
     setEngineDraft(engineRef.current)
     setSecret(credential)
+    setStrataNote('')
     setModal('Model settings')
+    void inferenceApi
+      .engines()
+      .then((res) => setStrataStatus(res?.strata ?? null))
+      .catch(() => setStrataStatus(null))
   }
 
   async function browseEngine() {
@@ -3987,6 +4001,27 @@ function App() {
                     </div>
                     <div className="engineGrid">
                       <label>
+                        Backend engine
+                        <select
+                          value={engineDraft.preferredEngine || 'auto'}
+                          onChange={(e) =>
+                            setEngineDraft((prev) => ({
+                              ...prev,
+                              preferredEngine:
+                                e.target.value === 'auto'
+                                  ? undefined
+                                  : (e.target.value as 'llamacpp' | 'strata'),
+                            }))
+                          }
+                        >
+                          <option value="auto">Auto (recommended)</option>
+                          <option value="llamacpp">llama.cpp (default)</option>
+                          <option value="strata" disabled={!strataStatus?.installed}>
+                            Strata{strataStatus?.installed ? ' (optional Qwen4)' : ' (not installed)'}
+                          </option>
+                        </select>
+                      </label>
+                      <label>
                         Device
                         <select
                           value={engineDraft.device || 'auto'}
@@ -4102,6 +4137,32 @@ function App() {
                         }
                       />
                     </label>
+                    {strataStatus?.installed && strataStatus.canPreparePack && (local.path || config.gguf) && (
+                      <div className="engineBinary">
+                        <span>{strataNote || 'Optional Strata pack for Qwen4 MoE'}</span>
+                        <button
+                          type="button"
+                          disabled={strataBusy}
+                          onClick={() => {
+                            const modelPath = local.path || config.gguf
+                            if (!modelPath) return
+                            setStrataBusy(true)
+                            setStrataNote('Preparing Strata pack…')
+                            void inferenceApi
+                              .prepareStrataPack(modelPath)
+                              .then((res) =>
+                                setStrataNote(res.ready ? 'Strata pack ready.' : 'Pack incomplete.'),
+                              )
+                              .catch((err) =>
+                                setStrataNote(err instanceof Error ? err.message : String(err)),
+                              )
+                              .finally(() => setStrataBusy(false))
+                          }}
+                        >
+                          {strataBusy ? 'Preparing…' : 'Prepare Strata pack'}
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
                 {providers.find((p) => p.name === draft.provider)?.type === 'cloud' && (

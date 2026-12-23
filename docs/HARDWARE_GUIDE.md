@@ -91,3 +91,25 @@ Duplicate attempt signatures are automatically removed. Failures classified as `
 - Any custom directories passed by the user
 
 Ollama manifests (`~/.ollama/models/manifests/registry.ollama.ai/library`) are reported separately as hints rather than treating extensionless blob files as GGUF paths. `mmproj` projectors, `clip`-architecture files, corrupt GGUFs, and secondary split shards are skipped with explicit reasons. Duplicate models across folders are grouped by `(totalSize, fastFileFingerprint)` using a 64 KiB head/middle/tail SHA-256 sample (or optional full-file hash).
+
+## Verified RTX 4050 6 GB (`i5-13420H` / 16 GB DDR4-3200) Benchmarks
+
+Live single-slot (`-np 1`, `mmap`, `lazy-mode on`, `--no-repack`, `--cache-ram 0`, `flash-attn on`) measurements with **Qwen4-35B-A3B GSQ-RCO** (`llama-b13598` CUDA 12.4, `5,920 MiB` free VRAM):
+
+| Model / Config | KV | Context | VRAM used | VRAM free | Prefill | Decode | Notes |
+|---|---|---:|---:|---:|---:|---:|---|
+| `IQ2_S` `ncmoe=29`, `t=8` | `q4_0` | 8K | 5,145 MiB | 776 MiB | 27.1 tok/s | **22.4 tok/s** | +81% vs `ncmoe=37`, `t=6` baseline (`12.4`) |
+| `IQ3_XXS` `ncmoe=31`, `t=8` | `q8_0` | 8K | 5,115 MiB | 806 MiB | 11.4 tok/s | 15.9 tok/s | Safe 8K headroom |
+| `IQ3_XXS` `ncmoe=31`, `t=8` | `q4_0` | 8K | 5,065 MiB | 856 MiB | 14.6 tok/s | 16.4 tok/s | Saves 50 MiB at 8K (~704 MiB at 128K) |
+| `IQ3_XXS` `ncmoe=31`, `t=8`, MTP `n=1` | `q4_0` | 8K | 5,587 MiB | 334 MiB | 13.3 tok/s | **17.9 tok/s** | `91/99` (91.9% draft acceptance) |
+| `IQ3_XXS` `ncmoe=32`, `t=8`, MTP `n=3` | `q4_0` | 8K | 5,259 MiB | 662 MiB | 12.1 tok/s | 17.7 tok/s | `133/171` (77.8% accept), more headroom |
+| `IQ3_XXS` `ncmoe=33`, `t=8` | `q4_0` | 64K | 4,905 MiB | 1,016 MiB | 116.5 tok/s | 21.2 tok/s* | Needle recall verified |
+| `IQ3_XXS` `ncmoe=34`, `t=8` | `q4_0` | 128K | 5,217 MiB | 704 MiB | 105.4 tok/s | 20.7 tok/s* | Needle recall verified |
+| `IQ3_XXS` `ncmoe=36`, `t=8` | `q4_0` | 256K | 5,781 MiB | 140 MiB | 102.8 tok/s | 19.8 tok/s* | Needle recall verified (tight VRAM) |
+
+*\*64K–256K needle rows measure short 13–14 token recall replies; sustained 192-token generation is shown in the 8K rows.*
+
+- **Hybrid KV accounting:** `desktop/gguf.ts` parses `*.attention.recurrent_layers` (30 recurrent + 11 full-attention layers on Qwen4-35B-A3B), reducing predicted 8K `q8_0` KV + state from `348.5 MiB` to `159.5 MiB` (actual `llama-server`: `169.34 MiB`).
+- **`q4_0` KV cache:** Cuts attention KV roughly in half vs `q8_0` (saving ~`704 MiB` at 128K and ~`1.4 GiB` at 256K), freeing VRAM for additional GPU expert layers. Available directly in the **Models** dialog and Settings → Engine.
+- **Speculative decoding (`draft-mtp`):** Opt-in in Settings → Engine because results are model-dependent (`IQ3_XXS` gained +9% with `n=1`, whereas `IQ2_S` dropped `22.4 → 20.4 tok/s` due to extra VRAM/verification cost).
+- **Strata `0.1.89` (`sm_89`) comparison:** On this 16 GB RAM laptop with tight Windows commit, Strata fell back to SSD mmap experts (`13.3–14.0 tok/s`, `34–50 ms/round` SSD read). Its profiler measured compute at only `~25.4 ms/tok` (`~39 tok/s` base), so `selectInferenceEngine()` keeps Auto mode on `llama.cpp` when free RAM/commit cannot hold the cold expert complement, while allowing explicit user selection when Strata is installed.

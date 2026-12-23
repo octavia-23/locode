@@ -59,18 +59,29 @@ import {
 import { validateGGUF, type GGUFArchitectureInfo, type GGUFValidationResult } from './gguf.js'
 import { recordMetric } from './metrics.js'
 import {
+  StrataServerProcess,
+  buildStrataArgs,
+  buildStrataEnv,
   discoverStrataRuntime,
   inspectStrataPack,
+  mapKvTypeToStrataKvMode,
+  prepareStrataPack,
   selectInferenceEngine,
+  type InferenceEngineId,
+  type StrataPackPaths,
   type StrataRuntimeInfo,
 } from './strata.js'
 export {
-  discoverStrataRuntime,
-  inspectStrataPack,
-  selectInferenceEngine,
+  StrataServerProcess,
   buildStrataArgs,
   buildStrataEnv,
+  discoverStrataRuntime,
+  inspectStrataPack,
+  mapKvTypeToStrataKvMode,
   prepareStrataPack,
+  selectInferenceEngine,
+  type InferenceEngineId,
+  type StrataPackPaths,
   type StrataRuntimeInfo,
 } from './strata.js'
 
@@ -278,6 +289,7 @@ function getModelsDir(): string {
 const runtime = getSharedLlamaRuntime()
 let active:
   | {
+      engine?: InferenceEngineId
       path: string
       name: string
       backend: string
@@ -306,8 +318,51 @@ let active:
     }
   | undefined
 
+let activeStrata: StrataServerProcess | undefined
+
 export function activeModel() {
+  if (active?.engine === 'strata') {
+    return activeStrata?.isRunning() ? active : undefined
+  }
   return runtime.getStatus().isRunning ? active : undefined
+}
+
+export function getActiveApiBase(): string {
+  if (active?.engine === 'strata' && activeStrata?.isRunning()) {
+    return activeStrata.getApiBase()
+  }
+  return runtime.getApiBase()
+}
+
+export function getActiveModelAlias(): string {
+  if (active?.engine === 'strata' && activeStrata?.isRunning()) {
+    return activeStrata.getModelAlias()
+  }
+  return runtime.getConfig().modelAlias
+}
+
+export async function prepareStrataPackForModel(
+  modelPath: string,
+  options?: { onProgress?: (text: string) => void; signal?: AbortSignal },
+): Promise<StrataPackPaths> {
+  if (!isAbsolute(modelPath)) throw Error('Choose a local GGUF model.')
+  const dataDir = getDataDir()
+  const [strata, validation] = await Promise.all([
+    discoverStrataRuntime(dataDir),
+    validateGGUF(modelPath, { checkShards: true }),
+  ])
+  if (!validation.valid || !validation.info) {
+    throw Error(validation.errors[0] || 'Invalid or unsupported GGUF file.')
+  }
+  return prepareStrataPack({
+    runtime: strata,
+    dataDir,
+    modelPath,
+    nLayers: Math.max(1, Math.min(40, validation.info.arch.blockCount || 40)),
+    nExperts: validation.info.arch.expertCount || 256,
+    onProgress: options?.onProgress,
+    signal: options?.signal,
+  })
 }
 
 export function listOptimizationModes() {
@@ -1285,7 +1340,12 @@ export async function library(report: Report, mode: OptimizationMode = 'balanced
 
 export async function stopLocal() {
   active = undefined
-  await runtime.stopAndWait()
+  const strata = activeStrata
+  activeStrata = undefined
+  await Promise.all([
+    strata ? strata.stopAndWait() : Promise.resolve(),
+    runtime.stopAndWait(),
+  ])
 }
 
 export async function activate(
@@ -1341,6 +1401,10 @@ export async function activate(
   const modelAlias = knownEntry?.model.id || 'locode-gguf'
   if (requestedContext !== undefined) resolveContext(requestedContext, 8192)
   const currentActive = activeModel()
+  const existingHealthy =
+    currentActive?.engine === 'strata'
+      ? Boolean(await activeStrata?.checkHealth())
+      : await runtime.checkExistingServer()
   if (
     currentActive &&
     currentActive.path === path &&
@@ -1348,11 +1412,11 @@ export async function activate(
     currentActive.engineKey === engine.key &&
     (currentActive.context === requestedContext ||
       (requestedContext === undefined && currentActive.requestedContext === undefined)) &&
-    (await runtime.checkExistingServer())
+    existingHealthy
   ) {
     signal.throwIfAborted()
     report('localReady', active)
-    return runtime.getConfig().contextSize
+    return currentActive.engine === 'strata' ? currentActive.context : runtime.getConfig().contextSize
   }
   signal.throwIfAborted()
   await stopLocal()
@@ -1376,6 +1440,121 @@ export async function activate(
     engine.optimizationMode,
   )
   const targetContext = resolveContext(requestedContext, auto.context)
+  const update = (text: string) => report('localProgress', { text })
+
+  // Optional pluggable Strata engine path (auto-falls back to llama.cpp on failure).
+  const dataDir = getDataDir()
+  const [strataInfo, existingPack] = await Promise.all([
+    discoverStrataRuntime(dataDir),
+    inspectStrataPack(dataDir, path),
+  ])
+  const engineSelection = selectInferenceEngine({
+    preferredEngine: engine.preferredEngine,
+    explicitServerPath: engine.serverPath,
+    strataInstalled: strataInfo.installed,
+    hasPreparedPack: existingPack.ready,
+    arch: modelInfo.arch,
+    totalVramMb: hw.vram,
+    freeVramMb: hw.freeVram,
+    totalRamMb: hw.ram,
+    availableRamMb: liveAvailableRamMb,
+    commitFreeMb: liveCommitFreeMb,
+    optimizationMode: engine.optimizationMode,
+  })
+  if (engineSelection.engine === 'strata' && strataInfo.canServeOpenAI) {
+    try {
+      for (const w of engineSelection.warnings) update(w)
+      let pack = existingPack
+      if (!pack.ready) {
+        if (!strataInfo.canPreparePack) {
+          throw Error('Strata pack preparation scripts are not installed.')
+        }
+        pack = await prepareStrataPack({
+          runtime: strataInfo,
+          dataDir,
+          modelPath: path,
+          nLayers: Math.max(1, Math.min(40, modelInfo.arch.blockCount || 40)),
+          nExperts: modelInfo.arch.expertCount || 256,
+          onProgress: update,
+          signal,
+        })
+      }
+      const expertComplementMb = modelInfo.arch.layout?.experts
+        ? Math.max(0, Math.round(modelInfo.arch.layout.experts / 1048576 - Math.max(0, hw.freeVram - 2200)))
+        : undefined
+      const strataKv = mapKvTypeToStrataKvMode(engine.cacheTypeK)
+      const strataArgs = buildStrataArgs({
+        packDir: pack.packDir,
+        trunkPath: pack.trunkPath,
+        plePath: pack.plePath,
+        profilePath: pack.profilePath,
+        contextSize: targetContext,
+        kvMode: strataKv,
+        optimizationMode: engine.optimizationMode,
+        hasDisplayOnGpu: true,
+        gpuName: hw.gpu,
+        commitFreeMb: liveCommitFreeMb,
+        availableRamMb: liveAvailableRamMb,
+        expertComplementMb,
+      })
+      const strataEnv = buildStrataEnv({ gpuName: hw.gpu })
+      const loadStart = Date.now()
+      const proc = new StrataServerProcess()
+      activeStrata = proc
+      await proc.start({
+        runtime: strataInfo,
+        pack,
+        modelAlias,
+        args: strataArgs,
+        env: strataEnv,
+        arch: modelInfo.arch.architecture,
+        signal,
+        onProgress: update,
+      })
+      const loadMs = Date.now() - loadStart
+      const thinkingCaps = await probeThinkingCaps(proc.getApiBase())
+      active = {
+        engine: 'strata',
+        path,
+        name,
+        backend: 'cuda',
+        context: targetContext,
+        requestedContext,
+        mmproj: undefined,
+        vision: false,
+        thinkingCaps,
+        engineKey: engine.key,
+        kvCache: strataKv,
+        autoKv: !engine.cacheTypeK,
+        nGpuLayers: modelInfo.arch.blockCount || 40,
+        threads: hw.threads,
+        serverPath: strataInfo.exePath,
+        strategy: 'moe-hybrid',
+        optimizationMode: engine.optimizationMode ?? 'balanced',
+        hardwareFingerprint: hw.fingerprint,
+      }
+      await recordMetric(dataDir, {
+        modelId: path,
+        modelName: name,
+        quant: modelInfo.arch?.fileType !== undefined ? String(modelInfo.arch.fileType) : undefined,
+        optimizationMode: engine.optimizationMode ?? 'balanced',
+        contextSize: targetContext,
+        kvCache: strataKv,
+        backend: 'strata',
+        loadMs,
+        peakRamMb: Math.max(0, Math.round(hw.ram - liveAvailableRamMb)),
+        peakVramMb: Math.max(0, Math.round(hw.vram - hw.freeVram)),
+        hardwareFingerprint: hw.fingerprint,
+      }).catch(() => {})
+      report('localReady', active)
+      return targetContext
+    } catch (err) {
+      await stopLocal()
+      signal.throwIfAborted()
+      const detail = err instanceof Error ? err.message : String(err)
+      update(`Strata failed to start (${detail}). Falling back to llama.cpp…`)
+    }
+  }
   const deviceChoice = engine.device
   const alternateDedicated = hw.devices
     .filter((d) => d.id !== hw.device && isDedicatedName(d.name))
@@ -1447,7 +1626,6 @@ export async function activate(
     capabilities,
   })
 
-  const update = (text: string) => report('localProgress', { text })
   async function configure(step: RecoveryAttempt) {
     const stepServer = engine.serverPath || step.serverPath || preferredBinary
     const stepCaps =

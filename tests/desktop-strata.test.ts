@@ -4,12 +4,15 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  StrataServerProcess,
   buildStrataArgs,
   buildStrataEnv,
+  buildStrataServerConfig,
   buildUniformStrataProfileBuffer,
   discoverStrataRuntime,
   inspectStrataPack,
   isStrataSupportedArchitecture,
+  mapKvTypeToStrataKvMode,
   resolvePleShardPath,
   selectInferenceEngine,
 } from '../desktop/strata.js'
@@ -195,4 +198,56 @@ test('buildUniformStrataProfileBuffer emits valid STRP v1 interleaved binary hea
   t.after(() => rm(dir, { recursive: true, force: true }))
   const info = await inspectStrataPack(dir, join(dir, 'Qwen4-35B-A3B-IQ3_XXS-00001-of-00002.gguf'))
   assert.equal(info.ready, false)
+})
+
+test('mapKvTypeToStrataKvMode, buildStrataServerConfig, and StrataServerProcess lifecycle', async () => {
+  assert.equal(mapKvTypeToStrataKvMode(undefined), 'int8')
+  assert.equal(mapKvTypeToStrataKvMode('q8_0'), 'int8')
+  assert.equal(mapKvTypeToStrataKvMode('q4_0'), 'q4_0')
+  assert.equal(mapKvTypeToStrataKvMode('f16'), 'fp16')
+  assert.equal(mapKvTypeToStrataKvMode('bf16'), 'fp16')
+
+  const cfg = buildStrataServerConfig({
+    runtime: {
+      installed: true,
+      exePath: '/opt/strata/strata.exe',
+      canPreparePack: true,
+      canServeOpenAI: true,
+    },
+    pack: {
+      dir: '/data/pack-root',
+      packDir: '/data/pack-root/pack',
+      trunkPath: '/data/pack-root/qwen4-trunk40.gguf',
+      profilePath: '/data/pack-root/profile.bin',
+      ready: true,
+    },
+    modelAlias: 'qwen4-35b',
+    args: ['--pack', '/data/pack-root/pack'],
+    env: { STRATA_SM75_PERF: '1' },
+  })
+  assert.equal(cfg.exe, '/opt/strata/strata.exe')
+  assert.equal(cfg.model_name, 'qwen4-35b')
+  assert.equal(cfg.parallel, 1)
+  assert.equal(cfg.offline, true)
+  assert.deepEqual(cfg.env, { STRATA_SM75_PERF: '1' })
+
+  const proc = new StrataServerProcess()
+  assert.equal(proc.isRunning(), false)
+  assert.equal(await proc.checkHealth(), false)
+  await proc.stopAndWait()
+  await assert.rejects(
+    proc.start({
+      runtime: { installed: false, canPreparePack: false, canServeOpenAI: false },
+      pack: {
+        dir: '/data/pack-root',
+        packDir: '/data/pack-root/pack',
+        trunkPath: '/data/pack-root/qwen4-trunk40.gguf',
+        profilePath: '/data/pack-root/profile.bin',
+        ready: false,
+      },
+      modelAlias: 'qwen4',
+      args: [],
+    }),
+    /incomplete/i,
+  )
 })

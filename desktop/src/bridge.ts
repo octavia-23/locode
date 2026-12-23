@@ -379,6 +379,15 @@ export const inferenceApi = {
       warnings: string[]
       requiresPackPreparation?: boolean
     }>('inference', { op: 'selectEngine', path, ...options }),
+  prepareStrataPack: (path: string) =>
+    call<{
+      dir: string
+      packDir: string
+      trunkPath: string
+      plePath?: string
+      profilePath: string
+      ready: boolean
+    }>('inference', { op: 'prepareStrataPack', path }),
 }
 
 export const chatsApi = {

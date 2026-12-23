@@ -75,6 +75,7 @@ export type LibraryData = {
 }
 
 export type LocalState = {
+  engine?: 'llamacpp' | 'strata'
   text?: string
   bytes?: number
   total?: number
@@ -500,13 +501,15 @@ export function Library({
           <div>
             <i className="live" />
             <span>
-              {state.backend === 'cpu'
-                ? 'CPU'
-                : /^cuda/i.test(state.backend || '')
-                  ? 'CUDA'
-                  : /metal/i.test(state.backend || '')
-                    ? 'Metal'
-                    : 'Vulkan'}{' '}
+              {state.engine === 'strata'
+                ? 'Strata'
+                : state.backend === 'cpu'
+                  ? 'CPU'
+                  : /^cuda/i.test(state.backend || '')
+                    ? 'CUDA'
+                    : /metal/i.test(state.backend || '')
+                      ? 'Metal'
+                      : 'Vulkan'}{' '}
               · {Number(state.context) / 1024}K context
               {state.kvCache && state.kvCache !== 'custom' ? ` · ${state.kvCache} KV` : ''}
               {state.vision ? ' · Vision' : ''}

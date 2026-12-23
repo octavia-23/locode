@@ -68,6 +68,9 @@ import { calibrate } from './calibration.js'
 import {
   activate,
   activeModel,
+  getActiveApiBase,
+  getActiveModelAlias,
+  prepareStrataPackForModel,
   clearLastWorkingConfig,
   deviceLabel,
   estimateModelLoad,
@@ -480,7 +483,10 @@ async function run(task: Task) {
           thinkingSpec.id,
           task.engine,
         )
-        context.model = getSharedLlamaRuntime().getConfig().modelAlias
+        context.model = getActiveModelAlias()
+        if (activeModel()?.engine === 'strata') {
+          context.apiBase = getActiveApiBase()
+        }
         if (task.images && task.images.length > 0 && !activeModel()?.vision) {
           throw Error(
             'Attach a vision projector (mmproj) in Models to send images to this local model.',
@@ -603,7 +609,7 @@ async function benchmark(force = false) {
     const result = await calibrate(
       dataDir,
       model,
-      getSharedLlamaRuntime().getApiBase(),
+      getActiveApiBase(),
       await deviceLabel(model.backend),
       task.signal,
       force,
@@ -852,8 +858,8 @@ async function generateCommitMessage(
   try {
     const diff = await getGitDiff(cwd, undefined, { staged: true, context: 2, maxBytes: 12_000 })
     if (!diff.raw.trim()) return { message: fallback, source: 'diff-summary' }
-    const apiBase = getSharedLlamaRuntime().getApiBase()
-    const modelAlias = getSharedLlamaRuntime().getConfig().modelAlias
+    const apiBase = getActiveApiBase()
+    const modelAlias = getActiveModelAlias()
     const response = await fetch(new URL('/v1/chat/completions', apiBase), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1007,6 +1013,12 @@ async function handleInference(request: Record<string, any>) {
         totalRamMb: hw.ram,
         availableRamMb: hw.available,
         commitFreeMb: hw.commitFreeMb,
+      })
+    }
+    case 'prepareStrataPack': {
+      const modelPath = requireString(request.path, 'model path')
+      return prepareStrataPackForModel(modelPath, {
+        onProgress: (text) => send('status', { text }),
       })
     }
     default:

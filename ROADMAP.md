@@ -15,7 +15,7 @@ This inventory describes the source tree. For packaged features, see the [releas
 ### What we verified
 
 - **Automated checks** cover candidate generation, memory budgets, mixed and split GGUF layouts, recommendations, recovery and benchmark caching.
-- **Hardware checks** on one RTX 4050 Laptop GPU cover LFM3 1.7B Q4_K_M and OLMoE 1B-7B Q3_K_M at 4,096 tokens. See the [reproduction steps and results](docs/rtx-4050-tuning.md).
+- **Hardware checks** on one RTX 4050 Laptop GPU (6 GB VRAM, `i5-13420H`, 16 GB DDR4-3200) cover LFM3 1.7B `Q4_K_M`, OLMoE 1B-7B `Q3_K_M`, and Qwen4-35B-A3B GSQ-RCO (`IQ2_S` up to **22.4 tok/s** decode at 8K `q4_0` KV; `IQ3_XXS` up to **17.9 tok/s** with built-in MTP `n=1` at **91.9%** acceptance; verified `q4_0` KV needle recall at **64K / 128K / 256K**). See [Hardware Guide](docs/HARDWARE_GUIDE.md) and [reproduction steps](docs/rtx-4050-tuning.md).
 - **Experimental** configurations include larger MoEs, other accelerators and very low-bit variants. A file fitting in combined memory does not guarantee usable generation speed or coding quality.
 
 ### Local Inference & Hardware Efficiency
@@ -51,7 +51,8 @@ This inventory describes the source tree. For packaged features, see the [releas
 - **Tensor-aware memory estimates.** GGUF offsets provide per-layer storage sizes for supported layouts. Runtime allocations, KV cache and headroom still require estimates. Hybrid placement depends on engine support for `--n-cpu-moe`.
 - **Model recommendations.** The library, discovery and onboarding share the same fit calculations, including context, quantization, available memory and mode. Before download, architecture information may be incomplete.
 
-- **Runtime flag probing & prefix reuse:** Probing the installed `llama-server --help` capabilities (cached by path/mtime/size) to safely enable `--n-cpu-moe`, `--cache-reuse`, flash attention, and KV cache flags only when supported, plus ranked memory-safe candidate autotuning.
+- **Runtime flag probing & prefix reuse:** Probing the installed `llama-server --help` capabilities (cached by path/mtime/size) to safely enable `--n-cpu-moe`, `--cache-reuse`, flash attention, KV cache, and opt-in `draft-mtp`/`ngram-mod` speculative decoding flags only when supported, plus ranked memory-safe candidate autotuning.
+- **Optional pluggable Strata adapter:** Discovers an installed `Strata` runtime (`LOCODE_STRATA_SERVER` or `<dataDir>/runtimes/strata`), enforces a RAM/commit headroom gate so tight 16 GB Windows systems stay on faster `llama.cpp` mmap, applies Turing (`sm_75`) flags automatically, supports pack preparation and managed `serve/server.py` launching with automatic fallback to `llama-server`.
 - **Zero-VRAM local vector & hybrid search:** Pure-TypeScript incremental search index (`LocalVectorIndex` + `semantic_search` tool) combining BM25, sparse hashed character-trigram TF-IDF cosine similarity, and optional pluggable embeddings with RRF fusion — using **0 MB GPU VRAM** and excluding `.gitignore` and sensitive files.
 - **Prompt, rules & memory management UI:** Dedicated Prompt Manager for reusable templates (with `{{file}}`, `{{selection}}`, `{{diff}}`, `{{cwd}}` variables), editable `LOCODE.md`/`AGENTS.md` rules with live token overhead counts, and `ProjectMemory` inspection/cleanup.
 - **Editable plan approval & verification panel:** Interactive plan editor (edit/add/remove/reorder steps, Approve & Run / Revise / Cancel), live step progress bar, structured verification report (new vs pre-existing failures), and clickable Problems file/line navigation.

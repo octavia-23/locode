@@ -354,17 +354,13 @@ export function buildOptimalLaunchPlan(input: OptimalLaunchPlanInput): OptimalLa
   const cacheReuse =
     caps?.cacheReuse === true && !hasExtraCacheReuse ? DEFAULT_AGENT_CACHE_REUSE : undefined
   const specType =
-    engine.specType === 'off'
-      ? undefined
-      : engine.specType === 'draft-mtp' && caps?.draftMtp === true
-        ? 'draft-mtp'
-        : engine.specType === 'ngram-mod' && caps?.specType === true
-          ? 'ngram-mod'
-          : engine.specType === 'ngram-simple' && caps?.specType === true
-            ? 'ngram-simple'
-            : caps?.specType === true && caps?.ngramSimple === true
-              ? 'ngram-simple'
-              : undefined
+    engine.specType === 'draft-mtp' && caps?.draftMtp === true
+      ? 'draft-mtp'
+      : engine.specType === 'ngram-mod' && caps?.specType === true
+        ? 'ngram-mod'
+        : engine.specType === 'ngram-simple' && caps?.specType === true
+          ? 'ngram-simple'
+          : undefined
   const specDraftMax =
     specType === 'draft-mtp' ? (engine.specDraftMax ?? 1) : undefined
   const extraArgs = mergeRuntimeExtraArgs(

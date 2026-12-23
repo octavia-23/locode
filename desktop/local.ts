@@ -799,17 +799,13 @@ export function buildRecoveryLadder(input: BuildRecoveryLadderInput): RecoveryAt
         : undefined)
     const specType =
       candidate.specType ??
-      (engine.specType === 'off'
-        ? undefined
-        : engine.specType === 'draft-mtp' && caps?.draftMtp === true
-          ? 'draft-mtp'
-          : engine.specType === 'ngram-mod' && caps?.specType === true
-            ? 'ngram-mod'
-            : engine.specType === 'ngram-simple' && caps?.specType === true
-              ? 'ngram-simple'
-              : caps?.specType === true && caps?.ngramSimple !== false
-                ? 'ngram-simple'
-                : undefined)
+      (engine.specType === 'draft-mtp' && caps?.draftMtp === true
+        ? 'draft-mtp'
+        : engine.specType === 'ngram-mod' && caps?.specType === true
+          ? 'ngram-mod'
+          : engine.specType === 'ngram-simple' && caps?.specType === true
+            ? 'ngram-simple'
+            : undefined)
     const specDraftMax =
       specType === 'draft-mtp'
         ? (candidate.specDraftMax ?? engine.specDraftMax ?? 1)

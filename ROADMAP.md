@@ -41,7 +41,7 @@ See the [v0.3.0 release notes](https://github.com/octavia-23/locode/releases/tag
 - **Agent modes & editing:** `Auto`, `Ask`, `Plan`, `Build`, `Debug`, `Review`, `Refactor`, `Test`, and `Research` modes with line-range-aware context tracking, multi-strategy edits + `/undo` snapshots, automated verification, and offline edit eval harness (`scripts/local-edit-eval.ts`).
 
 ### Security, Reliability & Packaging
-- Windows Job Object cleanup (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), bounded `stderr`/PDH buffers, workspace path containment, safe `execFile` argv calls (no shell interpolation), stripped child env secrets, `extraArgs` denylist, sensitive-file blocks, secret redaction, hardened `readOnly` / destructive-command filters, SSRF defenses, aligned `0.3.0` version metadata, VC++ runtime bundling, embedded WebView2 bootstrapper, per-user NSIS upgrades preserving models/chats, and automated Ubuntu + Windows CI/Release workflows.
+- Windows Job Object cleanup (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), bounded `stderr`/PDH buffers, workspace path containment, safe `execFile` argv calls (no shell interpolation), stripped child env secrets, `extraArgs` denylist, sensitive-file blocks, secret redaction, hardened `readOnly` / destructive-command filters, SSRF defenses, aligned `0.4.0` version metadata, VC++ runtime bundling, embedded WebView2 bootstrapper, per-user NSIS upgrades preserving models/chats, and automated Ubuntu + Windows CI/Release workflows.
 
 ---
 

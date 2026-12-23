@@ -1,0 +1,168 @@
+/* Locode motion system — GPU-composited (transform + opacity only), zero JS dependencies.
+ * Inspired by OpenCode's crisp micro-interactions with Locode's signature warm-press settle.
+ */
+
+:root {
+  --ease-press: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-out-fast: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-tap: 100ms;
+  --dur-swap: 150ms;
+  --dur-enter: 200ms;
+  --dur-welcome: 280ms;
+}
+
+@keyframes locode-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes locode-surface-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes locode-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes locode-msg-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes locode-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* Overlays, dialogs, and command palette */
+.overlay,
+.paletteOverlay {
+  animation: locode-fade 150ms var(--ease-out-fast) both;
+}
+
+.dialog,
+.paletteDialog {
+  animation: locode-surface-in var(--dur-enter) var(--ease-press) both;
+  transform-origin: center 42%;
+}
+
+/* Popovers and menus */
+.mentionPop {
+  animation: locode-pop-in 130ms var(--ease-press) both;
+  transform-origin: bottom left;
+}
+
+/* Welcome entrance (subtle staggered press settle) */
+.welcome h1 {
+  animation: locode-panel-in var(--dur-welcome) var(--ease-press) both;
+}
+
+.welcome .composer {
+  animation: locode-panel-in var(--dur-welcome) var(--ease-press) 40ms both;
+}
+
+/* Dock, sidebars, and collapsible activity groups */
+.dockScroll,
+.gitPanel,
+.actGroupBody {
+  animation: locode-panel-in var(--dur-swap) var(--ease-press) both;
+}
+
+/* One-shot mount reveal for chat turns (never animates per streamed token) */
+.user,
+.assistant {
+  animation: locode-msg-in 180ms var(--ease-press) both;
+}
+
+/* Tactile micro-interactions & Locode's warm composer focus settle */
+.composer {
+  transition:
+    border-color 160ms var(--ease-press),
+    box-shadow 180ms var(--ease-press);
+}
+
+.actGroupToggle svg {
+  transition: transform 150ms var(--ease-press);
+}
+
+.dialog button,
+.dockHead button,
+.ctxRow button,
+.paletteItem,
+.composer button,
+.msgActions button,
+.actGroupToggle {
+  transition:
+    background-color var(--dur-tap) ease,
+    color var(--dur-tap) ease,
+    border-color var(--dur-tap) ease,
+    transform var(--dur-tap) var(--ease-press);
+}
+
+.dialog button:active:enabled,
+.dockHead button:active:enabled,
+.ctxRow button:active:enabled,
+.composer button:active:enabled,
+.msgActions button:active:enabled {
+  transform: scale(0.975);
+}
+
+/* Accessibility: honor OS reduced-motion preference cleanly */
+@media (prefers-reduced-motion: reduce) {
+  .overlay,
+  .paletteOverlay,
+  .dialog,
+  .paletteDialog,
+  .mentionPop,
+  .welcome h1,
+  .welcome .composer,
+  .dockScroll,
+  .gitPanel,
+  .actGroupBody,
+  .user,
+  .assistant {
+    animation: none !important;
+  }
+
+  .composer,
+  .actGroupToggle svg,
+  .dialog button,
+  .dockHead button,
+  .ctxRow button,
+  .paletteItem,
+  .composer button,
+  .msgActions button,
+  .actGroupToggle {
+    transition: none !important;
+  }
+}

@@ -99,6 +99,7 @@ import {
   type ContextInspectorData,
 } from './ContextInspector'
 import './experience.css'
+import './motion.css'
 
 const LazyLibrary = lazy(() => import('./Library').then((m) => ({ default: m.Library })))
 const LazyHardware = lazy(() => import('./Hardware').then((m) => ({ default: m.Hardware })))

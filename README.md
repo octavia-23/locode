@@ -4,10 +4,10 @@ Locode is a local-first AI coding agent built to get the **best possible perform
 
 See **[ROADMAP.md](ROADMAP.md)** for what has shipped, what is in progress, and what is planned next.
 
-[![Release](https://img.shields.io/github/v/release/octavia-23/locode?color=ed6231&label=Desktop)](https://github.com/octavia-23/locode/releases/tag/v0.2.1)
+[![Release](https://img.shields.io/github/v/release/octavia-23/locode?color=ed6231&label=Desktop)](https://github.com/octavia-23/locode/releases/tag/v0.3.0)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.0+-blue.svg)](https://www.typescriptlang.org/)
 [![Rust](https://img.shields.io/badge/Tauri%20%2B%20Rust-Desktop-orange.svg)](https://tauri.app/)
-[![Tests: 359 Passing](https://img.shields.io/badge/Tests-359%20Passing-brightgreen.svg)](#testing)
+[![Tests: 391 Passing](https://img.shields.io/badge/Tests-391%20Passing-brightgreen.svg)](#testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 <p align="center">
@@ -43,7 +43,7 @@ Running `Spark X2.6 4B` locally on an RTX 4050 Laptop GPU (`Vulkan`, `64K` conte
 
 ## What's Inside
 
-- **Zero-setup local desktop app (Windows x64):** Download [`Locode_0.2.1_x64-setup.exe`](https://github.com/octavia-23/locode/releases/tag/v0.2.1) — ships with Node and a pinned Vulkan `llama.cpp` (`b13598`) runtime. No Ollama required.
+- **Zero-setup local desktop app (Windows x64):** Download [`Locode_0.3.0_x64-setup.exe`](https://github.com/octavia-23/locode/releases/tag/v0.3.0) — ships with Node and a pinned Vulkan `llama.cpp` (`b13598`) runtime. No Ollama required.
 - **8-model GGUF catalog with multi-quant picker & split-GGUF downloads:** Verified SHA-256 resumable downloads across 8 curated models (`LFM3 1.7B`, `Spark X2.6 4B`, `Qwen3.5 4B`, `Gemma 4 E4B`, `Qwen3.5 9B`, `Inkling 2 Mini`, `Muse Glimmer 1.5 30B`, `Qwen4 35B A3B`) with hardware-aware fit labels (`Fits VRAM`, `Tight VRAM`, `RAM offload`, `Very tight`), multi-part shard support, or **Open GGUF** for any local file.
 - **Vision projector support (`mmproj`):** Auto-detects matching `mmproj*.gguf` files or lets you attach one manually for multimodal prompts in chat.
 - **Adaptive thinking levels:** Queries `llama-server`'s `/props` (`chat_template_caps`) and switches per-request `enable_thinking` and `reasoning_effort` (`Off`, `Min`, `Low`, `Med`, `High`, `XHigh`, `Max`) with zero server reload. Streams live reasoning cleanly and automatically disables thinking for one recovery turn if a model exhausts its output budget inside reasoning.
@@ -134,10 +134,10 @@ Running `Spark X2.6 4B` locally on an RTX 4050 Laptop GPU (`Vulkan`, `64K` conte
 
 ### Desktop App (Windows x64)
 
-Download the pre-built installer from [GitHub Releases (`v0.2.1`)](https://github.com/octavia-23/locode/releases/tag/v0.2.1):
+Download the pre-built installer from [GitHub Releases (`v0.3.0`)](https://github.com/octavia-23/locode/releases/tag/v0.3.0):
 
-- **Installer:** `Locode_0.2.1_x64-setup.exe` (`45.00 MiB`)
-- **SHA-256:** `EC134D377CF6EA17201BB476B8B01639BBC481DE33A740586D35514BE7CE3C15`
+- **Installer:** `Locode_0.3.0_x64-setup.exe` (`48.80 MiB`)
+- **SHA-256:** `E5F11265E37E757F800AAE0A4EC62DBDF9AB0068A850E9307A3651A1B25F6940`
 
 See [desktop/README.md](desktop/README.md) for building the desktop app from source.
 
@@ -262,7 +262,7 @@ See **[docs/PRIVACY.md](docs/PRIVACY.md)** for the complete privacy and security
 ## Testing
 
 ```bash
-# Run full unit and integration test suite (359 passed, 1 OS-skipped symlink test)
+# Run full unit and integration test suite (391 passed, 1 OS-skipped symlink test)
 npm test
 
 # Typecheck core package

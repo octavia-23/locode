@@ -41,7 +41,7 @@ This inventory describes the source tree. For packaged features, see the [releas
 ### Security, Reliability & Packaging Hardening
 - **Process & IPC hardening:** Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) to prevent orphaned `llama-server`/PTY processes, bounded/rate-limited `stderr` capture on the Rust bridge, decoupled stdin/lifecycle mutexes, async `hardware_stats`, and bounded PDH buffer allocation (`16 MiB` cap).
 - **Engine & tool hardening:** Workspace path containment (case-insensitive Windows root checks), safe `execFile` argv execution (no shell interpolation), stripped child env secrets, `extraArgs` denylist on `llama-server`, unredactable sensitive-file blocks across batched reads, secret redaction in `search_code` and tool-call args, hardened `readOnly` and destructive-command filters, and SSRF hardening (IPv6 bracket/hex-mapped/NAT64 checks, DNS pinning, redirect cap, streaming timeout, 2 MB body cap).
-- **Windows installer readiness:** Aligned version metadata (`0.2.1`), VC++ runtime bundling (`bundleVCRuntime: true`), embedded WebView2 bootstrapper, per-user NSIS installs preserving user models/chats on upgrade, and automated CI checks on Ubuntu + Windows.
+- **Windows installer readiness:** Aligned version metadata (`0.3.0`), VC++ runtime bundling (`bundleVCRuntime: true`), embedded WebView2 bootstrapper, per-user NSIS installs preserving user models/chats on upgrade, and automated CI checks on Ubuntu + Windows.
 
 ---
 

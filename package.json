@@ -1,6 +1,6 @@
 {
   "name": "locode",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Local-first AI developer CLI powered by local LLMs (Qwen 2.5 Coder, Ollama) and Node.js",
   "type": "module",
   "main": "./dist/index.js",

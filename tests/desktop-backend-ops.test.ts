@@ -5,6 +5,7 @@ import {
   mkdtemp,
   mkdir,
   readFile,
+  realpath,
   rm,
   stat,
   symlink,
@@ -348,17 +349,20 @@ test('pinned files persist per project and buildRevealCommand uses safe argv wit
   assert.deepEqual(await listPinnedFiles(data, rootA), [])
   await assert.rejects(pinFile(data, rootA, '../escape.txt'))
 
+  const realRootA = await realpath(rootA)
+  const realTargetA = join(realRootA, weirdName)
+
   const winCmd = await buildRevealCommand(rootA, weirdName, 'win32')
   assert.equal(winCmd.command, 'explorer.exe')
-  assert.deepEqual(winCmd.args, [`/select,${join(rootA, weirdName)}`])
+  assert.deepEqual(winCmd.args, [`/select,${realTargetA}`])
 
   const macCmd = await buildRevealCommand(rootA, weirdName, 'darwin')
   assert.equal(macCmd.command, 'open')
-  assert.deepEqual(macCmd.args, ['-R', join(rootA, weirdName)])
+  assert.deepEqual(macCmd.args, ['-R', realTargetA])
 
   const linuxCmd = await buildRevealCommand(rootA, weirdName, 'linux')
   assert.equal(linuxCmd.command, 'xdg-open')
-  assert.deepEqual(linuxCmd.args, [rootA])
+  assert.deepEqual(linuxCmd.args, [realRootA])
 })
 
 // --- Git operations ---

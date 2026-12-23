@@ -20,7 +20,7 @@ This inventory describes the source tree. For packaged features, see the [releas
 
 ### Local Inference & Hardware Efficiency
 - **Bundled offline Windows runtime:** Pinned Vulkan `llama.cpp` (`b13598`) and Node sidecar with SHA-256 verification, bound to `127.0.0.1` (`--no-webui --offline`), plus support for custom `llama.cpp`/CUDA builds, Strata, Ollama, and OpenAI-compatible endpoints.
-- **11-model GGUF catalog & split-shard downloads:** Curated models from 1.7B to 35B-A3B with multi-quant picking, resumable SHA-256 verified downloads, smoothed speed/ETA reporting, and post-download GGUF header validation before rename.
+- **8-model GGUF catalog & split-shard downloads:** Curated models from 1.7B to 35B-A3B with multi-quant picking, resumable SHA-256 verified downloads, smoothed speed/ETA reporting, and post-download GGUF header validation before rename.
 - **Memory estimation & resilient loading:** Optimization modes (`performance`, `balanced`, `low-memory`, `battery-saver`), pre-load RAM/VRAM estimation (weights, KV cache, compute buffer, OS headroom), `q8_0` → `q4_0` → `f16` KV cache fallback ladder, partial GPU offload recovery, GGUF v2/v3 inspection, and hardware-fingerprint-keyed last-known-good config recovery.
 - **Adaptive thinking & vision:** Per-request `enable_thinking` and `reasoning_effort` switching via `llama-server` `/props`, automatic single-turn thinking-budget recovery, and `mmproj` vision projector support.
 - **Discovery, metrics & diagnostics backends:** Deduplicated local GGUF scanning (Locode, LM Studio, Hugging Face cache, Ollama manifest hints), local-only JSON/CSV performance metrics store, and redacted JSON/Markdown diagnostic bundles.

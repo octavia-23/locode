@@ -370,9 +370,11 @@ test('parseExtraArgs and normalizeEngineConfig support custom engine binaries, K
 });
 
 test('catalog integrity: all models and quants have pinned revisions, valid SHA-256 digests, and exact shard sums', () => {
-  assert.ok(catalog.length >= 11);
+  assert.ok(catalog.length >= 8);
+  const removed = new Set(['gemma4-12b', 'ministral-14b', 'qwen3-coder-30b']);
   const ids = new Set<string>();
   for (const m of catalog) {
+    assert.ok(!removed.has(m.id), `legacy model ${m.id} should stay removed`);
     assert.ok(!ids.has(m.id), `duplicate model id ${m.id}`);
     ids.add(m.id);
     assert.match(m.revision, /^[a-f0-9]{40}$/, `pinned revision required for ${m.id}`);

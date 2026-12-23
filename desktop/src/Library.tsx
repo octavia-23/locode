@@ -415,9 +415,7 @@ export function Library({
             ? 'qwen'
             : m.id.startsWith('gemma')
               ? 'gemma'
-              : m.id.startsWith('ministral')
-                ? 'ministral'
-                : m.id
+              : m.id
 
           return (
             <div className="entry" key={m.id}>

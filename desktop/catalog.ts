@@ -341,6 +341,7 @@ export const MIN_CONTEXT = 2048
 export const MAX_CONTEXT = 262144
 
 export type EngineConfig = {
+  preferredEngine?: 'auto' | 'llamacpp' | 'strata'
   serverPath?: string
   device?: string
   nGpuLayers?: number
@@ -473,6 +474,7 @@ export function parseExtraArgs(raw?: string): string[] {
 }
 
 export function normalizeEngineConfig(raw?: EngineConfig): {
+  preferredEngine: 'auto' | 'llamacpp' | 'strata'
   serverPath?: string
   device?: string
   nGpuLayers?: number
@@ -488,6 +490,10 @@ export function normalizeEngineConfig(raw?: EngineConfig): {
   flashAttn?: FlashAttnMode
   key: string
 } {
+  const preferredEngine =
+    raw?.preferredEngine === 'llamacpp' || raw?.preferredEngine === 'strata'
+      ? raw.preferredEngine
+      : 'auto'
   const serverPath = raw?.serverPath?.trim() || undefined
   const device = raw?.device?.trim() || undefined
   const nGpuLayers =
@@ -531,6 +537,7 @@ export function normalizeEngineConfig(raw?: EngineConfig): {
       : undefined
   const { allowed: extraArgs, blocked: blockedExtraArgs } = stripBlockedExtraArgs(parseExtraArgs(raw?.extraArgs))
   const key = JSON.stringify({
+    ...(preferredEngine !== 'auto' ? { preferredEngine } : {}),
     serverPath,
     device,
     nGpuLayers,
@@ -545,6 +552,7 @@ export function normalizeEngineConfig(raw?: EngineConfig): {
     ...(flashAttn ? { flashAttn } : {}),
   })
   return {
+    preferredEngine,
     serverPath,
     device,
     nGpuLayers,

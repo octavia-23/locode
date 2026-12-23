@@ -75,7 +75,11 @@ import {
   modelArchitectures,
   inspectModelFile,
   library,
+  listAvailableEngines,
   listOptimizationModes,
+  selectInferenceEngine,
+  discoverStrataRuntime,
+  inspectStrataPack,
   loadLocal,
   serverExited,
   stopLocal,
@@ -979,6 +983,32 @@ async function handleInference(request: Record<string, any>) {
     case 'clearWorkingConfig':
       await clearLastWorkingConfig(requireString(request.path, 'model path'))
       return { ok: true }
+    case 'engines':
+      return listAvailableEngines()
+    case 'selectEngine': {
+      const modelPath = requireString(request.path, 'model path')
+      const [hw, strata, pack, validation] = await Promise.all([
+        getHardwareInfo(),
+        discoverStrataRuntime(dataDir),
+        inspectStrataPack(dataDir, modelPath),
+        inspectModelFile(modelPath),
+      ])
+      return selectInferenceEngine({
+        preferredEngine:
+          request.preferredEngine === 'llamacpp' || request.preferredEngine === 'strata'
+            ? request.preferredEngine
+            : 'auto',
+        explicitServerPath: optionalString(request.serverPath),
+        strataInstalled: strata.installed,
+        hasPreparedPack: pack.ready,
+        arch: validation.info?.arch,
+        totalVramMb: hw.vram,
+        freeVramMb: hw.freeVram,
+        totalRamMb: hw.ram,
+        availableRamMb: hw.available,
+        commitFreeMb: hw.commitFreeMb,
+      })
+    }
     default:
       throw Error(`Unknown inference operation: ${op}`)
   }

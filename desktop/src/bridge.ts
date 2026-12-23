@@ -358,6 +358,27 @@ export const inferenceApi = {
   ) => call<any>('inference', { op: 'estimateLoad', path, ...options }),
   clearWorkingConfig: (path: string) =>
     call<{ ok: boolean }>('inference', { op: 'clearWorkingConfig', path }),
+  engines: () =>
+    call<{
+      llamacpp: { cuda?: string; vulkan?: string }
+      strata: {
+        installed: boolean
+        exePath?: string
+        controlDir?: string
+        canPreparePack: boolean
+        canServeOpenAI: boolean
+      }
+    }>('inference', { op: 'engines' }),
+  selectEngine: (
+    path: string,
+    options?: { preferredEngine?: 'auto' | 'llamacpp' | 'strata'; serverPath?: string },
+  ) =>
+    call<{
+      engine: 'llamacpp' | 'strata'
+      reason: string
+      warnings: string[]
+      requiresPackPreparation?: boolean
+    }>('inference', { op: 'selectEngine', path, ...options }),
 }
 
 export const chatsApi = {

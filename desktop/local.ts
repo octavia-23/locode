@@ -58,6 +58,21 @@ import {
 } from './catalog.js'
 import { validateGGUF, type GGUFArchitectureInfo, type GGUFValidationResult } from './gguf.js'
 import { recordMetric } from './metrics.js'
+import {
+  discoverStrataRuntime,
+  inspectStrataPack,
+  selectInferenceEngine,
+  type StrataRuntimeInfo,
+} from './strata.js'
+export {
+  discoverStrataRuntime,
+  inspectStrataPack,
+  selectInferenceEngine,
+  buildStrataArgs,
+  buildStrataEnv,
+  prepareStrataPack,
+  type StrataRuntimeInfo,
+} from './strata.js'
 
 export type ThinkingCaps = {
   supported: boolean
@@ -303,6 +318,17 @@ export async function getHardwareInfo(): Promise<HardwareInfo> {
 
 export async function inspectModelFile(path: string): Promise<GGUFValidationResult> {
   return validateGGUF(path, { checkShards: true })
+}
+
+export async function listAvailableEngines(): Promise<{
+  llamacpp: RuntimeBinaries
+  strata: StrataRuntimeInfo
+}> {
+  const [llamacpp, strata] = await Promise.all([
+    discoverRuntimeBinaries(getDataDir(), server),
+    discoverStrataRuntime(getDataDir()),
+  ])
+  return { llamacpp, strata }
 }
 
 export async function clearLastWorkingConfig(path: string): Promise<void> {

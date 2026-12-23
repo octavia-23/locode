@@ -91,7 +91,13 @@ export type LocalState = {
   loading?: boolean
 }
 
-export const CONTEXT_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072] as const
+export const CONTEXT_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072, 262144] as const
+export const KV_CACHE_PRESETS: ReadonlyArray<{ id: string | undefined; label: string; title: string }> = [
+  { id: undefined, label: 'Auto', title: 'Automatically choose q8_0 → q4_0 → f16 based on VRAM and context' },
+  { id: 'q8_0', label: 'q8_0', title: '8-bit KV cache (~2x smaller than f16, virtually lossless)' },
+  { id: 'q4_0', label: 'q4_0', title: '4-bit KV cache (~4x smaller than f16, frees VRAM for more GPU layers or 256K context)' },
+  { id: 'f16', label: 'f16', title: 'Full 16-bit KV cache' },
+]
 export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'on'
 export const THINKING_LEVELS: ReadonlyArray<{
   id: ThinkingLevel
@@ -115,6 +121,8 @@ type Props = {
   selected?: string
   contextPref?: number
   onContextChange: (value?: number) => void
+  kvPref?: string
+  onKvChange?: (value?: string) => void
   onMmprojChange: (modelPath: string, mmproj: string | null) => void
   command: (message: {
     type: string
@@ -160,6 +168,8 @@ export function Library({
   selected,
   contextPref,
   onContextChange,
+  kvPref,
+  onKvChange,
   onMmprojChange,
   command,
   providers,
@@ -265,6 +275,25 @@ export function Library({
           ))}
         </div>
       </div>
+      {onKvChange && (
+        <div className="ctxRow" role="group" aria-label="KV cache precision">
+          <span>KV cache</span>
+          <div>
+            {KV_CACHE_PRESETS.map((opt) => (
+              <button
+                type="button"
+                key={opt.id ?? 'auto'}
+                title={opt.title}
+                disabled={loading}
+                className={kvPref === opt.id ? 'selected' : ''}
+                onClick={() => onKvChange(opt.id)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
       <div className="groupTitle">
         Local models
         <div className="groupActions">
@@ -471,7 +500,14 @@ export function Library({
           <div>
             <i className="live" />
             <span>
-              {state.backend === 'cpu' ? 'CPU' : 'Vulkan'} · {Number(state.context) / 1024}K context
+              {state.backend === 'cpu'
+                ? 'CPU'
+                : /^cuda/i.test(state.backend || '')
+                  ? 'CUDA'
+                  : /metal/i.test(state.backend || '')
+                    ? 'Metal'
+                    : 'Vulkan'}{' '}
+              · {Number(state.context) / 1024}K context
               {state.kvCache && state.kvCache !== 'custom' ? ` · ${state.kvCache} KV` : ''}
               {state.vision ? ' · Vision' : ''}
             </span>

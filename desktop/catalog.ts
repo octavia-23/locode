@@ -336,9 +336,11 @@ export function findCatalogEntryByPath(
   return undefined
 }
 
-export const CONTEXT_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072] as const
+export const CONTEXT_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072, 262144] as const
 export const MIN_CONTEXT = 2048
 export const MAX_CONTEXT = 262144
+
+export type SpeculativeMode = 'off' | 'draft-mtp' | 'ngram-mod'
 
 export type EngineConfig = {
   preferredEngine?: 'auto' | 'llamacpp' | 'strata'
@@ -348,6 +350,8 @@ export type EngineConfig = {
   threads?: number
   cacheTypeK?: string
   cacheTypeV?: string
+  specType?: SpeculativeMode
+  specDraftMax?: number
   reasoningBudget?: number
   extraArgs?: string
   optimizationMode?: OptimizationMode
@@ -481,6 +485,8 @@ export function normalizeEngineConfig(raw?: EngineConfig): {
   threads?: number
   cacheTypeK?: KvType
   cacheTypeV?: KvType
+  specType?: SpeculativeMode
+  specDraftMax?: number
   reasoningBudget: number
   extraArgs: string[]
   blockedExtraArgs: string[]
@@ -506,6 +512,17 @@ export function normalizeEngineConfig(raw?: EngineConfig): {
       : undefined
   const cacheTypeK = VALID_KV_TYPES.find((type) => type === raw?.cacheTypeK)
   const cacheTypeV = VALID_KV_TYPES.find((type) => type === raw?.cacheTypeV)
+  const specType: SpeculativeMode | undefined =
+    raw?.specType === 'draft-mtp' || raw?.specType === 'ngram-mod' || raw?.specType === 'off'
+      ? raw.specType
+      : undefined
+  const specDraftMax =
+    typeof raw?.specDraftMax === 'number' &&
+    Number.isInteger(raw.specDraftMax) &&
+    raw.specDraftMax >= 1 &&
+    raw.specDraftMax <= 8
+      ? raw.specDraftMax
+      : undefined
   const reasoningBudget =
     typeof raw?.reasoningBudget === 'number' &&
     Number.isInteger(raw.reasoningBudget) &&
@@ -544,6 +561,8 @@ export function normalizeEngineConfig(raw?: EngineConfig): {
     threads,
     cacheTypeK,
     cacheTypeV,
+    ...(specType && specType !== 'off' ? { specType } : {}),
+    ...(specType === 'draft-mtp' && specDraftMax !== undefined ? { specDraftMax } : {}),
     reasoningBudget,
     extraArgs,
     ...(optimizationMode ? { optimizationMode } : {}),
@@ -559,6 +578,8 @@ export function normalizeEngineConfig(raw?: EngineConfig): {
     threads,
     cacheTypeK,
     cacheTypeV,
+    ...(specType ? { specType } : {}),
+    ...(specDraftMax !== undefined ? { specDraftMax } : {}),
     reasoningBudget,
     extraArgs,
     blockedExtraArgs,

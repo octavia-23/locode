@@ -100,6 +100,9 @@ export type ServerCapabilities = {
   noRepack?: boolean
   cacheRam?: boolean
   moeCacheFit?: boolean
+  specType?: boolean
+  draftMtp?: boolean
+  specDraftNMax?: boolean
 }
 
 export type RecoveryAttempt = {
@@ -120,6 +123,8 @@ export type RecoveryAttempt = {
   noRepack?: boolean
   cacheRam?: number
   fitOff?: boolean
+  specType?: 'draft-mtp' | 'ngram-mod'
+  specDraftMax?: number
   strategy?: OffloadStrategy
   autoKv: boolean
   label: string
@@ -173,6 +178,8 @@ export type OptimalLaunchPlan = {
   noRepack?: boolean
   cacheRam?: number
   fitOff?: boolean
+  specType?: 'draft-mtp' | 'ngram-mod'
+  specDraftMax?: number
   strategy: OffloadStrategy
   estimate: MemoryEstimate
   extraArgs: string[]
@@ -502,6 +509,9 @@ export function parseServerCapabilities(
     noRepack: flagInHelp(text, '--no-repack') || flagInHelp(text, '-nr'),
     cacheRam: flagInHelp(text, '--cache-ram') || flagInHelp(text, '-cram'),
     moeCacheFit: flagInHelp(text, '--moe-cache-fit'),
+    specType: flagInHelp(text, '--spec-type'),
+    draftMtp: flagInHelp(text, '--spec-type') && /\bdraft-mtp\b/.test(text),
+    specDraftNMax: flagInHelp(text, '--spec-draft-n-max'),
   }
 }
 
@@ -523,6 +533,9 @@ const DEFAULT_UNPROBED_CAPABILITIES: ServerCapabilities = {
   noRepack: false,
   cacheRam: false,
   moeCacheFit: false,
+  specType: false,
+  draftMtp: false,
+  specDraftNMax: false,
 }
 
 const capabilityCache = new Map<string, ServerCapabilities>()
@@ -726,6 +739,17 @@ export function buildRecoveryLadder(input: BuildRecoveryLadderInput): RecoveryAt
       (useHybridFlags && (candidate.strategy ?? estimate.strategy) === 'moe-hybrid' && caps?.fit === true
         ? true
         : undefined)
+    const specType =
+      candidate.specType ??
+      (engine.specType === 'draft-mtp' && caps?.draftMtp === true
+        ? 'draft-mtp'
+        : engine.specType === 'ngram-mod' && caps?.specType === true
+          ? 'ngram-mod'
+          : undefined)
+    const specDraftMax =
+      specType === 'draft-mtp'
+        ? (candidate.specDraftMax ?? engine.specDraftMax ?? 1)
+        : undefined
     const full: RecoveryAttempt = {
       ...candidate,
       serverPath: candidate.serverPath ?? dev?.serverPath,
@@ -737,6 +761,8 @@ export function buildRecoveryLadder(input: BuildRecoveryLadderInput): RecoveryAt
       noRepack,
       cacheRam,
       fitOff,
+      specType,
+      specDraftMax,
       strategy: candidate.strategy ?? estimate.strategy,
       estimate,
     }
@@ -1396,6 +1422,8 @@ export async function activate(
   const hasExtraNoRepack = hasFlag(engine.extraArgs, ['--no-repack', '-nr', '--repack'])
   const hasExtraCacheRam = hasFlag(engine.extraArgs, ['--cache-ram', '-cram'])
   const hasExtraFit = hasFlag(engine.extraArgs, ['--fit', '-fit'])
+  const hasExtraSpecType = hasFlag(engine.extraArgs, ['--spec-type'])
+  const hasExtraSpecDraftMax = hasFlag(engine.extraArgs, ['--spec-draft-n-max'])
   const modelSizeBytes = modelInfo.split?.totalShardSize ?? modelInfo.fileSize
 
   let ladder = buildRecoveryLadder({
@@ -1438,6 +1466,8 @@ export async function activate(
         hasExtraNoRepack,
         hasExtraCacheRam,
         hasExtraFit,
+        hasExtraSpecType,
+        hasExtraSpecDraftMax,
       },
       stepCaps,
     )

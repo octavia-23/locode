@@ -291,3 +291,54 @@ test('GGUF parser extracts attention.recurrent_layers and reduces KV cache to at
   assert.equal(hybrid.recurrentStateMb, 66)
   assert.ok(hybrid.kvCacheMb < fullAttn.kvCacheMb * 0.35)
 })
+
+test('speculative decoding capability probe, config normalization, and 256K preset stay gated cleanly', async () => {
+  const { CONTEXT_PRESETS, normalizeEngineConfig } = await import('../desktop/catalog.js')
+  const { mergeRuntimeExtraArgs } = await import('../desktop/autotune.js')
+
+  assert.ok(CONTEXT_PRESETS.includes(262144))
+  assert.equal(normalizeEngineConfig({}).specType, undefined)
+  const mtpCfg = normalizeEngineConfig({ specType: 'draft-mtp', specDraftMax: 1 })
+  assert.equal(mtpCfg.specType, 'draft-mtp')
+  assert.equal(mtpCfg.specDraftMax, 1)
+  assert.equal(normalizeEngineConfig({ specType: 'bogus' as any }).specType, undefined)
+  assert.equal(normalizeEngineConfig({ specType: 'draft-mtp', specDraftMax: 99 }).specDraftMax, undefined)
+
+  const caps = parseServerCapabilities(
+    '--spec-type none,draft-mtp,ngram-mod\n--spec-draft-n-max N\n',
+    'cuda/llama-server.exe',
+    true,
+  )
+  assert.equal(caps.specType, true)
+  assert.equal(caps.draftMtp, true)
+  assert.equal(caps.specDraftNMax, true)
+
+  const emitted = mergeRuntimeExtraArgs(
+    [],
+    { batchSize: 512, ubatchSize: 256, flashAttn: true, specType: 'draft-mtp', specDraftMax: 1 },
+    { hasExtraBatch: false, hasExtraUbatch: false, hasExtraFlashAttn: false },
+    caps,
+  )
+  assert.ok(emitted.includes('--spec-type'))
+  assert.ok(emitted.includes('draft-mtp'))
+  assert.ok(emitted.includes('--spec-draft-n-max'))
+  assert.ok(emitted.includes('1'))
+
+  const unprobed = parseServerCapabilities('--flash-attn\n', 'old/llama-server.exe', true)
+  const gated = mergeRuntimeExtraArgs(
+    [],
+    { batchSize: 512, ubatchSize: 256, flashAttn: true, specType: 'draft-mtp', specDraftMax: 1 },
+    { hasExtraBatch: false, hasExtraUbatch: false, hasExtraFlashAttn: false },
+    unprobed,
+  )
+  assert.equal(gated.includes('--spec-type'), false)
+
+  const overridden = mergeRuntimeExtraArgs(
+    ['--spec-type', 'ngram-mod'],
+    { batchSize: 512, ubatchSize: 256, flashAttn: true, specType: 'draft-mtp', specDraftMax: 1 },
+    { hasExtraBatch: false, hasExtraUbatch: false, hasExtraFlashAttn: false, hasExtraSpecType: true },
+    caps,
+  )
+  assert.equal(overridden.filter((a) => a === '--spec-type').length, 1)
+  assert.equal(overridden.includes('draft-mtp'), false)
+})

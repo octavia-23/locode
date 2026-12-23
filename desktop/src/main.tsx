@@ -104,7 +104,7 @@ const LazyHardware = lazy(() => import('./Hardware').then((m) => ({ default: m.H
 const LazyStart = lazy(() => import('./Start').then((m) => ({ default: m.Start })))
 const LazyPromptManager = lazy(() => import('./PromptManager'))
 
-const CONTEXT_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072] as const
+const CONTEXT_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072, 262144] as const
 const THINKING_LEVELS: ReadonlyArray<{
   id: ThinkingLevel
   label: string
@@ -128,6 +128,8 @@ type EngineConfig = {
   threads?: number
   cacheTypeK?: string
   cacheTypeV?: string
+  specType?: 'off' | 'draft-mtp' | 'ngram-mod'
+  specDraftMax?: number
   reasoningBudget?: number
   extraArgs?: string
   optimizationMode?: OptimizationModeId
@@ -1971,6 +1973,29 @@ function App() {
     }
   }
 
+  function changeKvCache(next?: string) {
+    const nextEngine: EngineConfig = {
+      ...engineRef.current,
+      cacheTypeK: next,
+      cacheTypeV: next,
+    }
+    setEngine(nextEngine)
+    engineRef.current = nextEngine
+    try {
+      localStorage.setItem('engine', JSON.stringify(nextEngine))
+    } catch {
+      // Ignore storage errors
+    }
+    if (!busy && !local.loading && local.path && config.provider === 'llamacpp') {
+      command({
+        type: 'load',
+        path: local.path,
+        context: contextRef.current,
+        engine: { ...nextEngine, optimizationMode: optimizationModeRef.current },
+      })
+    }
+  }
+
   function providerSettings() {
     setDiscovery(undefined)
     setDraft(config)
@@ -3758,6 +3783,8 @@ function App() {
                   selected={config.gguf}
                   contextPref={contextPref}
                   onContextChange={changeContext}
+                  kvPref={engine.cacheTypeK}
+                  onKvChange={changeKvCache}
                   onMmprojChange={changeMmproj}
                   command={command}
                   providers={providerSettings}
@@ -4011,8 +4038,26 @@ function App() {
                           <option value="auto">Auto (q8 → q4 → f16)</option>
                           <option value="f16">f16 (force default)</option>
                           <option value="q8_0">q8_0 (less VRAM)</option>
-                          <option value="q4_0">q4_0 (smallest)</option>
+                          <option value="q4_0">q4_0 (smallest, enables 256K)</option>
                           <option value="bf16">bf16</option>
+                        </select>
+                      </label>
+                      <label>
+                        Speculative decoding
+                        <select
+                          value={engineDraft.specType || 'off'}
+                          onChange={(e) => {
+                            const val = e.target.value as 'off' | 'draft-mtp' | 'ngram-mod'
+                            setEngineDraft((prev) => ({
+                              ...prev,
+                              specType: val === 'off' ? undefined : val,
+                              specDraftMax: val === 'draft-mtp' ? (prev.specDraftMax ?? 1) : undefined,
+                            }))
+                          }}
+                        >
+                          <option value="off">Off (default)</option>
+                          <option value="draft-mtp">MTP built-in draft (n=1)</option>
+                          <option value="ngram-mod">n-gram self-draft</option>
                         </select>
                       </label>
                       <label>

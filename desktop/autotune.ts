@@ -53,6 +53,8 @@ export function mergeRuntimeExtraArgs(
     | 'noRepack'
     | 'cacheRam'
     | 'fitOff'
+    | 'specType'
+    | 'specDraftMax'
   >,
   flags: {
     hasExtraBatch: boolean
@@ -65,6 +67,8 @@ export function mergeRuntimeExtraArgs(
     hasExtraNoRepack?: boolean
     hasExtraCacheRam?: boolean
     hasExtraFit?: boolean
+    hasExtraSpecType?: boolean
+    hasExtraSpecDraftMax?: boolean
   },
   capabilities?: ServerCapabilities,
 ): string[] {
@@ -109,6 +113,24 @@ export function mergeRuntimeExtraArgs(
   ) {
     out.push('--cache-reuse', String(attempt.cacheReuse))
   }
+  if (!flags.hasExtraSpecType && attempt.specType) {
+    const supported =
+      attempt.specType === 'draft-mtp'
+        ? capabilities?.draftMtp === true
+        : capabilities?.specType === true
+    if (supported) {
+      out.push('--spec-type', attempt.specType)
+      if (
+        !flags.hasExtraSpecDraftMax &&
+        attempt.specType === 'draft-mtp' &&
+        typeof attempt.specDraftMax === 'number' &&
+        attempt.specDraftMax >= 1 &&
+        capabilities?.specDraftNMax === true
+      ) {
+        out.push('--spec-draft-n-max', String(attempt.specDraftMax))
+      }
+    }
+  }
   return out
 }
 
@@ -148,6 +170,8 @@ export function buildOptimalLaunchPlan(input: OptimalLaunchPlanInput): OptimalLa
   const hasExtraNoRepack = hasFlag(engine.extraArgs, ['--no-repack', '-nr', '--repack'])
   const hasExtraCacheRam = hasFlag(engine.extraArgs, ['--cache-ram', '-cram'])
   const hasExtraFit = hasFlag(engine.extraArgs, ['--fit', '-fit'])
+  const hasExtraSpecType = hasFlag(engine.extraArgs, ['--spec-type'])
+  const hasExtraSpecDraftMax = hasFlag(engine.extraArgs, ['--spec-draft-n-max'])
   const hasExplicitKv = Boolean(engine.cacheTypeK || engine.cacheTypeV || hasExtraKv)
   const hasExplicitLayers = engine.nGpuLayers !== undefined
   const layersTotal =
@@ -298,6 +322,14 @@ export function buildOptimalLaunchPlan(input: OptimalLaunchPlanInput): OptimalLa
 
   const cacheReuse =
     caps?.cacheReuse === true && !hasExtraCacheReuse ? DEFAULT_AGENT_CACHE_REUSE : undefined
+  const specType =
+    engine.specType === 'draft-mtp' && caps?.draftMtp === true
+      ? 'draft-mtp'
+      : engine.specType === 'ngram-mod' && caps?.specType === true
+        ? 'ngram-mod'
+        : undefined
+  const specDraftMax =
+    specType === 'draft-mtp' ? (engine.specDraftMax ?? 1) : undefined
   const extraArgs = mergeRuntimeExtraArgs(
     engine.extraArgs,
     {
@@ -311,6 +343,8 @@ export function buildOptimalLaunchPlan(input: OptimalLaunchPlanInput): OptimalLa
       noRepack,
       cacheRam,
       fitOff,
+      specType,
+      specDraftMax,
     },
     {
       hasExtraBatch,
@@ -323,6 +357,8 @@ export function buildOptimalLaunchPlan(input: OptimalLaunchPlanInput): OptimalLa
       hasExtraNoRepack,
       hasExtraCacheRam,
       hasExtraFit,
+      hasExtraSpecType,
+      hasExtraSpecDraftMax,
     },
     caps,
   )
@@ -344,6 +380,8 @@ export function buildOptimalLaunchPlan(input: OptimalLaunchPlanInput): OptimalLa
     noRepack,
     cacheRam,
     fitOff,
+    specType,
+    specDraftMax,
     strategy,
     estimate: effectiveEstimate,
     extraArgs,

@@ -122,6 +122,7 @@ export const runCommandTool: ToolDefinition = {
         type: 'string',
         description: 'Optional subpath to run command in (defaults to project root)'
       },
+      shell: { type: 'string', enum: ['powershell'], description: 'Set to powershell for Windows PowerShell syntax.' },
       timeout: {
         type: 'number',
         description: 'Optional timeout in milliseconds (defaults to 45000ms or context.commandTimeoutMs)'
@@ -174,16 +175,13 @@ export const runCommandTool: ToolDefinition = {
         }
       }
 
-      // Run via shell (Git Bash on Windows if available for full POSIX compatibility, cmd fallback)
+      // Preserve the existing shell for scripts. Select PowerShell for cmdlets or explicit requests.
+      const usePowerShell = isWindows && (args.shell === 'powershell' ||
+        /^\s*(?:Get|Set|Select|Where|ForEach|Test|Resolve|Join|Split|Copy|Move|Remove|New|Read|Write|Out|ConvertTo|ConvertFrom|Invoke)-[A-Za-z]+\b/i.test(args.command));
       let shellExecutable: string | boolean = true;
-      if (isWindows) {
-        const gitBashPath = 'C:\\Program Files\\Git\\bin\\bash.exe';
-        try {
-          await fs.access(gitBashPath);
-          shellExecutable = gitBashPath;
-        } catch {
-          shellExecutable = 'cmd.exe';
-        }
+      if (isWindows && !usePowerShell) {
+        const gitBashPath = 'C:/Program Files/Git/bin/bash.exe';
+        shellExecutable = await fs.access(gitBashPath).then(() => gitBashPath, () => 'cmd.exe');
       }
 
       const timeoutMs = typeof args.timeout === 'number' && args.timeout > 0
@@ -224,9 +222,9 @@ export const runCommandTool: ToolDefinition = {
             all: true,
             env: childEnv
           })
-        : execa(args.command, {
+        : execa(usePowerShell ? 'powershell.exe' : args.command, usePowerShell ? ['-NoProfile', '-NonInteractive', '-Command', args.command + '\nif (!$?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }'] : [], {
             cwd: effectiveCwd,
-            shell: shellExecutable,
+            shell: usePowerShell ? false : shellExecutable,
             detached: !isWindows,
             stdin: 'ignore',
             reject: false,

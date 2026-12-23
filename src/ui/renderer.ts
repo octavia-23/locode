@@ -184,7 +184,7 @@ export class TerminalRenderer {
       const count = Array.isArray(args.paths) ? args.paths.length : 0;
       console.log(`${theme.actionDot} Read ${theme.path(`${count} files`)}`);
     } else if (name === 'run_command') {
-      console.log(`${theme.actionDot} Bash ${theme.code(args.command)}`);
+      console.log(`${theme.actionDot} Shell ${theme.code(args.command)}`);
     } else if (name === 'search_code') {
       console.log(`${theme.actionDot} Search ${theme.code(`"${args.pattern || args.query}"`)}`);
     } else if (name === 'list_dir') {

@@ -1,3 +1,4 @@
+import { ReviewSession, reviewTools } from './review.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -838,6 +839,7 @@ export class AgentLoop {
     this.contextEngine.setObjective(userInput);
     const effectiveMode = this.pinnedMode ?? inferTaskMode(userInput);
     this.activeMode = effectiveMode;
+    const review = effectiveMode === "review" ? new ReviewSession(this.context.cwd) : undefined;
     const isReadOnlyMode = effectiveMode === 'ask' || effectiveMode === 'plan' || effectiveMode === 'review' || effectiveMode === 'research';
     this.smallModelHistory = [];
 
@@ -872,6 +874,10 @@ export class AgentLoop {
       content: finalUserPrompt,
       ...(images && images.length > 0 ? { images } : {})
     });
+
+    const reviewGoal = this.messages.at(-1)!;
+    let reviewCompleted = false;
+    let reviewFailure = "the review stopped before a final answer";
 
     // Adaptive execution budget governed by active HarnessExecutionProfile:
     // Strictly bounded by ABSOLUTE_MAX_STEPS to prevent runaway loops.
@@ -964,12 +970,30 @@ export class AgentLoop {
         userInput,
         effectiveMode
       );
+      const reviewReadDeadline = profileTimeoutMs > 0 &&
+        timerRemainingMs - (Date.now() - timerStartTime) < 120_000;
+      const assessingReview = review?.needsAssessment === true;
+      if (review && !assessingReview && (review.exhausted || stepCount >= 24 || reviewReadDeadline)) {
+        const summary = review.report();
+        this.renderer.printAssistantMessage(summary);
+        this.messages.push({ role: 'assistant', content: summary });
+        await this.journal.recordEvent('task_completed', {
+          finalStatus: 'success', totalTurns: stepCount, totalToolCalls: this.stats.toolCalls, summary
+        });
+        reviewCompleted = true;
+        break;
+      }
+      if (review) {
+        activeTools = assessingReview
+          ? []
+          : allTools.filter(tool => reviewTools.has(tool.name));
+      }
       const toolTokens = this.contextEngine.estimateToolsTokens(activeTools);
       const maxTokens = this.contextEngine.getMaxTokens();
       const hasSynthesisHeadroom = currentMsgTokens + toolTokens < maxTokens - 1500;
 
       if (
-        this.contextEngine.shouldCompact(this.messages, toolTokens) &&
+        !review && this.contextEngine.shouldCompact(this.messages, toolTokens) &&
         this.messages.length > 6 &&
         hasSynthesisHeadroom &&
         progress.consecutiveNoProgressCount === 0
@@ -995,7 +1019,7 @@ export class AgentLoop {
       // Compact context respecting prefix stability
       const compactionRunsBefore = this.contextEngine.getStats().compactionRuns;
       const tokensBeforeCompaction = this.contextEngine.estimateMessagesTokens(this.messages);
-      const compacted = this.contextEngine.compact(this.messages, {
+      const compacted = review ? this.messages : this.contextEngine.compact(this.messages, {
         synthesizedFindings,
         toolOverhead: toolTokens,
         activeGoal: userInput
@@ -1058,6 +1082,8 @@ export class AgentLoop {
       if (this.context.maxOutputTokens) {
         chatOpts.maxTokens = this.context.maxOutputTokens;
       }
+      if (review) chatOpts.maxTokens = Math.min(chatOpts.maxTokens ?? 256, assessingReview ? 128 : 256);
+      if (assessingReview) chatOpts.toolChoice = 'none';
       if (lastVerifPassed) chatOpts.toolChoice = 'none';
 
       // Explicit thinkingLevel always overrides the profile default (including 'off' and 'max').
@@ -1094,8 +1120,12 @@ export class AgentLoop {
       }
 
       // Pre-flight spending control: evaluate conservative projected request cost BEFORE dispatching
-      const outgoingMessages = [...this.prepareMessagesForProvider(compacted)];
-      if (argumentCorrection) {
+      const reviewBudget = Math.max(128, Math.min(maxTokens, 4096) - toolTokens - 768);
+      const outgoingMessages = review
+        ? review.messages(this.messages[0]?.content ?? '', reviewGoal, reviewBudget,
+          messages => this.contextEngine.estimateMessagesTokens(messages))
+        : [...this.prepareMessagesForProvider(compacted)];
+      if (argumentCorrection && !review) {
         outgoingMessages.push({ role: 'user', content: argumentCorrection });
         argumentCorrection = undefined;
       }
@@ -1109,6 +1139,10 @@ export class AgentLoop {
         });
       }
       const estPromptTokens = this.contextEngine.estimateMessagesTokens(outgoingMessages);
+      if (review && estPromptTokens > reviewBudget) {
+        reviewFailure = 'the prompt exceeded the review context budget';
+        break;
+      }
       let requestedOutputTokens = chatOpts.maxTokens || modelCaps.defaultOutputTokens || 4096;
       let preflightCost = estimatePreflightCost(
         estPromptTokens,
@@ -1282,6 +1316,10 @@ export class AgentLoop {
         continue;
       }
       if (outcome.type === 'PROVIDER_ERROR_RETRYABLE' || outcome.type === 'PROVIDER_ERROR_FATAL') {
+        if (review) {
+          reviewFailure = outcome.errorMessage || 'the model request failed';
+          break;
+        }
         if (outcome.type === 'PROVIDER_ERROR_RETRYABLE' && progress.consecutiveNoProgressCount < 3) {
           progress.consecutiveNoProgressCount++;
           this.stats.retries++;
@@ -1293,6 +1331,11 @@ export class AgentLoop {
           this.renderer.printError(`Model request failed: ${outcome.errorMessage}`);
           break;
         }
+      }
+
+      if (review && assessingReview && outcome.type === 'EMPTY_RESPONSE') {
+        review.recordAssessmentText('', false);
+        continue;
       }
 
       // Outcome B: Empty / Quiet Generation Recovery (Authoritative RecoveryController)
@@ -1346,8 +1389,14 @@ export class AgentLoop {
       progress.consecutiveNoProgressCount = 0;
 
       // Print assistant textual thoughts if available
-      if (outcome.cleanedText) {
+      if (outcome.cleanedText && !review) {
         this.renderer.printAssistantMessage(outcome.cleanedText);
+      }
+
+      if (review && assessingReview) {
+        const note = outcome.cleanedText || outcome.rawContent || '';
+        review.recordAssessmentText(note, outcome.stopReason === 'length');
+        continue;
       }
 
       // Outcome C: Text Only (No Tool Calls Requested)
@@ -1359,7 +1408,7 @@ export class AgentLoop {
         const cleanedText = outcome.cleanedText || outcome.rawContent || '';
 
         if (
-          !lastVerifPassed &&
+          !review && !lastVerifPassed &&
           statedIntentRegex.test(cleanedText) &&
           (!outcome.toolCalls || outcome.toolCalls.length === 0) &&
           (progress.consecutiveFluffCount || 0) < 2
@@ -1395,10 +1444,12 @@ export class AgentLoop {
           }
         }
 
+        if (review) this.renderer.printAssistantMessage(review.report());
+
         // Push assistant turn message ONCE before entering repair / verification branches
         this.messages.push({
           role: 'assistant',
-          content: outcome.rawContent || ''
+          content: review?.report() ?? outcome.rawContent ?? ''
         });
 
         // Autonomous Verification & Self-Repair Gate
@@ -1466,6 +1517,8 @@ export class AgentLoop {
           }
         }
 
+        if (review) reviewCompleted = Boolean(cleanedText.trim());
+
         // Clean completion
         const estTokens = this.contextEngine.estimateMessagesTokens(this.messages);
         const maxTokens = this.contextEngine.getMaxTokens();
@@ -1521,7 +1574,7 @@ export class AgentLoop {
       });
 
       // Progress Guard 1: Authoritative cycle and stagnation evaluation via RecoveryController
-      const recoveryAction = this.recoveryController.evaluateToolCalls(toolCalls, userInput);
+      const recoveryAction = review ? { type: "continue" as const } : this.recoveryController.evaluateToolCalls(toolCalls, userInput);
 
       if (recoveryAction.type === 'halt') {
         this.stats.progressLoopsDetected++;
@@ -1567,7 +1620,17 @@ export class AgentLoop {
 
       // Progress Guard 0: Small-model pre-dispatch check (duplicate reads, repetition loops, placeholder paths)
       let dispatchCalls = toolCalls;
-      if (compactModel(this.context)) {
+      if (review) {
+        review.beginBatch();
+        dispatchCalls = toolCalls.filter(call => {
+          const message = review.prepare(call.function.name, call.function.arguments || {});
+          if (!message) return true;
+          review.observe(message, true);
+          this.messages.push({ role: 'tool', name: call.function.name, tool_call_id: call.id, content: message });
+          return false;
+        });
+        if (dispatchCalls.length === 0) continue;
+      } else if (compactModel(this.context)) {
         const knownPaths = collectKnownPaths(
           this.messages,
           this.contextEngine.getTaskState().relevantFiles,
@@ -1640,6 +1703,7 @@ export class AgentLoop {
       });
 
       for (const res of batchOutcome.results) {
+        review?.observe(res.output, res.isError);
         this.smallModelHistory.push({
           name: res.toolName,
           args: (res.arguments || {}) as Record<string, unknown>,
@@ -1676,13 +1740,21 @@ export class AgentLoop {
       this.messages.push({ role: 'assistant', content: stopReport });
     }
   } finally {
+    if (review && !reviewCompleted) {
+      const reason = taskAbortController.signal.aborted ? 'the task reached its time limit'
+        : effectiveSignal.aborted ? 'the task was cancelled' : reviewFailure;
+      const partial = review.report(reason);
+      this.renderer.printAssistantMessage(partial);
+      this.messages.push({ role: 'assistant', content: partial });
+    }
     this.currentWatchdog = undefined;
     if (taskTimeoutTimer) clearTimeout(taskTimeoutTimer);
     if (this.journal.getSnapshot().taskState === 'running') {
-      const isInterrupted = effectiveSignal?.aborted || (stepCount >= safetyCeiling && !endedWithFinalAssistantText);
+      const isInterrupted = effectiveSignal?.aborted || (review && !reviewCompleted) ||
+        (stepCount >= safetyCeiling && !endedWithFinalAssistantText);
       if (isInterrupted) {
         await this.journal.recordEvent('task_interrupted', {
-          reason: effectiveSignal?.aborted ? 'Aborted by signal' : 'Safety ceiling reached',
+          reason: effectiveSignal?.aborted ? 'Aborted by signal' : review ? reviewFailure : 'Safety ceiling reached',
           lastSequence: this.journal.getSnapshot().lastSeq,
           interruptedToolCalls: []
         }).catch(() => {});

@@ -60,7 +60,7 @@ export function inferTaskMode(request: string): AgentTaskMode {
   const wantsWebResearch = /\b(search the web|look up|latest (?:version|release|docs?)|documentation online|current events?|weather|news|web search|compare .* libraries|fetch url|https?:\/\/)\b/i.test(text);
   const wantsPlan = /\b(make a plan|write a plan|create a plan|propose a plan|plan out|plan the|step[- ]by[- ]step plan|design doc|roadmap|just plan)\b/i.test(text);
   const forbidsEdit = /\b(without editing|do not edit|don't edit|no edits?)\b/i.test(text);
-  const wantsReview = /\b(review|code review|audit|critique|find bugs?|spot issues?|check for vulnerabilities|security audit|pr review|inspect diff)\b/i.test(text);
+  const wantsReview = /\b(review|code review|audit|critique|find bugs?|look for (?:issues|bugs)|spot issues?|check for vulnerabilities|security audit|pr review|inspect diff)\b/i.test(text);
   const wantsRefactor = /\b(refactor|clean up|restructure|reorganize|extract (?:function|helper|module|component)|simplify|modularize|rename .* across|deduplicate)\b/i.test(text);
   const wantsTest = /\b(run|write|add|fix|update|create|verify)\s+(?:the\s+|all\s+)?(?:unit\s+|integration\s+|e2e\s+)?tests?\b|\b(pytest|vitest|jest|mocha|typecheck|tsc --noemit|test suite)\b/i.test(text);
   const wantsDebug = /\b(debug|diagnose|troubleshoot|trace|stack ?trace|crash|exception|error\s+ts\d+|typeerror|syntaxerror|referenceerror|failing|broken|bug|why is .* failing|fix)\b/i.test(text);
@@ -68,6 +68,7 @@ export function inferTaskMode(request: string): AgentTaskMode {
   const wantsAsk = /\b(explain|what does|what is|how does|how do|where is|tell me|summarize|describe|list|show me|walk me through|understand)\b/i.test(text) || text.endsWith('?');
 
   if (wantsPlan) return 'plan';
+  if (/\blook for (?:issues|bugs)\b/i.test(text) && !/\b(?:and|then)\s+(?:fix|edit|change|implement)\b/i.test(text)) return 'review';
   if (forbidsEdit) {
     if (wantsReview) return 'review';
     if (wantsWebResearch) return 'research';

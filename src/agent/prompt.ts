@@ -126,10 +126,10 @@ export async function buildSystemPrompt(
 You have direct access to tools that can inspect the filesystem, read files, edit files surgically, write files, search code, execute shell commands, and ACCESS THE LIVE INTERNET via 'search_web' (live web search) and 'fetch_web' (webpage scraper and documentation reader).
 
 Host Environment:
-- Operating System: ${isWindows ? 'Windows (cmd.exe / PowerShell)' : process.platform}
+- Operating System: ${isWindows ? 'Windows PowerShell' : process.platform}
 - Workspace Root: ${cwd}
 - Mode: ${isCloud ? 'Cloud Frontier (Deep reasoning & expanded context)' : 'Local Quantized (Fast surgical editing)'}
-${isWindows ? `- Windows Shell Notice: Do NOT use Linux/Unix CLI utilities like 'wc', 'cat', 'grep', 'ls -la', 'touch', or 'rm -rf' in 'run_command'. Use your built-in tools instead: 'view_file' (shows file content and total lines), 'search_code' (text/regex search), and 'list_dir' (directory listing).` : ''}
+${isWindows ? `- Windows Shell Notice: Set shell to powershell for Windows PowerShell syntax in run_command. Do NOT use Linux/Unix CLI utilities like 'wc', 'cat', 'grep', 'ls -la', 'touch', or 'rm -rf' in 'run_command'. Use your built-in tools instead: 'view_file' (shows file content and total lines), 'search_code' (text/regex search), and 'list_dir' (directory listing).` : ''}
 ${modeNote}${customRules}${memoryBlock}
 ${repoMap ? `\n${repoMap}\n` : ''}
 Your core principles:

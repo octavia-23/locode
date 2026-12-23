@@ -17,6 +17,12 @@ export type PerfMemoryEstimate = {
   totalMb?: number
   availableMb?: number
   recommendedGpuLayers?: number
+  isMoe?: boolean
+  estimatedAttentionMb?: number
+  estimatedExpertMb?: number
+  recommendedCpuMoeLayers?: number
+  strategy?: 'full-gpu' | 'moe-hybrid' | 'partial-gpu' | 'cpu-only'
+  explanation?: string
   risk: 'comfortable' | 'tight' | 'high' | 'oom'
   warnings?: string[]
 }
@@ -98,6 +104,18 @@ const RISK_LABELS: Record<PerfMemoryEstimate['risk'], string> = {
   tight: 'Tight fit',
   high: 'High pressure',
   oom: 'Likely OOM',
+}
+
+function strategyLabel(est: PerfMemoryEstimate): string | undefined {
+  if (!est.strategy) return undefined
+  if (est.strategy === 'moe-hybrid') {
+    return est.recommendedCpuMoeLayers && est.recommendedCpuMoeLayers > 0
+      ? `MoE hybrid (${est.recommendedCpuMoeLayers} expert layers in RAM)`
+      : 'MoE hybrid'
+  }
+  if (est.strategy === 'full-gpu') return 'Full GPU'
+  if (est.strategy === 'partial-gpu') return 'Partial GPU'
+  return 'CPU only'
 }
 
 function fmtMb(mb?: number) {
@@ -398,7 +416,10 @@ export default function PerfDashboard({
       {memoryEstimate && (
         <section className="perfCard">
           <div className="perfSectionHead">
-            <span>Pre-load memory estimate</span>
+            <span>
+              Pre-load memory estimate
+              {strategyLabel(memoryEstimate) ? ` · ${strategyLabel(memoryEstimate)}` : ''}
+            </span>
             <em className={'perfRisk ' + memoryEstimate.risk}>
               {RISK_LABELS[memoryEstimate.risk]}
             </em>
@@ -435,12 +456,25 @@ export default function PerfDashboard({
                 OS headroom {fmtMb(memoryEstimate.osHeadroomMb)}
               </span>
             ) : null}
+            {memoryEstimate.isMoe &&
+              (memoryEstimate.estimatedAttentionMb !== undefined ||
+                memoryEstimate.estimatedExpertMb !== undefined) && (
+                <span>
+                  Attention {fmtMb(memoryEstimate.estimatedAttentionMb)} · Experts{' '}
+                  {fmtMb(memoryEstimate.estimatedExpertMb)}
+                </span>
+              )}
             {memoryEstimate.recommendedGpuLayers !== undefined && (
               <span className="perfGpuRec">
                 Recommended GPU layers: <b>{memoryEstimate.recommendedGpuLayers}</b>
               </span>
             )}
           </div>
+          {memoryEstimate.explanation && (
+            <div className="perfRunModel" style={{ marginTop: 6 }}>
+              {memoryEstimate.explanation}
+            </div>
+          )}
           {memoryEstimate.warnings && memoryEstimate.warnings.length > 0 && (
             <div className="perfWarnings">
               {memoryEstimate.warnings.map((w, i) => (

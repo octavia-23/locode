@@ -1,6 +1,8 @@
 # Locode
 
-Locode is a local-first AI coding agent available as both a **Windows desktop app** (Tauri + Rust + bundled Vulkan `llama.cpp`) and a **terminal CLI**. It runs quantized `.gguf` models directly on your machine or connects to frontier cloud APIs, with multi-strategy file editing, approval gates, pre-edit rollback snapshots, automated verification, and live hardware telemetry.
+Locode is a local-first AI coding agent built to get the **best possible performance and reliability out of any open-weight model** — from compact 1B models to large 24B–35B+ and MoE models — **with smaller hardware requirements**. Available as both a **Windows desktop app** (Tauri + Rust + bundled Vulkan `llama.cpp`) and a **terminal CLI**, it pairs smart GPU/RAM offloading, KV cache tuning, tight context budgeting, and local-first privacy with multi-strategy file editing, approval gates, pre-edit rollback snapshots, automated verification, and live hardware telemetry (plus optional cloud APIs).
+
+See **[ROADMAP.md](ROADMAP.md)** for what has shipped, what is in progress, and what is planned next.
 
 [![Release](https://img.shields.io/github/v/release/octavia-23/locode?color=ed6231&label=Desktop)](https://github.com/octavia-23/locode/releases/tag/v0.2.1)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.0+-blue.svg)](https://www.typescriptlang.org/)
@@ -250,6 +252,7 @@ See **[docs/PRIVACY.md](docs/PRIVACY.md)** for the complete privacy and security
 
 ## Documentation
 
+- **[ROADMAP.md](ROADMAP.md)** — Mission, shipped features, active work in progress, Windows beta milestones, and future exploration.
 - **[docs/HARDWARE_GUIDE.md](docs/HARDWARE_GUIDE.md)** — Hardware fit tiers, optimization modes, memory estimation & OS headroom, recovery ladder, GGUF verification, and local model discovery.
 - **[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)** — Fixes for OOM errors, blocked `extraArgs`, invalid/split GGUFs, download resume/checksum failures, Windows PTY issues, orphaned server cleanup, and diagnostic exports.
 - **[docs/PRIVACY.md](docs/PRIVACY.md)** — Offline-only local inference defaults, desktop sandbox boundaries, workspace containment, secret redaction, SSRF protections, and diagnostic redaction rules.

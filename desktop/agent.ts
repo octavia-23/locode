@@ -101,6 +101,23 @@ import {
   summarizeByModel,
 } from './metrics.js'
 import { exportDiagnosticBundle } from './diagnostics.js'
+import {
+  deletePromptTemplate,
+  duplicatePromptTemplate,
+  listPromptTemplates,
+  renderPromptTemplate,
+  savePromptTemplate,
+  togglePinPromptTemplate,
+} from './prompts.js'
+import {
+  EDITABLE_INSTRUCTION_FILES,
+  ProjectMemory,
+  deleteInstructionFile,
+  loadInstructionFiles,
+  saveInstructionFile,
+  type EditableInstructionFile,
+} from '../src/agent/memory.js'
+import { LocalVectorIndex } from '../src/agent/vector-index.js'
 import { TerminalRenderer } from '../src/ui/renderer.js'
 import { AGENT_TASK_MODES, type AgentTaskMode } from '../src/agent/small-model.js'
 import { SUPPORTED_PROVIDERS, getSharedLlamaRuntime } from '../src/providers/factory.js'
@@ -1089,6 +1106,158 @@ async function handleDiagnostics(request: Record<string, any>) {
   })
 }
 
+const vectorIndexes = new Map<string, LocalVectorIndex>()
+
+async function requireWorkspaceDir(raw: unknown): Promise<string> {
+  const cwd = requireString(raw, 'project path')
+  if (!isAbsolute(cwd) || cwd.includes('\0')) throw Error('Open a valid project folder.')
+  const info = await stat(cwd)
+  if (!info.isDirectory()) throw Error('Open a valid project folder.')
+  return resolve(cwd)
+}
+
+function getVectorIndex(cwd: string): LocalVectorIndex {
+  const resolved = resolve(cwd)
+  const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved
+  let index = vectorIndexes.get(key)
+  if (!index) {
+    index = new LocalVectorIndex(resolved)
+    vectorIndexes.set(key, index)
+  }
+  return index
+}
+
+function assertEditableRuleFile(raw: unknown): EditableInstructionFile {
+  if (
+    typeof raw !== 'string' ||
+    !(EDITABLE_INSTRUCTION_FILES as readonly string[]).includes(raw)
+  ) {
+    throw Error(`Instruction file must be one of: ${EDITABLE_INSTRUCTION_FILES.join(', ')}`)
+  }
+  return raw as EditableInstructionFile
+}
+
+async function handlePrompts(request: Record<string, any>) {
+  const op = requireString(request.op, 'prompts operation')
+  switch (op) {
+    case 'list':
+      return listPromptTemplates(dataDir)
+    case 'save':
+      return savePromptTemplate(dataDir, request.template ?? request)
+    case 'delete':
+      return deletePromptTemplate(dataDir, requireString(request.id, 'template ID'))
+    case 'duplicate':
+      return duplicatePromptTemplate(dataDir, requireString(request.id, 'template ID'))
+    case 'pin':
+      return togglePinPromptTemplate(
+        dataDir,
+        requireString(request.id, 'template ID'),
+        typeof request.pinned === 'boolean' ? request.pinned : undefined,
+      )
+    case 'render':
+      return renderPromptTemplate(
+        typeof request.content === 'string' ? request.content : '',
+        request.vars && typeof request.vars === 'object' ? request.vars : {},
+      )
+    default:
+      throw Error(`Unknown prompts operation: ${op}`)
+  }
+}
+
+async function handleMemory(request: Record<string, any>) {
+  const op = requireString(request.op, 'memory operation')
+  const cwd = await requireWorkspaceDir(request.cwd)
+  switch (op) {
+    case 'rules': {
+      const loaded = await loadInstructionFiles(cwd, { includeGlobal: true })
+      const files = loaded.map((f) => ({
+        file: f.filename,
+        path: f.path,
+        source: f.source,
+        scope: f.scope,
+        content: f.content,
+        truncated: f.truncated,
+        chars: f.content.length,
+        estimatedTokens: Math.ceil(f.content.length / 3.5),
+      }))
+      return { files, editable: [...EDITABLE_INSTRUCTION_FILES] }
+    }
+    case 'saveRule': {
+      const filename = assertEditableRuleFile(request.filename ?? request.file)
+      if (typeof request.content !== 'string') throw Error('Rule content must be a string.')
+      if (Buffer.byteLength(request.content, 'utf8') > 256 * 1024) {
+        throw Error('Instruction file exceeds 256 KB limit.')
+      }
+      const savedPath = await saveInstructionFile(cwd, filename, request.content)
+      return { ok: true, filename, path: savedPath }
+    }
+    case 'deleteRule': {
+      const filename = assertEditableRuleFile(request.filename ?? request.file)
+      const deleted = await deleteInstructionFile(cwd, filename)
+      return { ok: true, deleted, filename }
+    }
+    case 'list':
+      return new ProjectMemory(cwd).load()
+    case 'save': {
+      const entry = request.entry && typeof request.entry === 'object' ? request.entry : request
+      return new ProjectMemory(cwd).saveEntry({
+        id: optionalString(entry.id),
+        kind: requireString(entry.kind, 'memory kind') as any,
+        key: requireString(entry.key, 'memory key'),
+        value: requireString(entry.value, 'memory value'),
+        source:
+          entry.source === 'learned' || entry.source === 'auto' || entry.source === 'user'
+            ? entry.source
+            : 'user',
+      })
+    }
+    case 'delete':
+      return new ProjectMemory(cwd).deleteEntry(requireString(request.id, 'memory entry ID'))
+    case 'clear':
+      await new ProjectMemory(cwd).clear(
+        request.keepUserEntries === true ? { keepUserEntries: true } : undefined,
+      )
+      return { ok: true }
+    default:
+      throw Error(`Unknown memory operation: ${op}`)
+  }
+}
+
+async function handleVector(request: Record<string, any>) {
+  const op = requireString(request.op, 'vector operation')
+  const cwd = await requireWorkspaceDir(request.cwd)
+  const index = getVectorIndex(cwd)
+  switch (op) {
+    case 'status':
+      await index.load()
+      return index.getStatus()
+    case 'index':
+      await index.load()
+      return index.indexWorkspace({
+        force: request.force === true || request.options?.force === true,
+      })
+    case 'search':
+      await index.load()
+      return index.search(requireString(request.query, 'search query'), {
+        ...(typeof request.limit === 'number'
+          ? { limit: request.limit }
+          : typeof request.options?.limit === 'number'
+            ? { limit: request.options.limit }
+            : {}),
+        ...(typeof request.pathPrefix === 'string'
+          ? { pathPrefix: request.pathPrefix }
+          : typeof request.options?.pathPrefix === 'string'
+            ? { pathPrefix: request.options.pathPrefix }
+            : {}),
+      })
+    case 'clear':
+      await index.clear()
+      return { ok: true }
+    default:
+      throw Error(`Unknown vector operation: ${op}`)
+  }
+}
+
 async function handleChats(request: Record<string, any>) {
   const op = requireString(request.op, 'chats operation')
   const file = join(dataDir, 'chats.json')
@@ -1190,6 +1359,9 @@ input.on('line', (line) => {
     discovery: handleDiscovery,
     metrics: handleMetrics,
     diagnostics: handleDiagnostics,
+    prompts: handlePrompts,
+    memory: handleMemory,
+    vector: handleVector,
     chats: handleChats,
   }
 

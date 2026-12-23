@@ -36,6 +36,7 @@ export type WorkingConfig = {
   hardwareFingerprint: string
   backend: string
   nGpuLayers: number
+  cpuMoeLayers?: number
   context: number
   cacheTypeK?: KvType
   cacheTypeV?: KvType
@@ -44,6 +45,8 @@ export type WorkingConfig = {
   threads?: number
   flashAttn?: boolean
   flashAttnMode?: FlashAttnMode
+  cacheReuse?: number
+  strategy?: 'full-gpu' | 'moe-hybrid' | 'partial-gpu' | 'cpu-only'
   optimizationMode?: OptimizationMode
   autoKv?: boolean
   verifiedAt: number

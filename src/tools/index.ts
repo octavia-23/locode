@@ -4,8 +4,9 @@ import { listDirTool, searchCodeTool } from './search.js';
 import { runCommandTool } from './terminal.js';
 import { fetchWebTool, searchWebTool } from './web.js';
 import { delegateTaskTool } from './subagent.js';
+import { semanticSearchTool } from './semantic-search.js';
 
-export { delegateTaskTool, multiEditFileTool };
+export { delegateTaskTool, multiEditFileTool, semanticSearchTool };
 
 export const allTools: ToolDefinition[] = [
   viewFileTool,
@@ -15,6 +16,7 @@ export const allTools: ToolDefinition[] = [
   multiEditFileTool,
   listDirTool,
   searchCodeTool,
+  semanticSearchTool,
   runCommandTool,
   fetchWebTool,
   searchWebTool,

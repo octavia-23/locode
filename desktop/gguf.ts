@@ -27,6 +27,11 @@ export type GGUFArchitectureInfo = {
   valueLength?: number
   expertCount?: number
   expertUsedCount?: number
+  expertFeedForwardLength?: number
+  expertSharedCount?: number
+  expertSharedFeedForwardLength?: number
+  leadingDenseBlockCount?: number
+  isMoe?: boolean
   isMmproj: boolean
 }
 
@@ -263,7 +268,7 @@ function shouldCaptureKey(key: string): boolean {
   if (key.startsWith('general.') || key.startsWith('split.') || key.startsWith('clip.')) {
     return true
   }
-  return /\.(block_count|context_length|embedding_length|feed_forward_length|expert_count|expert_used_count|attention\.head_count|attention\.head_count_kv|attention\.key_length|attention\.value_length)$/.test(
+  return /\.(block_count|context_length|embedding_length|feed_forward_length|expert_count|expert_used_count|expert_feed_forward_length|expert_shared_count|expert_shared_feed_forward_length|leading_dense_block_count|attention\.head_count|attention\.head_count_kv|attention\.key_length|attention\.value_length)$/.test(
     key,
   )
 }
@@ -380,6 +385,9 @@ function extractArchitecture(
     prefix ? asPositiveNumber(metadata[`${prefix}${suffix}`]) : undefined
   const hasClipKeys = Object.keys(metadata).some((k) => k.startsWith('clip.'))
   const isMmproj = architecture === 'clip' || hasClipKeys || isMmprojName(filePath)
+  const expertCount = getNum('expert_count')
+  const expertUsedCount = getNum('expert_used_count')
+  const isMoe = Boolean(expertCount && expertCount > 1)
   return {
     architecture,
     name: typeof metadata['general.name'] === 'string' ? metadata['general.name'] : undefined,
@@ -392,8 +400,13 @@ function extractArchitecture(
     attentionHeadCountKv: getNum('attention.head_count_kv'),
     keyLength: getNum('attention.key_length'),
     valueLength: getNum('attention.value_length'),
-    expertCount: getNum('expert_count'),
-    expertUsedCount: getNum('expert_used_count'),
+    expertCount,
+    expertUsedCount,
+    expertFeedForwardLength: getNum('expert_feed_forward_length'),
+    expertSharedCount: getNum('expert_shared_count'),
+    expertSharedFeedForwardLength: getNum('expert_shared_feed_forward_length'),
+    leadingDenseBlockCount: getNum('leading_dense_block_count'),
+    isMoe,
     isMmproj,
   }
 }

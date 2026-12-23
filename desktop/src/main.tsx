@@ -1,5 +1,14 @@
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { chatsApi, route, workspaceApi, type WorkspaceEntry } from './bridge'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  chatsApi,
+  memoryApi,
+  promptsApi,
+  route,
+  workspaceApi,
+  type PromptCategory,
+  type PromptTemplate,
+  type WorkspaceEntry,
+} from './bridge'
 import {
   Benchmark,
   Dock,
@@ -21,6 +30,7 @@ import {
   Archive,
   ArchiveRestore,
   ArrowUp,
+  BookOpen,
   Box,
   Brain,
   Bug,
@@ -61,19 +71,15 @@ import {
 } from 'lucide-react'
 import '@fontsource-variable/inter/index.css'
 import Landscape from './Landscape'
-import {
-  CONTEXT_PRESETS,
-  Library,
-  THINKING_LEVELS,
-  type LibraryData,
-  type LocalState,
-  type ThinkingLevel,
-} from './Library'
-import { Hardware } from './Hardware'
+import type { LibraryData, LocalState, ThinkingLevel } from './Library'
+import type {
+  ProjectMemoryItem,
+  ProjectRuleItem,
+  PromptTemplateItem,
+} from './PromptManager'
 import type { OptimizationModeId } from './PerfDashboard'
 import mark from '../mark.svg'
 import './style.css'
-import { Start } from './Start'
 import { Patch, type PatchData } from './Patch'
 import CommandPalette, { type PaletteCommand } from './CommandPalette'
 import SplitPane, { usePersistedSize } from './SplitPane'
@@ -87,6 +93,28 @@ import {
   type QueuedPrompt,
 } from './ChatEnhancements'
 import './experience.css'
+
+const LazyLibrary = lazy(() => import('./Library').then((m) => ({ default: m.Library })))
+const LazyHardware = lazy(() => import('./Hardware').then((m) => ({ default: m.Hardware })))
+const LazyStart = lazy(() => import('./Start').then((m) => ({ default: m.Start })))
+const LazyPromptManager = lazy(() => import('./PromptManager'))
+
+const CONTEXT_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072] as const
+const THINKING_LEVELS: ReadonlyArray<{
+  id: ThinkingLevel
+  label: string
+  short: string
+  detail: string
+}> = [
+  { id: 'off', label: 'Off', short: 'Off', detail: 'No internal reasoning' },
+  { id: 'on', label: 'On', short: 'On', detail: 'Model reasoning enabled' },
+  { id: 'minimal', label: 'Minimal', short: 'Min', detail: 'Light reasoning' },
+  { id: 'low', label: 'Low', short: 'Low', detail: 'Brief reasoning' },
+  { id: 'medium', label: 'Medium', short: 'Med', detail: 'Balanced reasoning' },
+  { id: 'high', label: 'High', short: 'High', detail: 'Deeper reasoning' },
+  { id: 'xhigh', label: 'Extra High', short: 'XHigh', detail: 'Extended reasoning' },
+  { id: 'max', label: 'Max', short: 'Max', detail: 'Highest reasoning' },
+]
 
 type EngineConfig = {
   serverPath?: string
@@ -814,6 +842,13 @@ function App() {
   const [collapsed, collapse] = useState(false)
   const [modal, setModal] = useState('')
   const [paletteOpen, setPaletteOpen] = useState(false)
+  const [promptManagerOpen, setPromptManagerOpen] = useState(false)
+  const [promptTemplates, setPromptTemplates] = useState<PromptTemplateItem[]>([])
+  const [projectRules, setProjectRules] = useState<ProjectRuleItem[]>([])
+  const [editableRuleFiles, setEditableRuleFiles] = useState<string[]>(['LOCODE.md', 'AGENTS.md'])
+  const [projectMemoryItems, setProjectMemoryItems] = useState<ProjectMemoryItem[]>([])
+  const [promptManagerBusy, setPromptManagerBusy] = useState(false)
+  const [promptManagerError, setPromptManagerError] = useState('')
   const [recentCommandIds, setRecentCommandIds] = useState<string[]>(() =>
     saved<string[]>('recentCommands', []).slice(0, MAX_RECENT_COMMANDS),
   )
@@ -1086,6 +1121,72 @@ function App() {
       chatsHydratedRef.current = true
     }
   }, [])
+
+  const loadPromptManagerData = useCallback(async () => {
+    if (!native) return
+    setPromptManagerBusy(true)
+    setPromptManagerError('')
+    try {
+      const tpls = await promptsApi.list()
+      setPromptTemplates(
+        tpls.map((t: PromptTemplate) => ({
+          id: t.id,
+          title: t.title,
+          category: t.category,
+          content: t.content,
+          description: t.description,
+          pinned: t.pinned,
+          builtin: t.builtIn,
+          updatedAt: t.updatedAt ? new Date(t.updatedAt).toISOString() : undefined,
+        })),
+      )
+      if (cwd) {
+        const [rulesRes, memRes] = await Promise.all([
+          memoryApi.rules(cwd).catch(() => ({ files: [], editable: ['LOCODE.md', 'AGENTS.md'] })),
+          memoryApi.list(cwd).catch(() => null),
+        ])
+        setProjectRules(
+          (rulesRes?.files || []).map((r) => ({
+            file: r.file,
+            path: r.path,
+            content: r.content,
+            chars: r.chars,
+            estimatedTokens: r.estimatedTokens,
+            exists: true,
+          })),
+        )
+        if (Array.isArray(rulesRes?.editable) && rulesRes.editable.length > 0) {
+          setEditableRuleFiles(rulesRes.editable)
+        }
+        const entries = Array.isArray(memRes)
+          ? memRes
+          : Array.isArray(memRes?.entries)
+            ? memRes.entries
+            : []
+        setProjectMemoryItems(
+          entries.map((m: any) => ({
+            id: String(m.id || ''),
+            kind: String(m.kind || 'note'),
+            key: typeof m.key === 'string' ? m.key : undefined,
+            value: String(m.value || ''),
+            source: typeof m.source === 'string' ? m.source : undefined,
+            updatedAt: m.updatedAt ? String(m.updatedAt) : undefined,
+          })),
+        )
+      } else {
+        setProjectRules([])
+        setProjectMemoryItems([])
+      }
+    } catch (e) {
+      setPromptManagerError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setPromptManagerBusy(false)
+    }
+  }, [cwd])
+
+  useEffect(() => {
+    if (promptManagerOpen) void loadPromptManagerData()
+  }, [promptManagerOpen, loadPromptManagerData])
 
   // Cache workspace file list for @file / @folder autocomplete
   useEffect(() => {
@@ -2298,6 +2399,13 @@ function App() {
         description: archivedCount ? `${archivedCount} archived` : undefined,
         run: () => setShowArchived((v) => !v),
       },
+      {
+        id: 'chat.prompts',
+        label: 'Manage prompts, rules & memory',
+        group: 'Chat',
+        keywords: ['template', 'rules', 'locode.md', 'agents.md', 'memory'],
+        run: () => setPromptManagerOpen(true),
+      },
       ...(selectedChat
         ? [
             {
@@ -2717,20 +2825,22 @@ function App() {
     <div className="chatPane">
       {starting ? (
         <div className="startWrap">
-          <Start
-            dark={dark}
-            library={library}
-            local={local}
-            connected={ready}
-            creating={creating}
-            model={managed ? local.name || config.model : config.model}
-            configured={managed ? Boolean(local.path) : Boolean(config.model)}
-            open={chooseProject}
-            models={settings}
-            skip={leaveStart}
-            demo={launchDemo}
-            command={(msg) => command({ ...msg, context: contextPref })}
-          />
+          <Suspense fallback={null}>
+            <LazyStart
+              dark={dark}
+              library={library}
+              local={local}
+              connected={ready}
+              creating={creating}
+              model={managed ? local.name || config.model : config.model}
+              configured={managed ? Boolean(local.path) : Boolean(config.model)}
+              open={chooseProject}
+              models={settings}
+              skip={leaveStart}
+              demo={launchDemo}
+              command={(msg) => command({ ...msg, context: contextPref })}
+            />
+          </Suspense>
         </div>
       ) : (
         <div className={'workspace ' + (selectedChat ? 'conversation' : 'welcome')}>
@@ -3016,6 +3126,14 @@ function App() {
                   </button>
                   <button title="Attach image" disabled={busy} onClick={() => void attachImage()}>
                     <ImagePlus />
+                  </button>
+                  <button
+                    type="button"
+                    title="Prompt templates, project rules & memory"
+                    aria-label="Prompts"
+                    onClick={() => setPromptManagerOpen(true)}
+                  >
+                    <BookOpen />
                   </button>
                   <button
                     disabled={busy}
@@ -3320,6 +3438,182 @@ function App() {
         placeholder="Type a command… (Ctrl+Shift+P)"
       />
 
+      {promptManagerOpen && (
+        <Suspense fallback={null}>
+          <LazyPromptManager
+            open={promptManagerOpen}
+            onClose={() => setPromptManagerOpen(false)}
+            templates={promptTemplates}
+            rules={projectRules}
+            editableRuleFiles={editableRuleFiles}
+            memory={projectMemoryItems}
+            busy={promptManagerBusy}
+            error={promptManagerError}
+            onUseTemplate={(tpl) => {
+              const vars = {
+                file: path || '',
+                selection: '',
+                diff: '',
+                cwd: cwd || '',
+              }
+              void promptsApi
+                .render(tpl.content, vars)
+                .then((rendered) => {
+                  setPromptManagerOpen(false)
+                  insertIntoComposer(rendered)
+                })
+                .catch(() => {
+                  setPromptManagerOpen(false)
+                  insertIntoComposer(tpl.content)
+                })
+            }}
+            onSaveTemplate={async (tpl) => {
+              setPromptManagerBusy(true)
+              setPromptManagerError('')
+              try {
+                await promptsApi.save({
+                  id: tpl.id,
+                  title: tpl.title,
+                  category: tpl.category as PromptCategory,
+                  content: tpl.content,
+                  description: tpl.description,
+                  pinned: tpl.pinned,
+                })
+                await loadPromptManagerData()
+              } catch (e) {
+                setPromptManagerError(e instanceof Error ? e.message : String(e))
+              } finally {
+                setPromptManagerBusy(false)
+              }
+            }}
+            onDeleteTemplate={async (id) => {
+              setPromptManagerBusy(true)
+              setPromptManagerError('')
+              try {
+                await promptsApi.delete(id)
+                await loadPromptManagerData()
+              } catch (e) {
+                setPromptManagerError(e instanceof Error ? e.message : String(e))
+              } finally {
+                setPromptManagerBusy(false)
+              }
+            }}
+            onDuplicateTemplate={async (id) => {
+              setPromptManagerBusy(true)
+              setPromptManagerError('')
+              try {
+                await promptsApi.duplicate(id)
+                await loadPromptManagerData()
+              } catch (e) {
+                setPromptManagerError(e instanceof Error ? e.message : String(e))
+              } finally {
+                setPromptManagerBusy(false)
+              }
+            }}
+            onPinTemplate={async (id, pinned) => {
+              setPromptManagerBusy(true)
+              setPromptManagerError('')
+              try {
+                await promptsApi.pin(id, pinned)
+                await loadPromptManagerData()
+              } catch (e) {
+                setPromptManagerError(e instanceof Error ? e.message : String(e))
+              } finally {
+                setPromptManagerBusy(false)
+              }
+            }}
+            onSaveRule={async (filename, content) => {
+              if (!cwd) {
+                setPromptManagerError('Open a project folder to save project rules.')
+                return
+              }
+              if (filename !== 'LOCODE.md' && filename !== 'AGENTS.md') {
+                setPromptManagerError('Only LOCODE.md and AGENTS.md can be edited.')
+                return
+              }
+              setPromptManagerBusy(true)
+              setPromptManagerError('')
+              try {
+                await memoryApi.saveRule(cwd, filename, content)
+                await loadPromptManagerData()
+              } catch (e) {
+                setPromptManagerError(e instanceof Error ? e.message : String(e))
+              } finally {
+                setPromptManagerBusy(false)
+              }
+            }}
+            onDeleteRule={async (filename) => {
+              if (!cwd) return
+              if (filename !== 'LOCODE.md' && filename !== 'AGENTS.md') return
+              setPromptManagerBusy(true)
+              setPromptManagerError('')
+              try {
+                await memoryApi.deleteRule(cwd, filename)
+                await loadPromptManagerData()
+              } catch (e) {
+                setPromptManagerError(e instanceof Error ? e.message : String(e))
+              } finally {
+                setPromptManagerBusy(false)
+              }
+            }}
+            onSaveMemory={async (entry) => {
+              if (!cwd) {
+                setPromptManagerError('Open a project folder to save memory entries.')
+                return
+              }
+              setPromptManagerBusy(true)
+              setPromptManagerError('')
+              try {
+                const kind =
+                  entry.kind === 'command' ||
+                  entry.kind === 'convention' ||
+                  entry.kind === 'note' ||
+                  entry.kind === 'fact'
+                    ? entry.kind
+                    : 'note'
+                await memoryApi.save(cwd, {
+                  kind,
+                  key: entry.key || entry.value.slice(0, 32),
+                  value: entry.value,
+                  source: 'user',
+                })
+                await loadPromptManagerData()
+              } catch (e) {
+                setPromptManagerError(e instanceof Error ? e.message : String(e))
+              } finally {
+                setPromptManagerBusy(false)
+              }
+            }}
+            onDeleteMemory={async (id) => {
+              if (!cwd) return
+              setPromptManagerBusy(true)
+              setPromptManagerError('')
+              try {
+                await memoryApi.delete(cwd, id)
+                await loadPromptManagerData()
+              } catch (e) {
+                setPromptManagerError(e instanceof Error ? e.message : String(e))
+              } finally {
+                setPromptManagerBusy(false)
+              }
+            }}
+            onClearMemory={async () => {
+              if (!cwd) return
+              setPromptManagerBusy(true)
+              setPromptManagerError('')
+              try {
+                await memoryApi.clear(cwd)
+                await loadPromptManagerData()
+              } catch (e) {
+                setPromptManagerError(e instanceof Error ? e.message : String(e))
+              } finally {
+                setPromptManagerBusy(false)
+              }
+            }}
+          />
+        </Suspense>
+      )}
+
       {modal && (
         <div
           className="overlay"
@@ -3360,26 +3654,30 @@ function App() {
                     }
                   }}
                 />
-                <Hardware
-                  optimizationMode={optimizationMode}
-                  onOptimizationModeChange={(nextMode) => {
-                    optimizationModeRef.current = nextMode
-                    setOptimizationMode(nextMode)
-                  }}
-                />
+                <Suspense fallback={<p className="empty">Loading hardware monitor…</p>}>
+                  <LazyHardware
+                    optimizationMode={optimizationMode}
+                    onOptimizationModeChange={(nextMode) => {
+                      optimizationModeRef.current = nextMode
+                      setOptimizationMode(nextMode)
+                    }}
+                  />
+                </Suspense>
               </>
             )}
             {modal === 'Models' && (
-              <Library
-                library={library}
-                state={local}
-                selected={config.gguf}
-                contextPref={contextPref}
-                onContextChange={changeContext}
-                onMmprojChange={changeMmproj}
-                command={command}
-                providers={providerSettings}
-              />
+              <Suspense fallback={<p className="empty">Loading model library…</p>}>
+                <LazyLibrary
+                  library={library}
+                  state={local}
+                  selected={config.gguf}
+                  contextPref={contextPref}
+                  onContextChange={changeContext}
+                  onMmprojChange={changeMmproj}
+                  command={command}
+                  providers={providerSettings}
+                />
+              </Suspense>
             )}
             {modal === 'Context window' && (
               <>

@@ -36,9 +36,12 @@ import {
   changesApi,
   gitApi,
   terminalApi,
+  vectorApi,
   workspaceApi,
   type ReplaceResult,
   type SearchResult,
+  type VectorChunkHit,
+  type VectorIndexStatus,
   type WorkspaceEntry,
 } from './bridge'
 import { Patch, parseHunks, type PatchData, type PatchHunk } from './Patch'
@@ -528,6 +531,7 @@ export function Explorer({
   const [deletingPath, setDeletingPath] = useState('')
 
   // Global search & replace state
+  const [srchMode, setSrchMode] = useState<'text' | 'semantic'>('text')
   const [srchQuery, setSrchQuery] = useState('')
   const [srchReplace, setSrchReplace] = useState('')
   const [srchCase, setSrchCase] = useState(false)
@@ -535,6 +539,12 @@ export function Explorer({
   const [srchResult, setSrchResult] = useState<SearchResult | null>(null)
   const [srchPreview, setSrchPreview] = useState<ReplaceResult | null>(null)
   const [srchLoading, setSrchLoading] = useState(false)
+
+  // Zero-VRAM hybrid/vector semantic search state
+  const [vecStatus, setVecStatus] = useState<VectorIndexStatus | null>(null)
+  const [vecHits, setVecHits] = useState<VectorChunkHit[]>([])
+  const [vecLoading, setVecLoading] = useState(false)
+  const [vecIndexing, setVecIndexing] = useState(false)
 
   const expanded = controlledExpanded ?? localExpandedByCwd[props.cwd] ?? []
   const pinnedSet = useMemo(() => new Set(pinned), [pinned])
@@ -648,9 +658,84 @@ export function Explorer({
     }
   }
 
+  // Load vector index status when entering Semantic search
+  useEffect(() => {
+    if (mode !== 'search' || srchMode !== 'semantic') return
+    let live = true
+    vectorApi
+      .status(props.cwd)
+      .then((st) => {
+        if (live) setVecStatus(st)
+      })
+      .catch(() => {})
+    return () => {
+      live = false
+    }
+  }, [mode, srchMode, props.cwd])
+
+  // Debounced semantic search
+  useEffect(() => {
+    if (mode !== 'search' || srchMode !== 'semantic') return
+    const q = srchQuery.trim()
+    if (!q) {
+      setVecHits([])
+      return
+    }
+    let live = true
+    const t = setTimeout(() => {
+      setVecLoading(true)
+      setActionError('')
+      vectorApi
+        .search(props.cwd, q, { limit: 20 })
+        .then((hits) => {
+          if (live) setVecHits(Array.isArray(hits) ? hits : [])
+        })
+        .catch((err) => {
+          if (live) setActionError(err instanceof Error ? err.message : String(err))
+        })
+        .finally(() => {
+          if (live) setVecLoading(false)
+        })
+    }, 240)
+    return () => {
+      live = false
+      clearTimeout(t)
+    }
+  }, [mode, srchMode, srchQuery, props.cwd, vecStatus?.updatedAt])
+
+  async function handleVectorIndex(force = false) {
+    if (vecIndexing) return
+    setVecIndexing(true)
+    setActionError('')
+    try {
+      const next = await vectorApi.index(props.cwd, { force })
+      setVecStatus(next)
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setVecIndexing(false)
+    }
+  }
+
+  async function handleVectorClear() {
+    if (vecIndexing) return
+    setVecIndexing(true)
+    setActionError('')
+    try {
+      await vectorApi.clear(props.cwd)
+      setVecHits([])
+      const st = await vectorApi.status(props.cwd).catch(() => null)
+      setVecStatus(st)
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setVecIndexing(false)
+    }
+  }
+
   // Global search effect
   useEffect(() => {
-    if (mode !== 'search') return
+    if (mode !== 'search' || srchMode !== 'text') return
     const q = srchQuery.trim()
     setSrchPreview(null)
     if (!q) {
@@ -682,7 +767,7 @@ export function Explorer({
       live = false
       clearTimeout(t)
     }
-  }, [mode, srchQuery, srchCase, srchRegex, includeIgnored, props.cwd, props.revision])
+  }, [mode, srchMode, srchQuery, srchCase, srchRegex, includeIgnored, props.cwd, props.revision])
 
   async function handlePreviewReplace() {
     const q = srchQuery.trim()
@@ -927,106 +1012,209 @@ export function Explorer({
         </>
       ) : (
         <div className="srchPane">
+          <div className="srchModeRow" role="tablist" aria-label="Search mode">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={srchMode === 'text'}
+              className={srchMode === 'text' ? 'active' : ''}
+              onClick={() => setSrchMode('text')}
+            >
+              Text
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={srchMode === 'semantic'}
+              className={srchMode === 'semantic' ? 'active' : ''}
+              onClick={() => setSrchMode('semantic')}
+            >
+              Semantic
+            </button>
+            {srchMode === 'semantic' && (
+              <span className="vecVramPill" title="Hybrid BM25 + sparse vector search uses zero GPU VRAM">
+                0 MB VRAM
+              </span>
+            )}
+          </div>
+
           <div className="srchInputs">
             <label className="fileSearch">
               <Search />
               <input
                 value={srchQuery}
                 onChange={(e) => setSrchQuery(e.target.value)}
-                placeholder="Search text in files…"
-                aria-label="Search text"
+                placeholder={
+                  srchMode === 'semantic' ? 'Search by concept or symbol…' : 'Search text in files…'
+                }
+                aria-label={srchMode === 'semantic' ? 'Semantic search query' : 'Search text'}
               />
             </label>
-            <label className="fileSearch">
-              <Replace />
-              <input
-                value={srchReplace}
-                onChange={(e) => setSrchReplace(e.target.value)}
-                placeholder="Replace with…"
-                aria-label="Replace text"
-              />
-            </label>
-            <div className="srchOpts">
-              <button
-                type="button"
-                aria-pressed={srchCase}
-                title="Match case"
-                onClick={() => setSrchCase((v) => !v)}
-              >
-                Aa
-              </button>
-              <button
-                type="button"
-                aria-pressed={srchRegex}
-                title="Regular expression"
-                onClick={() => setSrchRegex((v) => !v)}
-              >
-                .*
-              </button>
-              <button
-                type="button"
-                className="srchPreviewBtn"
-                disabled={busyOp || !srchQuery.trim()}
-                onClick={() => void handlePreviewReplace()}
-              >
-                Preview replace
-              </button>
-            </div>
+            {srchMode === 'text' ? (
+              <>
+                <label className="fileSearch">
+                  <Replace />
+                  <input
+                    value={srchReplace}
+                    onChange={(e) => setSrchReplace(e.target.value)}
+                    placeholder="Replace with…"
+                    aria-label="Replace text"
+                  />
+                </label>
+                <div className="srchOpts">
+                  <button
+                    type="button"
+                    aria-pressed={srchCase}
+                    title="Match case"
+                    onClick={() => setSrchCase((v) => !v)}
+                  >
+                    Aa
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={srchRegex}
+                    title="Regular expression"
+                    onClick={() => setSrchRegex((v) => !v)}
+                  >
+                    .*
+                  </button>
+                  <button
+                    type="button"
+                    className="srchPreviewBtn"
+                    disabled={busyOp || !srchQuery.trim()}
+                    onClick={() => void handlePreviewReplace()}
+                  >
+                    Preview replace
+                  </button>
+                </div>
+              </>
+            ) : (
+              <div className="vecStatusBar">
+                <span className="vecCounts">
+                  {vecStatus
+                    ? `${vecStatus.fileCount} files · ${vecStatus.chunkCount} chunks`
+                    : 'Not indexed'}
+                </span>
+                <div className="vecBtns">
+                  <button
+                    type="button"
+                    disabled={vecIndexing}
+                    onClick={() =>
+                      void handleVectorIndex(Boolean(vecStatus && vecStatus.chunkCount > 0))
+                    }
+                  >
+                    {vecIndexing
+                      ? 'Indexing…'
+                      : vecStatus && vecStatus.chunkCount > 0
+                        ? 'Rebuild'
+                        : 'Index'}
+                  </button>
+                  {vecStatus && vecStatus.chunkCount > 0 && (
+                    <button
+                      type="button"
+                      title="Clear search index"
+                      disabled={vecIndexing}
+                      onClick={() => void handleVectorClear()}
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
-          {srchPreview && (
-            <div className="srchConfirm">
-              <span>
-                {srchPreview.totalReplacements} replacement(s) in {srchPreview.files.length} file(s)
-              </span>
-              <div className="srchConfirmBtns">
-                <button type="button" onClick={() => setSrchPreview(null)}>
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="apply"
-                  disabled={busyOp || !srchPreview.totalReplacements}
-                  onClick={() => void handleApplyReplace()}
-                >
-                  Apply
-                </button>
+          {srchMode === 'text' ? (
+            <>
+              {srchPreview && (
+                <div className="srchConfirm">
+                  <span>
+                    {srchPreview.totalReplacements} replacement(s) in {srchPreview.files.length}{' '}
+                    file(s)
+                  </span>
+                  <div className="srchConfirmBtns">
+                    <button type="button" onClick={() => setSrchPreview(null)}>
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="apply"
+                      disabled={busyOp || !srchPreview.totalReplacements}
+                      onClick={() => void handleApplyReplace()}
+                    >
+                      Apply
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="srchResults">
+                {srchLoading && <div className="dockNote">Searching…</div>}
+                {!srchLoading && srchQuery.trim() && srchResult && !srchResult.matches.length && (
+                  <div className="dockNote">No matches found.</div>
+                )}
+                {!srchLoading && !srchQuery.trim() && (
+                  <div className="dockNote">Search across project files (respects .gitignore).</div>
+                )}
+                {groupedMatches.map(([filePath, matches]) => (
+                  <div key={filePath} className="srchGroup">
+                    <div className="srchFileHead" title={filePath}>
+                      <span>{basename(filePath)}</span>
+                      <b>{matches.length}</b>
+                    </div>
+                    {matches.map((m) => (
+                      <button
+                        key={`${m.path}:${m.line}:${m.column}`}
+                        type="button"
+                        className="srchMatch"
+                        title={`${m.path}:${m.line}`}
+                        onClick={() => props.open(m.path)}
+                      >
+                        <span className="srchLineNo">{m.line}</span>
+                        <code>{m.lineText.trim()}</code>
+                      </button>
+                    ))}
+                  </div>
+                ))}
+                {srchResult?.truncated && (
+                  <div className="dockNote">Results truncated · narrow your query.</div>
+                )}
               </div>
+            </>
+          ) : (
+            <div className="srchResults vecResults">
+              {vecLoading && <div className="dockNote">Searching index…</div>}
+              {!vecLoading && !srchQuery.trim() && (
+                <div className="dockNote">
+                  {vecStatus && vecStatus.chunkCount > 0
+                    ? 'Ask for a concept, function, or behavior. Runs locally on CPU with 0 MB VRAM.'
+                    : 'Click Index to build a local hybrid search index (BM25 + sparse trigram vectors, 0 MB VRAM).'}
+                </div>
+              )}
+              {!vecLoading && srchQuery.trim() && !vecHits.length && (
+                <div className="dockNote">No semantic hits found. Try rebuilding the index.</div>
+              )}
+              {vecHits.map((hit) => (
+                <button
+                  key={`${hit.path}:${hit.startLine}-${hit.endLine}`}
+                  type="button"
+                  className="vecHit"
+                  title={`${hit.path} (L${hit.startLine}–L${hit.endLine})`}
+                  onClick={() => props.open(hit.path)}
+                >
+                  <div className="vecHitHead">
+                    <span className="vecHitFile">{basename(hit.path)}</span>
+                    <span className="vecHitRange">
+                      L{hit.startLine}–{hit.endLine}
+                    </span>
+                    <small className="vecHitScore">{hit.score.toFixed(2)}</small>
+                  </div>
+                  {hit.symbol && <span className="vecHitSymbol">{hit.symbol}</span>}
+                  <code className="vecHitSnippet">{hit.snippet.trim()}</code>
+                </button>
+              ))}
             </div>
           )}
-
-          <div className="srchResults">
-            {srchLoading && <div className="dockNote">Searching…</div>}
-            {!srchLoading && srchQuery.trim() && srchResult && !srchResult.matches.length && (
-              <div className="dockNote">No matches found.</div>
-            )}
-            {!srchLoading && !srchQuery.trim() && (
-              <div className="dockNote">Search across project files (respects .gitignore).</div>
-            )}
-            {groupedMatches.map(([filePath, matches]) => (
-              <div key={filePath} className="srchGroup">
-                <div className="srchFileHead" title={filePath}>
-                  <span>{basename(filePath)}</span>
-                  <b>{matches.length}</b>
-                </div>
-                {matches.map((m) => (
-                  <button
-                    key={`${m.path}:${m.line}:${m.column}`}
-                    type="button"
-                    className="srchMatch"
-                    title={`${m.path}:${m.line}`}
-                    onClick={() => props.open(m.path)}
-                  >
-                    <span className="srchLineNo">{m.line}</span>
-                    <code>{m.lineText.trim()}</code>
-                  </button>
-                ))}
-              </div>
-            ))}
-            {srchResult?.truncated && (
-              <div className="dockNote">Results truncated · narrow your query.</div>
-            )}
-          </div>
         </div>
       )}
     </aside>

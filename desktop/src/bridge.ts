@@ -395,3 +395,118 @@ export const diagnosticsApi = {
       ...options,
     }),
 }
+
+export type PromptCategory =
+  | 'Review'
+  | 'Refactor'
+  | 'Debug'
+  | 'Test'
+  | 'Architecture'
+  | 'Explain'
+  | 'Custom'
+
+export type PromptTemplate = {
+  id: string
+  title: string
+  category: PromptCategory
+  description?: string
+  content: string
+  pinned: boolean
+  builtIn: boolean
+  createdAt: number
+  updatedAt: number
+}
+
+export const promptsApi = {
+  list: () => call<PromptTemplate[]>('prompts', { op: 'list' }),
+  save: (template: {
+    id?: string
+    title: string
+    category?: PromptCategory
+    description?: string
+    content: string
+    pinned?: boolean
+  }) => call<PromptTemplate>('prompts', { op: 'save', template }),
+  delete: (id: string) => call<boolean>('prompts', { op: 'delete', id }),
+  duplicate: (id: string) => call<PromptTemplate>('prompts', { op: 'duplicate', id }),
+  pin: (id: string, pinned?: boolean) =>
+    call<PromptTemplate>('prompts', { op: 'pin', id, pinned }),
+  render: (
+    content: string,
+    vars: Partial<Record<'file' | 'selection' | 'diff' | 'cwd', string>>,
+  ) => call<string>('prompts', { op: 'render', content, vars }),
+}
+
+export const memoryApi = {
+  rules: (cwd: string) =>
+    call<{
+      files: {
+        file: string
+        path: string
+        source: string
+        scope: 'global' | 'project'
+        content: string
+        truncated: boolean
+        chars: number
+        estimatedTokens: number
+      }[]
+      editable: string[]
+    }>('memory', { op: 'rules', cwd }),
+  saveRule: (cwd: string, filename: 'LOCODE.md' | 'AGENTS.md', content: string) =>
+    call<{ ok: boolean; filename: string; path: string }>('memory', {
+      op: 'saveRule',
+      cwd,
+      filename,
+      content,
+    }),
+  deleteRule: (cwd: string, filename: 'LOCODE.md' | 'AGENTS.md') =>
+    call<{ ok: boolean; deleted: boolean; filename: string }>('memory', {
+      op: 'deleteRule',
+      cwd,
+      filename,
+    }),
+  list: (cwd: string) => call<any>('memory', { op: 'list', cwd }),
+  save: (
+    cwd: string,
+    entry: {
+      id?: string
+      kind: 'command' | 'convention' | 'note' | 'fact'
+      key: string
+      value: string
+      source?: 'user' | 'learned' | 'auto'
+    },
+  ) => call<any>('memory', { op: 'save', cwd, entry }),
+  delete: (cwd: string, id: string) => call<boolean>('memory', { op: 'delete', cwd, id }),
+  clear: (cwd: string, keepUserEntries = false) =>
+    call<{ ok: boolean }>('memory', { op: 'clear', cwd, keepUserEntries }),
+}
+
+export type VectorChunkHit = {
+  path: string
+  startLine: number
+  endLine: number
+  score: number
+  lexicalScore: number
+  vectorScore: number
+  symbol?: string
+  snippet: string
+}
+
+export type VectorIndexStatus = {
+  cwd: string
+  fileCount: number
+  chunkCount: number
+  indexBytes: number
+  hasEmbeddings: boolean
+  updatedAt: string | null
+  vramUsageMb: 0
+}
+
+export const vectorApi = {
+  status: (cwd: string) => call<VectorIndexStatus>('vector', { op: 'status', cwd }),
+  index: (cwd: string, options?: { force?: boolean }) =>
+    call<VectorIndexStatus>('vector', { op: 'index', cwd, ...options }),
+  search: (cwd: string, query: string, options?: { limit?: number; pathPrefix?: string }) =>
+    call<VectorChunkHit[]>('vector', { op: 'search', cwd, query, ...options }),
+  clear: (cwd: string) => call<{ ok: boolean }>('vector', { op: 'clear', cwd }),
+}

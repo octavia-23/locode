@@ -769,6 +769,7 @@ export type KvAttempt = {
 //   - Spacious GPUs (> 8 GiB free) at >= 64K:    f16 -> q8_0 -> q4_0
 //   - Small contexts (< 16K) or CPU:             default f16 only
 export type MemoryRisk = 'comfortable' | 'tight' | 'high' | 'oom'
+export type OffloadStrategy = 'full-gpu' | 'moe-hybrid' | 'partial-gpu' | 'cpu-only'
 
 export type MemoryEstimateInput = {
   modelSizeBytes: number
@@ -780,6 +781,7 @@ export type MemoryEstimateInput = {
   flashAttn?: boolean
   mmprojSizeBytes?: number
   nGpuLayers?: number // 0 = CPU only, >= totalLayers or undefined = full GPU offload
+  cpuMoeLayers?: number // Number of MoE layers whose routed experts stay in CPU RAM (--n-cpu-moe)
   arch?: Partial<GGUFArchitectureInfo>
   hardware: {
     totalRamMb: number
@@ -808,11 +810,92 @@ export type MemoryEstimate = {
   effectiveLayers: number
   totalLayers: number
   recommendedGpuLayers: number
+  isMoe: boolean
+  estimatedAttentionMb: number
+  estimatedExpertMb: number
+  recommendedCpuMoeLayers: number
+  strategy: OffloadStrategy
+  explanation: string
   fitsGpu: boolean
   fitsRam: boolean
   risk: MemoryRisk
   usedExactMetadata: boolean
   warnings: string[]
+}
+
+export type WeightSplit = {
+  isMoe: boolean
+  estimatedAttentionMb: number
+  estimatedExpertMb: number
+  expertRatio: number
+}
+
+export function estimateWeightSplit(
+  weightsMb: number,
+  arch?: Partial<GGUFArchitectureInfo>,
+): WeightSplit {
+  const safeWeights = Math.max(0, weightsMb)
+  const expertCount = arch?.expertCount ?? 0
+  const isMoe = Boolean(arch?.isMoe || expertCount > 1)
+  if (!isMoe || safeWeights <= 0) {
+    return {
+      isMoe: false,
+      estimatedAttentionMb: Math.round(safeWeights * 10) / 10,
+      estimatedExpertMb: 0,
+      expertRatio: 0,
+    }
+  }
+
+  let expertRatio: number
+  const emb = arch?.embeddingLength
+  const expertFfn = arch?.expertFeedForwardLength ?? arch?.feedForwardLength
+  if (emb && emb > 0 && expertFfn && expertFfn > 0 && expertCount > 1) {
+    const nHead = arch?.attentionHeadCount ?? 32
+    const nHeadKv = arch?.attentionHeadCountKv ?? nHead
+    const defaultHeadDim = Math.max(16, Math.round(emb / nHead))
+    const keyDim = arch?.keyLength ?? defaultHeadDim
+    const valDim = arch?.valueLength ?? keyDim
+    const totalBlocks = Math.max(1, arch?.blockCount ?? 32)
+    const leadingDense = Math.min(totalBlocks - 1, Math.max(0, arch?.leadingDenseBlockCount ?? 0))
+    const moeBlocks = Math.max(1, totalBlocks - leadingDense)
+
+    const attnParamsPerLayer =
+      emb * (nHead * keyDim + nHeadKv * keyDim + nHeadKv * valDim + nHead * keyDim) +
+      2 * emb +
+      emb * expertCount
+    const sharedCount = arch?.expertSharedCount ?? 0
+    const sharedFfn = arch?.expertSharedFeedForwardLength ?? expertFfn
+    const sharedParamsPerLayer = sharedCount > 0 ? sharedCount * 3 * emb * sharedFfn : 0
+    const denseFfnParamsPerLayer =
+      leadingDense > 0 && arch?.feedForwardLength ? 3 * emb * arch.feedForwardLength : 0
+    const routedParamsPerLayer = expertCount * 3 * emb * expertFfn
+
+    // Account for embeddings + output projection roughly comparable to ~4 attention blocks.
+    const embedAndHeadParams = emb * Math.max(32000, emb * 16) * 2
+    const totalAttentionParams =
+      totalBlocks * (attnParamsPerLayer + sharedParamsPerLayer) +
+      leadingDense * denseFfnParamsPerLayer +
+      embedAndHeadParams
+    const totalRoutedParams = moeBlocks * routedParamsPerLayer
+    const rawRatio = totalRoutedParams / Math.max(1, totalAttentionParams + totalRoutedParams)
+    expertRatio = Math.max(0.65, Math.min(0.94, rawRatio))
+  } else {
+    // Empirical fallback from open-weight MoE families when expert_feed_forward_length is absent:
+    // 8x7B (~8 experts) ~ 78% routed FFN; 30B-A3B / 128-expert ~ 84%; 256+ expert ~ 88%.
+    if (expertCount >= 128) expertRatio = 0.85
+    else if (expertCount >= 64) expertRatio = 0.83
+    else if (expertCount >= 16) expertRatio = 0.8
+    else expertRatio = 0.76
+  }
+
+  const estimatedExpertMb = Math.round(safeWeights * expertRatio * 10) / 10
+  const estimatedAttentionMb = Math.round((safeWeights - estimatedExpertMb) * 10) / 10
+  return {
+    isMoe: true,
+    estimatedAttentionMb,
+    estimatedExpertMb,
+    expertRatio: Math.round(expertRatio * 1000) / 1000,
+  }
 }
 
 function estimateFallbackLayersAndKv(weightsMb: number, contextSize: number, kBytes: number, vBytes: number) {
@@ -905,9 +988,32 @@ export function estimateLoadMemory(input: MemoryEstimateInput): MemoryEstimate {
   const requestedLayers = input.nGpuLayers === undefined ? totalLayers : Math.max(0, input.nGpuLayers)
   const effectiveLayers = Math.min(totalLayers, requestedLayers)
   const gpuRatio = totalLayers > 0 ? effectiveLayers / totalLayers : 0
+  const weightSplit = estimateWeightSplit(weightsMb, arch)
+  const { isMoe, estimatedAttentionMb, estimatedExpertMb } = weightSplit
 
-  const gpuWeightsMb = isDedicatedGpu ? Math.round(weightsMb * gpuRatio * 10) / 10 : 0
-  const cpuWeightsMb = Math.round((weightsMb - gpuWeightsMb) * 10) / 10
+  const explicitCpuMoe =
+    isMoe && isDedicatedGpu && effectiveLayers > 0 && input.cpuMoeLayers !== undefined
+      ? Math.max(0, Math.min(effectiveLayers, Math.floor(input.cpuMoeLayers)))
+      : 0
+
+  let gpuWeightsMb: number
+  let cpuWeightsMb: number
+  if (!isDedicatedGpu || effectiveLayers === 0) {
+    gpuWeightsMb = 0
+    cpuWeightsMb = weightsMb
+  } else if (explicitCpuMoe > 0) {
+    // --n-cpu-moe keeps attention, norms, embeddings, routers, and shared FFN on GPU
+    // while spilling `explicitCpuMoe` layers of routed experts to CPU RAM.
+    const expertPerLayer = totalLayers > 0 ? estimatedExpertMb / totalLayers : 0
+    const cpuExpertMb = expertPerLayer * explicitCpuMoe
+    const scaledAttn = estimatedAttentionMb * gpuRatio
+    const scaledExpertGpu = Math.max(0, estimatedExpertMb * gpuRatio - cpuExpertMb)
+    gpuWeightsMb = Math.round((scaledAttn + scaledExpertGpu) * 10) / 10
+    cpuWeightsMb = Math.round((weightsMb - gpuWeightsMb) * 10) / 10
+  } else {
+    gpuWeightsMb = Math.round(weightsMb * gpuRatio * 10) / 10
+    cpuWeightsMb = Math.round((weightsMb - gpuWeightsMb) * 10) / 10
+  }
   const gpuKvMb = isDedicatedGpu && effectiveLayers > 0 ? kvCacheMb * gpuRatio : 0
   const cpuKvMb = kvCacheMb - gpuKvMb
   const gpuMmprojMb = isDedicatedGpu && effectiveLayers > 0 ? mmprojMb : 0
@@ -920,7 +1026,7 @@ export function estimateLoadMemory(input: MemoryEstimateInput): MemoryEstimate {
   const cpuRequiredMb = Math.round((cpuWeightsMb + cpuKvMb + cpuMmprojMb + (gpuRequiredMb === 0 ? computeBufferMb : 192)) * 10) / 10
   const totalRequiredMb = Math.round((weightsMb + mmprojMb + kvCacheMb + computeBufferMb) * 10) / 10
 
-  // Compute safe GPU layer recommendation to avoid OOM while maximizing offload.
+  // Compute safe partial GPU layer recommendation (-ngl) for dense models or non-MoE fallback.
   let recommendedGpuLayers = 0
   if (isDedicatedGpu && totalLayers > 0) {
     const budget = usableVramMb * preset.gpuOffloadBias
@@ -934,21 +1040,95 @@ export function estimateLoadMemory(input: MemoryEstimateInput): MemoryEstimate {
     }
   }
 
+  // Full GPU requirement (used to check whether hybrid MoE spill is needed).
+  const fullGpuRequiredMb = isDedicatedGpu
+    ? Math.round((weightsMb + kvCacheMb + mmprojMb + computeBufferMb) * 10) / 10
+    : 0
+  const fullFitsVram = !isDedicatedGpu || fullGpuRequiredMb <= usableVramMb
+
+  // Solve minimum --n-cpu-moe layers needed to keep attention + KV + compute in GPU VRAM.
+  let recommendedCpuMoeLayers = 0
+  let moeHybridViable = false
+  let moeHybridGpuMb = 0
+  let moeHybridCpuMb = 0
+  if (isMoe && isDedicatedGpu && !fullFitsVram && totalLayers > 0) {
+    const fixedKeepOnGpu = estimatedAttentionMb + kvCacheMb + mmprojMb + computeBufferMb
+    const targetBudget = usableVramMb * preset.gpuOffloadBias
+    const fallbackBudget = usableVramMb
+    const expertPerLayer = estimatedExpertMb / totalLayers
+    const pickLayers = (budget: number): number | undefined => {
+      if (fixedKeepOnGpu > budget) return undefined
+      const maxGpuExpertMb = Math.max(0, budget - fixedKeepOnGpu)
+      const maxGpuExpertLayers = expertPerLayer > 0 ? Math.floor(maxGpuExpertMb / expertPerLayer) : totalLayers
+      return Math.max(1, Math.min(totalLayers, totalLayers - maxGpuExpertLayers))
+    }
+    const chosen = pickLayers(targetBudget) ?? pickLayers(fallbackBudget)
+    if (chosen !== undefined) {
+      const cpuExpertMb = expertPerLayer * chosen
+      const gpuExpertMb = Math.max(0, estimatedExpertMb - cpuExpertMb)
+      moeHybridGpuMb = Math.round((estimatedAttentionMb + gpuExpertMb + kvCacheMb + mmprojMb + computeBufferMb) * 10) / 10
+      moeHybridCpuMb = Math.round((cpuExpertMb + 192) * 10) / 10
+      if (moeHybridGpuMb <= usableVramMb && moeHybridCpuMb <= usableRamMb) {
+        recommendedCpuMoeLayers = chosen
+        moeHybridViable = true
+      } else if (moeHybridGpuMb <= freeVramMb && moeHybridCpuMb <= availableRamMb) {
+        recommendedCpuMoeLayers = chosen
+        moeHybridViable = true
+      }
+    }
+  }
+
   const fitsGpu = !isDedicatedGpu || effectiveLayers === 0 || gpuRequiredMb <= usableVramMb
   const fitsRam = cpuRequiredMb <= usableRamMb
 
+  let strategy: OffloadStrategy
+  if (!isDedicatedGpu || effectiveLayers === 0) {
+    strategy = 'cpu-only'
+  } else if (explicitCpuMoe > 0) {
+    strategy = 'moe-hybrid'
+  } else if (fullFitsVram && effectiveLayers >= totalLayers) {
+    strategy = 'full-gpu'
+  } else if (isMoe && moeHybridViable) {
+    strategy = 'moe-hybrid'
+  } else if (recommendedGpuLayers > 0 && effectiveLayers > 0) {
+    strategy = 'partial-gpu'
+  } else {
+    strategy = 'cpu-only'
+  }
+
   const warnings: string[] = []
   let risk: MemoryRisk = 'comfortable'
-  if (isDedicatedGpu && effectiveLayers > 0 && gpuRequiredMb > freeVramMb) {
+  let explanation = ''
+
+  if (strategy === 'moe-hybrid' && explicitCpuMoe === 0 && moeHybridViable) {
+    // Do NOT alarm users with a scary false OOM when an MoE model fits cleanly via --n-cpu-moe!
+    const gpuUtil = usableVramMb > 0 ? moeHybridGpuMb / usableVramMb : 0
+    const ramUtil = usableRamMb > 0 ? moeHybridCpuMb / usableRamMb : 0
+    const withinHeadroom = moeHybridGpuMb <= usableVramMb && moeHybridCpuMb <= usableRamMb
+    if (!withinHeadroom) {
+      risk = 'high'
+    } else if (Math.max(gpuUtil, ramUtil) >= 0.85) {
+      risk = 'tight'
+    } else {
+      risk = 'comfortable'
+    }
+    const expertsNote = arch?.expertCount ? ` (${arch.expertCount} experts${arch.expertUsedCount ? `, ${arch.expertUsedCount} active` : ''})` : ''
+    explanation = `MoE hybrid fits via --n-cpu-moe ${recommendedCpuMoeLayers}: keeps ~${Math.round(estimatedAttentionMb)} MiB attention/routers + KV cache on GPU (~${Math.round(moeHybridGpuMb)} MiB VRAM) and spills ${recommendedCpuMoeLayers}/${totalLayers} expert layers (~${Math.round(moeHybridCpuMb)} MiB RAM) to system memory${expertsNote}.`
+    warnings.push(
+      `MoE architecture detected${expertsNote}. Recommended: hybrid offload (--n-cpu-moe ${recommendedCpuMoeLayers}) or partial GPU offload (${recommendedGpuLayers}/${totalLayers} layers) if your runtime lacks --n-cpu-moe.`,
+    )
+  } else if (isDedicatedGpu && effectiveLayers > 0 && gpuRequiredMb > freeVramMb) {
     risk = 'oom'
     warnings.push(
       `Estimated GPU memory (${Math.round(gpuRequiredMb)} MiB) exceeds free VRAM (${Math.round(freeVramMb)} MiB).`,
     )
+    explanation = `Full offload needs ~${Math.round(gpuRequiredMb)} MiB VRAM, exceeding ${Math.round(freeVramMb)} MiB free.`
   } else if (cpuRequiredMb > availableRamMb) {
     risk = 'oom'
     warnings.push(
       `Estimated RAM usage (${Math.round(cpuRequiredMb)} MiB) exceeds available system RAM (${Math.round(availableRamMb)} MiB).`,
     )
+    explanation = `Estimated RAM usage (~${Math.round(cpuRequiredMb)} MiB) exceeds ${Math.round(availableRamMb)} MiB available.`
   } else if (!fitsGpu || !fitsRam) {
     risk = 'high'
     if (!fitsGpu) {
@@ -961,6 +1141,7 @@ export function estimateLoadMemory(input: MemoryEstimateInput): MemoryEstimate {
         `Model leaves less than ${ramHeadroomMb} MiB OS RAM headroom (${Math.round(cpuRequiredMb)} MiB needed vs ${Math.round(usableRamMb)} MiB usable).`,
       )
     }
+    explanation = `Memory headroom is below target; partial offload or quantized KV cache is recommended.`
   } else {
     const gpuUtil = isDedicatedGpu && usableVramMb > 0 && effectiveLayers > 0 ? gpuRequiredMb / usableVramMb : 0
     const ramUtil = usableRamMb > 0 ? cpuRequiredMb / usableRamMb : 0
@@ -969,11 +1150,20 @@ export function estimateLoadMemory(input: MemoryEstimateInput): MemoryEstimate {
       risk = 'tight'
       warnings.push('Memory headroom is tight; closing heavy apps or quantizing KV cache will help stability.')
     }
+    if (strategy === 'moe-hybrid' && explicitCpuMoe > 0) {
+      explanation = `MoE hybrid (--n-cpu-moe ${explicitCpuMoe}): ~${Math.round(gpuRequiredMb)} MiB VRAM and ~${Math.round(cpuRequiredMb)} MiB RAM.`
+    } else if (strategy === 'full-gpu') {
+      explanation = `Full GPU offload fits with ~${Math.round(Math.max(0, usableVramMb - gpuRequiredMb))} MiB VRAM headroom above reserved OS buffer.`
+    } else if (strategy === 'partial-gpu') {
+      explanation = `Partial GPU offload (${effectiveLayers}/${totalLayers} layers): ~${Math.round(gpuRequiredMb)} MiB VRAM and ~${Math.round(cpuRequiredMb)} MiB RAM.`
+    } else {
+      explanation = `CPU-only mode: ~${Math.round(cpuRequiredMb)} MiB RAM needed vs ~${Math.round(usableRamMb)} MiB usable.`
+    }
   }
 
-  if (arch?.expertCount && arch.expertCount > 1 && !fitsGpu && isDedicatedGpu) {
+  if (isMoe && !fitsGpu && isDedicatedGpu && !(strategy === 'moe-hybrid' && explicitCpuMoe === 0 && moeHybridViable)) {
     warnings.push(
-      `MoE architecture detected (${arch.expertCount} experts). Partial GPU offload (${recommendedGpuLayers}/${totalLayers} layers) is recommended.`,
+      `MoE architecture detected (${arch?.expertCount} experts). Partial GPU offload (${recommendedGpuLayers}/${totalLayers} layers) is recommended.`,
     )
   }
 
@@ -994,6 +1184,12 @@ export function estimateLoadMemory(input: MemoryEstimateInput): MemoryEstimate {
     effectiveLayers,
     totalLayers,
     recommendedGpuLayers,
+    isMoe,
+    estimatedAttentionMb,
+    estimatedExpertMb,
+    recommendedCpuMoeLayers,
+    strategy,
+    explanation,
     fitsGpu,
     fitsRam,
     risk,

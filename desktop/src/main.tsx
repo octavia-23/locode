@@ -1611,7 +1611,7 @@ function App() {
       return
     }
     const subscription = listen<AgentEvent>('agent', (e) => handle(e.payload))
-    subscription.then(() => send({ type: 'init' })).catch((e) => setNotice(String(e)))
+    subscription.then(() => send({ type: 'init', optimizationMode: optimizationModeRef.current })).catch((e) => setNotice(String(e)))
     return () => {
       void subscription.then((unlisten) => unlisten())
     }
@@ -3744,6 +3744,7 @@ function App() {
                     onOptimizationModeChange={(nextMode) => {
                       optimizationModeRef.current = nextMode
                       setOptimizationMode(nextMode)
+                      void send({ type: 'refreshLibrary', optimizationMode: nextMode }).catch(e=>setNotice(String(e)))
                     }}
                   />
                 </Suspense>

@@ -72,6 +72,7 @@ import {
   deviceLabel,
   estimateModelLoad,
   getHardwareInfo,
+  modelArchitectures,
   inspectModelFile,
   library,
   listOptimizationModes,
@@ -602,6 +603,7 @@ async function benchmark(force = false) {
       await deviceLabel(model.backend),
       task.signal,
       force,
+      {hardwareFingerprint:model.hardwareFingerprint},
     )
     if (!task.signal.aborted) {
       measured = true
@@ -1030,6 +1032,7 @@ async function handleDiscovery(request: Record<string, any>) {
     case 'recommend': {
       const hardware = await resolveDiscoveryHardware(request.hardware)
       return recommendCatalogModels(hardware, {
+        metadata:modelArchitectures,
         ...(typeof request.mode === 'string' ? { mode: request.mode as any } : {}),
         ...(typeof request.limit === 'number' ? { limit: request.limit } : {}),
       })
@@ -1385,7 +1388,7 @@ async function load(request: {
     void benchmark()
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    await library(send).catch(() => {})
+    await library(send,request.engine?.optimizationMode).catch(() => {})
     send('localError', {
       ...activeModel(),
       text: loading.signal.aborted ? 'Cancelled. Partial downloads can be resumed.' : message,
@@ -1451,10 +1454,11 @@ input.on('line', (line) => {
       .then((demo) => send('demoReady', demo))
       .catch((error) => send('demoError', { text: error instanceof Error ? error.message : String(error) }))
   }
-  if (request.type === 'init') {
-    void library(send).catch((error) =>
+  if (request.type === 'init'||request.type==='refreshLibrary') {
+    void library(send,request.optimizationMode).catch((error) =>
       send('localError', { text: error instanceof Error ? error.message : String(error) }),
     )
+    if(request.type==='refreshLibrary')return
     send('ready', {
       providers: [
         ...SUPPORTED_PROVIDERS,

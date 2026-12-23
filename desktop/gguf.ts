@@ -1,3 +1,4 @@
+import { measureTensors, mergeLayouts, type TensorLayout } from './tensors.js'
 import { open, stat } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 
@@ -31,6 +32,8 @@ export type GGUFArchitectureInfo = {
   expertSharedCount?: number
   expertSharedFeedForwardLength?: number
   leadingDenseBlockCount?: number
+  layout?: TensorLayout
+  eagerTable?: boolean
   isMoe?: boolean
   isMmproj: boolean
 }
@@ -418,7 +421,13 @@ export function parseSplitFileName(
   if (!match) return undefined
   const index = Number(match[2])
   const count = Number(match[3])
-  if (!Number.isInteger(index) || !Number.isInteger(count) || count < 2 || index < 1 || index > count) {
+  if (
+    !Number.isInteger(index) ||
+    !Number.isInteger(count) ||
+    count < 2 ||
+    index < 1 ||
+    index > count
+  ) {
     return undefined
   }
   return { prefix: match[1], index, count }
@@ -513,7 +522,11 @@ export async function inspectGGUF(
     }
     const magic = header.toString('ascii', 0, 4)
     const version = header.readUInt32LE(4)
-    if (magic !== GGUF_MAGIC || version < MIN_SUPPORTED_VERSION || version > MAX_TOLERATED_VERSION) {
+    if (
+      magic !== GGUF_MAGIC ||
+      version < MIN_SUPPORTED_VERSION ||
+      version > MAX_TOLERATED_VERSION
+    ) {
       throw new CorruptGGUFError('Invalid or unsupported GGUF header.')
     }
     if (bytesRead < HEADER_MIN_BYTES) {
@@ -548,7 +561,8 @@ export async function inspectGGUF(
     let entriesRead = 0
     let truncated = false
 
-    if (kvCount > 0) {
+    let layout: TensorLayout | undefined
+    if (kvCount > 0 || tensorCount > 0) {
       const reader = new BufferedFileReader(handle, fileStat.size, maxScanBytes)
       reader.pos = HEADER_MIN_BYTES
       const limit = Math.min(kvCount, maxKvEntries)
@@ -569,6 +583,18 @@ export async function inspectGGUF(
           entriesRead++
         }
         if (kvCount > maxKvEntries) truncated = true
+        // Older metadata-only fixtures and unsupported layouts use the conservative estimator.
+        if (!truncated && tensorCount && reader.pos < fileStat.size) {
+          layout = await measureTensors(
+            reader,
+            tensorCount,
+            fileStat.size,
+            Number(metadata['general.alignment'] ?? 32),
+          ).catch((err) => {
+            if (err instanceof ScanLimitError || err instanceof CorruptGGUFError) return undefined
+            throw err
+          })
+        }
       } catch (err) {
         if (err instanceof ScanLimitError) {
           truncated = true
@@ -579,6 +605,29 @@ export async function inspectGGUF(
     }
 
     const split = await resolveSplitInfo(filePath, fileStat.size, metadata, checkShards)
+    if (split && checkShards && layout) {
+      const name = parseSplitFileName(filePath)
+      const parts = [layout]
+      if (name && !split.missingShards.length && split.count <= 128) {
+        for (let i = 1; i <= split.count; i++) {
+          if (i === split.index) continue
+          const other = join(
+            dirname(filePath),
+            name.prefix +
+              '-' +
+              String(i).padStart(5, '0') +
+              '-of-' +
+              String(split.count).padStart(5, '0') +
+              '.gguf',
+          )
+          const part = await inspectGGUF(other, { ...options, checkShards: false })
+          if (!part.arch.layout) break
+          parts.push(part.arch.layout)
+        }
+      }
+      layout = parts.length === split.count ? mergeLayouts(parts) : undefined
+      if (split.totalTensors && layout?.count !== split.totalTensors) layout = undefined
+    }
     return {
       path: filePath,
       fileSize: fileStat.size,
@@ -589,7 +638,7 @@ export async function inspectGGUF(
       metadata,
       metadataEntriesRead: entriesRead,
       metadataTruncated: truncated,
-      arch: extractArchitecture(filePath, metadata),
+      arch: { ...extractArchitecture(filePath, metadata), layout },
       split,
     }
   } finally {
@@ -638,7 +687,9 @@ export async function validateGGUF(
   }
 
   if (info.metadataTruncated) {
-    warnings.push('GGUF metadata scan stopped early due to size limit; memory estimate uses partial metadata.')
+    warnings.push(
+      'GGUF metadata scan stopped early due to size limit; memory estimate uses partial metadata.',
+    )
   }
 
   return {

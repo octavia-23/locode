@@ -1,3 +1,20 @@
+import { evaluateFit, rankQuants, type ArchitectureMap } from './recommendations.js'
+import {
+  hasFlag,
+  DEFAULT_AGENT_CACHE_REUSE,
+  mergeRuntimeExtraArgs,
+  autotuneModelConfig,
+  shouldUseHybridMemoryFlags,
+} from './autotune.js'
+export {
+  DEFAULT_AGENT_CACHE_REUSE,
+  mergeRuntimeExtraArgs,
+  autotuneModelConfig,
+  buildOptimalLaunchPlan,
+  shouldUseHybridMemoryFlags,
+} from './autotune.js'
+import { getSystemMemory } from './sysmem.js'
+import { measureSpeed } from './calibration.js'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { stat } from 'node:fs/promises'
@@ -26,9 +43,6 @@ import {
   isMmprojFile,
   normalizeEngineConfig,
   OPTIMIZATION_MODES,
-  quantFit,
-  recommend,
-  recommendQuant,
   resolveContext,
   resolveFlashAttnCompatibility,
   resolveOptimizationPreset,
@@ -51,13 +65,7 @@ export type ThinkingCaps = {
 }
 
 export type LoadFailureKind =
-  | 'aborted'
-  | 'missing_file'
-  | 'invalid_binary'
-  | 'oom'
-  | 'flash_attn'
-  | 'kv_cache'
-  | 'unknown'
+  'aborted' | 'missing_file' | 'invalid_binary' | 'oom' | 'flash_attn' | 'kv_cache' | 'unknown'
 
 export type ServerCapabilities = {
   binaryPath: string
@@ -72,10 +80,16 @@ export type ServerCapabilities = {
   mmap: boolean
   mlock: boolean
   fit: boolean
+  lazyMode?: boolean
+  loadMode?: boolean
+  noRepack?: boolean
+  cacheRam?: boolean
+  moeCacheFit?: boolean
 }
 
 export type RecoveryAttempt = {
   backend: string
+  serverPath?: string
   nGpuLayers: number
   cpuMoeLayers?: number
   contextSize: number
@@ -86,10 +100,16 @@ export type RecoveryAttempt = {
   threads: number
   flashAttn: boolean
   cacheReuse?: number
+  lazyMode?: 'on' | 'off'
+  loadMode?: 'mmap' | 'auto'
+  noRepack?: boolean
+  cacheRam?: number
+  fitOff?: boolean
   strategy?: OffloadStrategy
   autoKv: boolean
   label: string
   source:
+    | 'autotuned'
     | 'last-good'
     | 'primary'
     | 'moe-hybrid'
@@ -104,6 +124,7 @@ export type OptimalLaunchPlanInput = {
   hardware: {
     totalRamMb: number
     availableRamMb: number
+    commitFreeMb?: number
     totalVramMb: number
     freeVramMb: number
     device?: string
@@ -132,6 +153,11 @@ export type OptimalLaunchPlan = {
   threads: number
   flashAttn: boolean
   cacheReuse?: number
+  lazyMode?: 'on' | 'off'
+  loadMode?: 'mmap' | 'auto'
+  noRepack?: boolean
+  cacheRam?: number
+  fitOff?: boolean
   strategy: OffloadStrategy
   estimate: MemoryEstimate
   extraArgs: string[]
@@ -164,6 +190,7 @@ export type HardwareDevice = {
   name: string
   totalMb: number
   freeMb: number
+  serverPath?: string
 }
 
 export type HardwareInfo = {
@@ -171,8 +198,12 @@ export type HardwareInfo = {
   threads: number
   ram: number
   available: number
+  commitFreeMb?: number
+  commitLimitMb?: number
   gpu: string
   device?: string
+  runtimeBackend?: 'cuda' | 'vulkan' | 'cpu'
+  runtimePath?: string
   devices: HardwareDevice[]
   vram: number
   freeVram: number
@@ -206,9 +237,18 @@ async function probeThinkingCaps(apiBase: string): Promise<ThinkingCaps> {
 }
 
 type Report = (type: string, data?: object) => void
-const server = fileURLToPath(new URL('./llama/llama-server.exe', import.meta.url))
+const server = fileURLToPath(
+  new URL(
+    import.meta.url.endsWith('/local.ts')
+      ? './src-tauri/agent/llama/llama-server.exe'
+      : './llama/llama-server.exe',
+    import.meta.url,
+  ),
+)
 function getDataDir(): string {
-  return process.argv[2] || process.env.LOCODE_DATA_DIR || process.cwd()
+  if (process.env.LOCODE_DATA_DIR) return process.env.LOCODE_DATA_DIR
+  if (process.argv[2] && isAbsolute(process.argv[2])) return process.argv[2]
+  return process.cwd()
 }
 function getModelsDir(): string {
   return join(getDataDir(), 'models')
@@ -239,6 +279,7 @@ let active:
       memoryEstimate?: MemoryEstimate
       hardwareFingerprint?: string
       restoredFromLastGood?: boolean
+      trialSpeed?: { prefill: number; decode: number }
       recoveryAttempts?: number
     }
   | undefined
@@ -270,34 +311,108 @@ export async function clearLastWorkingConfig(path: string): Promise<void> {
 
 let detection: ReturnType<typeof detect> | undefined
 
-async function detect(): Promise<HardwareInfo> {
-  const profile = await HardwareDetector.getProfile()
-  const { stdout, stderr } = await promisify(execFile)(server, ['--list-devices'], {
+export const modelArchitectures: ArchitectureMap = new Map()
+function memorySnapshot(
+  hw: Pick<HardwareInfo, 'ram' | 'available' | 'vram' | 'freeVram' | 'isUnifiedMemory'>,
+) {
+  return {
+    totalRamMb: hw.ram,
+    availableRamMb: hw.available,
+    totalVramMb: hw.vram,
+    freeVramMb: hw.freeVram,
+    isUnifiedMemory: hw.isUnifiedMemory,
+  }
+}
+export type RuntimeBinaries = {
+  cuda?: string
+  vulkan?: string
+}
+
+async function isFile(filePath: string | undefined): Promise<boolean> {
+  if (!filePath) return false
+  return Boolean((await stat(filePath).catch(() => null))?.isFile())
+}
+
+/**
+ * Discovers installed llama-server binaries without hardcoding personal user paths.
+ * Prefers LOCODE_CUDA_SERVER, <dataDir>/runtimes/cuda, and <dataDir>/qwen-bench/cuda for CUDA,
+ * alongside the bundled Vulkan runtime.
+ */
+export async function discoverRuntimeBinaries(
+  dataDir = getDataDir(),
+  bundledServer = server,
+): Promise<RuntimeBinaries> {
+  const exe = process.platform === 'win32' ? 'llama-server.exe' : 'llama-server'
+  const cudaCandidates = [
+    process.env.LOCODE_CUDA_SERVER,
+    join(dataDir, 'runtimes', 'cuda', exe),
+    join(dataDir, 'qwen-bench', 'cuda', exe),
+  ]
+  let cuda: string | undefined
+  for (const candidate of cudaCandidates) {
+    if (await isFile(candidate)) {
+      cuda = candidate
+      break
+    }
+  }
+  const vulkan = (await isFile(bundledServer)) ? bundledServer : undefined
+  return { cuda, vulkan }
+}
+
+async function listDevicesForBinary(binaryPath: string): Promise<HardwareDevice[]> {
+  const { stdout, stderr } = await promisify(execFile)(binaryPath, ['--list-devices'], {
     windowsHide: true,
     timeout: 15000,
   }).catch(() => ({ stdout: '', stderr: '' }))
   const matches = [
-    ...(stdout + '\n' + stderr).matchAll(/(Vulkan\d+): (.+) \((\d+) MiB, (\d+) MiB free\)/g),
+    ...(stdout + '\n' + stderr).matchAll(
+      /((?:CUDA|Vulkan|ROCm|Metal)\d*): (.+) \((\d+) MiB, (\d+) MiB free\)/g,
+    ),
   ]
-  const devices: HardwareDevice[] = matches.map((match) => ({
+  return matches.map((match) => ({
     id: match[1],
     name: match[2].trim(),
     totalMb: Number(match[3]),
     freeMb: Number(match[4]),
+    serverPath: binaryPath,
   }))
-  const gpu =
-    devices.find((d) => d.name === profile.deviceName) ||
-    devices.find((d) => /GeForce|Radeon RX|Arc\(TM\) [AB]\d/i.test(d.name)) ||
-    devices[0]
+}
+
+async function detect(): Promise<HardwareInfo> {
+  const [profile, sysMem, runtimes] = await Promise.all([
+    HardwareDetector.getProfile(),
+    getSystemMemory(),
+    discoverRuntimeBinaries(),
+  ])
+  const [cudaDevices, vulkanDevices] = await Promise.all([
+    runtimes.cuda ? listDevicesForBinary(runtimes.cuda) : Promise.resolve([]),
+    runtimes.vulkan ? listDevicesForBinary(runtimes.vulkan) : Promise.resolve([]),
+  ])
+  const devices: HardwareDevice[] = [...cudaDevices, ...vulkanDevices]
+  const pickBest = (list: HardwareDevice[]) =>
+    list.find((d) => d.name === profile.deviceName) ||
+    list.find((d) => /GeForce|Radeon RX|Arc\(TM\) [AB]\d/i.test(d.name)) ||
+    list[0]
+  // Prefer CUDA automatically when an NVIDIA GPU is detected and the CUDA binary exposes CUDA devices.
+  const gpu = pickBest(cudaDevices) || pickBest(vulkanDevices)
   const vramFree = gpu ? gpu.freeMb : 0
-  const ram = profile.totalRamMb
-  const available = Math.round(freemem() / 1048576)
+  const ram = profile.totalRamMb || sysMem.totalPhysicalMb
+  const available = sysMem.freePhysicalMb || Math.round(freemem() / 1048576)
   const dedicated =
-    !!gpu && (gpu.name === profile.deviceName || /GeForce|Radeon RX|Arc\(TM\) [AB]\d/i.test(gpu.name))
+    !!gpu &&
+    (gpu.id.startsWith('CUDA') ||
+      gpu.name === profile.deviceName ||
+      /GeForce|Radeon RX|Arc\(TM\) [AB]\d/i.test(gpu.name))
   const totalVram = dedicated ? profile.totalVramMb || gpu?.totalMb || 0 : 0
   const freeVram = dedicated ? vramFree : 0
   const isUnifiedMemory = profile.type === 'apple-silicon'
   const threadCount = profile.cpuThreads || cpus().length
+  const runtimeBackend: 'cuda' | 'vulkan' | 'cpu' = gpu?.id.startsWith('CUDA')
+    ? 'cuda'
+    : gpu?.id.startsWith('Vulkan')
+      ? 'vulkan'
+      : 'cpu'
+  const runtimePath = gpu?.serverPath || runtimes.vulkan || runtimes.cuda || server
   const fingerprint = computeHardwareFingerprint({
     cpuModel: profile.cpuModel,
     cpuThreads: threadCount,
@@ -306,24 +421,30 @@ async function detect(): Promise<HardwareInfo> {
   })
   // Fire-and-forget cleanup of stale benchmark/working configs from prior hardware.
   void pruneStaleCalibrations(getDataDir(), fingerprint).catch(() => {})
+  const choice = rankQuants(
+    memorySnapshot({ ram, available, vram: totalVram, freeVram, isUnifiedMemory }),
+    'balanced',
+    modelArchitectures,
+  )[0].best
   return {
     cpu: profile.cpuModel || cpus()[0]?.model || 'CPU',
     threads: threadCount,
     ram,
     available,
+    ...(sysMem.commitFreeMb !== undefined ? { commitFreeMb: sysMem.commitFreeMb } : {}),
+    ...(sysMem.commitLimitMb !== undefined ? { commitLimitMb: sysMem.commitLimitMb } : {}),
     gpu: gpu?.name || 'CPU mode',
     device: gpu?.id,
+    runtimeBackend,
+    runtimePath,
     devices,
     vram: totalVram,
     freeVram,
     isUnifiedMemory,
     fingerprint,
-    ...recommend(ram, available, freeVram),
+    recommended: choice.modelId,
+    context: choice.recommendedContext,
   }
-}
-
-function hasFlag(args: string[], names: string[]): boolean {
-  return args.some((arg) => names.some((name) => arg === name || arg.startsWith(`${name}=`)))
 }
 
 function flagInHelp(helpText: string, flag: string): boolean {
@@ -349,7 +470,12 @@ export function parseServerCapabilities(
     slotPromptSimilarity: flagInHelp(text, '--slot-prompt-similarity'),
     mmap: flagInHelp(text, '--no-mmap') || flagInHelp(text, '--mmap'),
     mlock: flagInHelp(text, '--mlock'),
-    fit: flagInHelp(text, '--fit'),
+    fit: flagInHelp(text, '--fit') || flagInHelp(text, '-fit'),
+    lazyMode: flagInHelp(text, '--lazy-mode') || flagInHelp(text, '-lzm'),
+    loadMode: flagInHelp(text, '--load-mode') || flagInHelp(text, '-lm'),
+    noRepack: flagInHelp(text, '--no-repack') || flagInHelp(text, '-nr'),
+    cacheRam: flagInHelp(text, '--cache-ram') || flagInHelp(text, '-cram'),
+    moeCacheFit: flagInHelp(text, '--moe-cache-fit'),
   }
 }
 
@@ -366,6 +492,11 @@ const DEFAULT_UNPROBED_CAPABILITIES: ServerCapabilities = {
   mmap: false,
   mlock: false,
   fit: false,
+  lazyMode: false,
+  loadMode: false,
+  noRepack: false,
+  cacheRam: false,
+  moeCacheFit: false,
 }
 
 const capabilityCache = new Map<string, ServerCapabilities>()
@@ -402,483 +533,20 @@ export function clearServerCapabilitiesCache(): void {
   capabilityCache.clear()
 }
 
-export const DEFAULT_AGENT_CACHE_REUSE = 256
-
-export function mergeRuntimeExtraArgs(
-  userArgs: string[],
-  attempt: Pick<RecoveryAttempt, 'batchSize' | 'ubatchSize' | 'flashAttn' | 'cpuMoeLayers' | 'cacheReuse'>,
-  flags: {
-    hasExtraBatch: boolean
-    hasExtraUbatch: boolean
-    hasExtraFlashAttn: boolean
-    hasExtraCpuMoe?: boolean
-    hasExtraCacheReuse?: boolean
-  },
-  capabilities?: ServerCapabilities,
-): string[] {
-  const out = [...userArgs]
-  if (!flags.hasExtraBatch) out.push('-b', String(attempt.batchSize))
-  if (!flags.hasExtraUbatch) out.push('-ub', String(attempt.ubatchSize))
-  if (!flags.hasExtraFlashAttn && (capabilities ? capabilities.flashAttn : true)) {
-    out.push('-fa', attempt.flashAttn ? 'on' : 'off')
-  }
-  if (
-    !flags.hasExtraCpuMoe &&
-    attempt.cpuMoeLayers &&
-    attempt.cpuMoeLayers > 0 &&
-    capabilities?.nCpuMoe === true
-  ) {
-    out.push('--n-cpu-moe', String(attempt.cpuMoeLayers))
-  }
-  if (
-    !flags.hasExtraCacheReuse &&
-    attempt.cacheReuse &&
-    attempt.cacheReuse > 0 &&
-    capabilities?.cacheReuse === true
-  ) {
-    out.push('--cache-reuse', String(attempt.cacheReuse))
-  }
-  return out
-}
-
-export function buildOptimalLaunchPlan(input: OptimalLaunchPlanInput): OptimalLaunchPlan {
-  const engine = normalizeEngineConfig(input.engine)
-  const mode: OptimizationMode = engine.optimizationMode ?? 'balanced'
-  const preset = resolveOptimizationPreset(mode)
-  const caps = input.capabilities
-  const hw = input.hardware
-  const backend =
-    input.backend ||
-    (engine.device === 'cpu'
-      ? 'cpu'
-      : engine.device && engine.device !== 'auto'
-        ? engine.device
-        : hw.device || 'cpu')
-  const isCpu = backend === 'cpu'
-  const isDedicated = !isCpu && !hw.isUnifiedMemory && hw.totalVramMb > 0
-  const threads = resolveOptimalThreads(hw.logicalCores, mode, engine.threads)
-  const batchSize = engine.batchSize ?? preset.batchSize
-  const ubatchSize = Math.min(batchSize, engine.ubatchSize ?? preset.ubatchSize)
-  const hasExtraKv = hasFlag(engine.extraArgs, ['--cache-type-k', '-ctk', '--cache-type-v', '-ctv'])
-  const hasExtraCpuMoe = hasFlag(engine.extraArgs, ['--n-cpu-moe'])
-  const hasExtraCacheReuse = hasFlag(engine.extraArgs, ['--cache-reuse'])
-  const hasExtraBatch = hasFlag(engine.extraArgs, ['-b', '--batch-size'])
-  const hasExtraUbatch = hasFlag(engine.extraArgs, ['-ub', '--ubatch-size'])
-  const hasExtraFlashAttn = hasFlag(engine.extraArgs, ['-fa', '--flash-attn'])
-  const hasExplicitKv = Boolean(engine.cacheTypeK || engine.cacheTypeV || hasExtraKv)
-  const hasExplicitLayers = engine.nGpuLayers !== undefined
-  const layersTotal = input.arch?.blockCount && input.arch.blockCount > 0 ? input.arch.blockCount : 32
-
-  const contextSize =
-    input.requestedContext === undefined && isCpu
-      ? Math.min(input.contextSize, preset.cpuContextCap)
-      : input.requestedContext === undefined
-        ? Math.min(input.contextSize, preset.maxAutoContext)
-        : input.contextSize
-
-  const canUseQuantKv = caps ? caps.cacheTypeK && caps.cacheTypeV : true
-  let cacheTypeK = engine.cacheTypeK
-  let cacheTypeV = engine.cacheTypeV
-  if (!hasExplicitKv && canUseQuantKv) {
-    if (preset.preferQuantizedKv && preset.defaultKv) {
-      cacheTypeK = preset.defaultKv
-      cacheTypeV = preset.defaultKv
-    } else if (isDedicated && hw.freeVramMb <= 8192 && contextSize >= 16384) {
-      cacheTypeK = 'q8_0'
-      cacheTypeV = 'q8_0'
-    }
-  }
-
-  const faCompat = resolveFlashAttnCompatibility({
-    backend,
-    cacheTypeK,
-    cacheTypeV,
-    requested: engine.flashAttn ?? preset.flashAttn,
-    arch: input.arch?.architecture,
-  })
-  const flashAttn = caps && !caps.flashAttn ? false : faCompat.enabled
-
-  const initialEst = estimateLoadMemory({
-    modelSizeBytes: input.modelSizeBytes,
-    contextSize,
-    cacheTypeK,
-    cacheTypeV,
-    batchSize,
-    ubatchSize,
-    flashAttn,
-    mmprojSizeBytes: input.mmprojSizeBytes,
-    nGpuLayers: isCpu ? 0 : engine.nGpuLayers,
-    arch: input.arch,
-    hardware: {
-      totalRamMb: hw.totalRamMb,
-      availableRamMb: hw.availableRamMb,
-      totalVramMb: isDedicated ? hw.totalVramMb : 0,
-      freeVramMb: isDedicated ? hw.freeVramMb : 0,
-      isUnifiedMemory: hw.isUnifiedMemory,
-    },
-    optimizationMode: mode,
-  })
-
-  let nGpuLayers = isCpu ? 0 : (engine.nGpuLayers ?? 999)
-  let cpuMoeLayers = 0
-  let effectiveEstimate = initialEst
-  let strategy: OffloadStrategy = initialEst.strategy
-
-  if (isCpu) {
-    nGpuLayers = 0
-    strategy = 'cpu-only'
-  } else if (
-    !hasExplicitLayers &&
-    !hasExtraCpuMoe &&
-    initialEst.strategy === 'moe-hybrid' &&
-    initialEst.recommendedCpuMoeLayers > 0 &&
-    caps?.nCpuMoe === true
-  ) {
-    nGpuLayers = layersTotal
-    cpuMoeLayers = initialEst.recommendedCpuMoeLayers
-    strategy = 'moe-hybrid'
-    effectiveEstimate = estimateLoadMemory({
-      modelSizeBytes: input.modelSizeBytes,
-      contextSize,
-      cacheTypeK,
-      cacheTypeV,
-      batchSize,
-      ubatchSize,
-      flashAttn,
-      mmprojSizeBytes: input.mmprojSizeBytes,
-      nGpuLayers,
-      cpuMoeLayers,
-      arch: input.arch,
-      hardware: {
-        totalRamMb: hw.totalRamMb,
-        availableRamMb: hw.availableRamMb,
-        totalVramMb: isDedicated ? hw.totalVramMb : 0,
-        freeVramMb: isDedicated ? hw.freeVramMb : 0,
-        isUnifiedMemory: hw.isUnifiedMemory,
-      },
-      optimizationMode: mode,
-    })
-  } else if (
-    !hasExplicitLayers &&
-    (initialEst.strategy === 'partial-gpu' ||
-      (initialEst.strategy === 'moe-hybrid' && caps?.nCpuMoe !== true) ||
-      (!initialEst.fitsGpu && initialEst.recommendedGpuLayers > 0 && initialEst.recommendedGpuLayers < layersTotal))
-  ) {
-    nGpuLayers = initialEst.recommendedGpuLayers
-    cpuMoeLayers = 0
-    strategy = nGpuLayers > 0 ? 'partial-gpu' : 'cpu-only'
-    effectiveEstimate = estimateLoadMemory({
-      modelSizeBytes: input.modelSizeBytes,
-      contextSize,
-      cacheTypeK,
-      cacheTypeV,
-      batchSize,
-      ubatchSize,
-      flashAttn,
-      mmprojSizeBytes: input.mmprojSizeBytes,
-      nGpuLayers,
-      arch: input.arch,
-      hardware: {
-        totalRamMb: hw.totalRamMb,
-        availableRamMb: hw.availableRamMb,
-        totalVramMb: isDedicated ? hw.totalVramMb : 0,
-        freeVramMb: isDedicated ? hw.freeVramMb : 0,
-        isUnifiedMemory: hw.isUnifiedMemory,
-      },
-      optimizationMode: mode,
-    })
-  }
-
-  const cacheReuse = caps?.cacheReuse === true && !hasExtraCacheReuse ? DEFAULT_AGENT_CACHE_REUSE : undefined
-  const extraArgs = mergeRuntimeExtraArgs(
-    engine.extraArgs,
-    { batchSize, ubatchSize, flashAttn, cpuMoeLayers, cacheReuse },
-    { hasExtraBatch, hasExtraUbatch, hasExtraFlashAttn, hasExtraCpuMoe, hasExtraCacheReuse },
-    caps,
-  )
-
-  return {
-    backend,
-    nGpuLayers,
-    cpuMoeLayers,
-    contextSize,
-    cacheTypeK,
-    cacheTypeV,
-    batchSize,
-    ubatchSize,
-    threads,
-    flashAttn,
-    cacheReuse,
-    strategy,
-    estimate: effectiveEstimate,
-    extraArgs,
-    explanation: effectiveEstimate.explanation,
-  }
-}
-
-function scoreAutotuneCandidate(plan: OptimalLaunchPlan): number {
-  const strategyScore: Record<OffloadStrategy, number> = {
-    'full-gpu': 100,
-    'moe-hybrid': 78,
-    'partial-gpu': 55,
-    'cpu-only': 20,
-  }
-  const riskScore = {
-    comfortable: 30,
-    tight: 12,
-    high: -10,
-    oom: -80,
-  }
-  const kvScore = (kv?: KvType) =>
-    !kv || kv === 'f16' || kv === 'bf16' ? 6 : kv === 'q8_0' ? 4 : kv === 'q5_1' || kv === 'q5_0' ? 2 : 1
-  const layerBonus =
-    plan.strategy === 'partial-gpu' && plan.estimate.totalLayers > 0
-      ? (plan.nGpuLayers / plan.estimate.totalLayers) * 18
-      : plan.strategy === 'moe-hybrid' && plan.estimate.totalLayers > 0
-        ? ((plan.estimate.totalLayers - plan.cpuMoeLayers) / plan.estimate.totalLayers) * 14
-        : 0
-  const batchBonus = Math.min(10, Math.log2(Math.max(128, plan.batchSize)) - 6)
-  const headroomBonus =
-    plan.backend === 'cpu'
-      ? Math.min(6, Math.max(0, plan.estimate.usableRamMb - plan.estimate.cpuRequiredMb) / 1024)
-      : Math.min(6, Math.max(0, plan.estimate.usableVramMb - plan.estimate.gpuRequiredMb) / 512)
-  return (
-    Math.round(
-      (strategyScore[plan.strategy] +
-        riskScore[plan.estimate.risk] +
-        kvScore(plan.cacheTypeK) +
-        layerBonus +
-        batchBonus +
-        headroomBonus) *
-        10,
-    ) / 10
-  )
-}
-
-export async function autotuneModelConfig(input: AutotuneInput): Promise<AutotuneResult> {
-  const engine = normalizeEngineConfig(input.engine)
-  const mode: OptimizationMode = engine.optimizationMode ?? 'balanced'
-  const preset = resolveOptimizationPreset(mode)
-  const caps = input.capabilities
-  const hw = input.hardware
-  const backend =
-    input.backend ||
-    (engine.device === 'cpu'
-      ? 'cpu'
-      : engine.device && engine.device !== 'auto'
-        ? engine.device
-        : hw.device || 'cpu')
-  const isCpu = backend === 'cpu'
-  const isDedicated = !isCpu && !hw.isUnifiedMemory && hw.totalVramMb > 0
-  const basePlan = buildOptimalLaunchPlan(input)
-  const hasExtraKv = hasFlag(engine.extraArgs, ['--cache-type-k', '-ctk', '--cache-type-v', '-ctv'])
-  const hasExplicitKv = Boolean(engine.cacheTypeK || engine.cacheTypeV || hasExtraKv)
-  const hasExplicitLayers = engine.nGpuLayers !== undefined
-  const hasExtraBatch = hasFlag(engine.extraArgs, ['-b', '--batch-size'])
-  const hasExtraUbatch = hasFlag(engine.extraArgs, ['-ub', '--ubatch-size'])
-  const hasExplicitBatch = engine.batchSize !== undefined || hasExtraBatch
-  const hasExplicitUbatch = engine.ubatchSize !== undefined || hasExtraUbatch
-  const hasExtraCpuMoe = hasFlag(engine.extraArgs, ['--n-cpu-moe'])
-  const hasExtraCacheReuse = hasFlag(engine.extraArgs, ['--cache-reuse'])
-  const hasExtraFlashAttn = hasFlag(engine.extraArgs, ['-fa', '--flash-attn'])
-  const maxCandidates = Math.max(1, input.maxCandidates ?? 8)
-  const layersTotal = input.arch?.blockCount && input.arch.blockCount > 0 ? input.arch.blockCount : 32
-  const threads = resolveOptimalThreads(hw.logicalCores, mode, engine.threads)
-  const canQuantKv = caps ? caps.cacheTypeK && caps.cacheTypeV : true
-  const cacheReuse = caps?.cacheReuse === true && !hasExtraCacheReuse ? DEFAULT_AGENT_CACHE_REUSE : undefined
-
-  const kvChoices: Array<KvType | undefined> = hasExplicitKv
-    ? [engine.cacheTypeK]
-    : canQuantKv
-      ? isCpu
-        ? [preset.preferQuantizedKv ? preset.defaultKv : undefined]
-        : [undefined, 'q8_0', 'q4_0']
-      : [undefined]
-
-  const batchPairs: Array<[number, number]> =
-    hasExplicitBatch || hasExplicitUbatch
-      ? [[basePlan.batchSize, basePlan.ubatchSize]]
-      : isCpu
-        ? [[512, 128], [1024, 256]]
-        : [[preset.batchSize, preset.ubatchSize], [1024, 256], [512, 128]]
-
-  type OffloadChoice = { nGpuLayers: number; cpuMoeLayers: number; strategy: OffloadStrategy }
-  const offloadChoices: OffloadChoice[] = []
-  if (isCpu) {
-    offloadChoices.push({ nGpuLayers: 0, cpuMoeLayers: 0, strategy: 'cpu-only' })
-  } else if (hasExplicitLayers) {
-    offloadChoices.push({ nGpuLayers: engine.nGpuLayers!, cpuMoeLayers: 0, strategy: basePlan.strategy })
-  } else {
-    offloadChoices.push({
-      nGpuLayers: basePlan.nGpuLayers,
-      cpuMoeLayers: basePlan.cpuMoeLayers,
-      strategy: basePlan.strategy,
-    })
-    if (
-      basePlan.estimate.isMoe &&
-      caps?.nCpuMoe === true &&
-      !hasExtraCpuMoe &&
-      basePlan.estimate.recommendedCpuMoeLayers > 0
-    ) {
-      const baseCpuMoe = basePlan.estimate.recommendedCpuMoeLayers
-      for (const delta of [-4, 4, 8]) {
-        const next = Math.max(1, Math.min(layersTotal, baseCpuMoe + delta))
-        if (next !== baseCpuMoe) {
-          offloadChoices.push({ nGpuLayers: layersTotal, cpuMoeLayers: next, strategy: 'moe-hybrid' })
-        }
-      }
-      if (baseCpuMoe !== layersTotal) {
-        offloadChoices.push({ nGpuLayers: layersTotal, cpuMoeLayers: layersTotal, strategy: 'moe-hybrid' })
-      }
-    }
-    const partial = basePlan.estimate.recommendedGpuLayers
-    if (partial > 0 && partial < layersTotal) {
-      offloadChoices.push({ nGpuLayers: partial, cpuMoeLayers: 0, strategy: 'partial-gpu' })
-      const half = Math.max(1, Math.floor(partial / 2))
-      if (half !== partial) {
-        offloadChoices.push({ nGpuLayers: half, cpuMoeLayers: 0, strategy: 'partial-gpu' })
-      }
-    }
-  }
-
-  const seen = new Set<string>()
-  const allCandidates: AutotuneCandidate[] = []
-
-  for (const offload of offloadChoices) {
-    for (const kv of kvChoices) {
-      const kvK = hasExplicitKv ? engine.cacheTypeK : kv
-      const kvV = hasExplicitKv ? engine.cacheTypeV : kv
-      const faCompat = resolveFlashAttnCompatibility({
-        backend,
-        cacheTypeK: kvK,
-        cacheTypeV: kvV,
-        requested: engine.flashAttn ?? preset.flashAttn,
-        arch: input.arch?.architecture,
-      })
-      const flashAttn = caps && !caps.flashAttn ? false : faCompat.enabled
-      for (const [batchSize, ubatchRaw] of batchPairs) {
-        const ubatchSize = Math.min(batchSize, ubatchRaw)
-        const id = [
-          backend,
-          offload.nGpuLayers,
-          offload.cpuMoeLayers,
-          basePlan.contextSize,
-          kvK ?? 'f16',
-          kvV ?? 'f16',
-          batchSize,
-          ubatchSize,
-          flashAttn ? 'fa1' : 'fa0',
-        ].join('|')
-        if (seen.has(id)) continue
-        seen.add(id)
-        const estimate = estimateLoadMemory({
-          modelSizeBytes: input.modelSizeBytes,
-          contextSize: basePlan.contextSize,
-          cacheTypeK: kvK,
-          cacheTypeV: kvV,
-          batchSize,
-          ubatchSize,
-          flashAttn,
-          mmprojSizeBytes: input.mmprojSizeBytes,
-          nGpuLayers: offload.nGpuLayers,
-          cpuMoeLayers: offload.cpuMoeLayers > 0 ? offload.cpuMoeLayers : undefined,
-          arch: input.arch,
-          hardware: {
-            totalRamMb: hw.totalRamMb,
-            availableRamMb: hw.availableRamMb,
-            totalVramMb: isDedicated ? hw.totalVramMb : 0,
-            freeVramMb: isDedicated ? hw.freeVramMb : 0,
-            isUnifiedMemory: hw.isUnifiedMemory,
-          },
-          optimizationMode: mode,
-        })
-        const extraArgs = mergeRuntimeExtraArgs(
-          engine.extraArgs,
-          { batchSize, ubatchSize, flashAttn, cpuMoeLayers: offload.cpuMoeLayers, cacheReuse },
-          { hasExtraBatch, hasExtraUbatch, hasExtraFlashAttn, hasExtraCpuMoe, hasExtraCacheReuse },
-          caps,
-        )
-        const plan: OptimalLaunchPlan = {
-          backend,
-          nGpuLayers: offload.nGpuLayers,
-          cpuMoeLayers: offload.cpuMoeLayers,
-          contextSize: basePlan.contextSize,
-          cacheTypeK: kvK,
-          cacheTypeV: kvV,
-          batchSize,
-          ubatchSize,
-          threads,
-          flashAttn,
-          cacheReuse,
-          strategy: offload.strategy,
-          estimate,
-          extraArgs,
-          explanation: estimate.explanation,
-        }
-        const label =
-          offload.strategy === 'moe-hybrid'
-            ? `${backend} MoE hybrid (cpu-moe=${offload.cpuMoeLayers}, ${kvK ?? 'f16'}, b${batchSize})`
-            : offload.strategy === 'partial-gpu'
-              ? `${backend} partial (${offload.nGpuLayers}/${layersTotal} layers, ${kvK ?? 'f16'}, b${batchSize})`
-              : `${backend} (${offload.strategy}, ${kvK ?? 'f16'}, b${batchSize})`
-        allCandidates.push({
-          ...plan,
-          id,
-          label,
-          heuristicScore: scoreAutotuneCandidate(plan),
-        })
-      }
-    }
-  }
-
-  const safe = allCandidates.filter((c) => c.estimate.risk !== 'oom')
-  const pool = safe.length > 0 ? safe : allCandidates
-  pool.sort((a, b) => b.heuristicScore - a.heuristicScore)
-  const candidates = pool.slice(0, maxCandidates)
-
-  let benchmarked = 0
-  if (input.benchmark) {
-    const limit = Math.min(candidates.length, Math.max(1, input.maxBenchmarks ?? 3))
-    for (let i = 0; i < limit; i++) {
-      const c = candidates[i]
-      const timing = await input.benchmark(c)
-      c.measuredPrefill = timing.prefill
-      c.measuredDecode = timing.decode
-      c.measuredScore = Math.round((timing.decode * 10 + timing.prefill * 0.15) * 10) / 10
-      benchmarked++
-    }
-    candidates.sort((a, b) => {
-      if (a.measuredScore !== undefined && b.measuredScore !== undefined) {
-        return b.measuredScore - a.measuredScore
-      }
-      if (a.measuredScore !== undefined) return -1
-      if (b.measuredScore !== undefined) return 1
-      return b.heuristicScore - a.heuristicScore
-    })
-  }
-
-  return {
-    best: candidates[0] ?? {
-      ...basePlan,
-      id: 'default',
-      label: `${basePlan.backend} (${basePlan.strategy})`,
-      heuristicScore: scoreAutotuneCandidate(basePlan),
-    },
-    candidates,
-    benchmarked,
-  }
-}
-
 export function classifyLoadError(error: unknown, signal?: AbortSignal): LoadFailureKind {
   if (signal?.aborted) return 'aborted'
   const msg = (error instanceof Error ? error.message : String(error)).toLowerCase()
   if (msg.includes('aborted') || msg.includes('cancelled')) return 'aborted'
   if (msg.includes('not found') && msg.includes('model')) return 'missing_file'
   if (msg.includes('enoent') || msg.includes('could not be found')) return 'invalid_binary'
-  if (msg.includes('invalid or unsupported gguf') || msg.includes('corrupt gguf')) return 'invalid_binary'
+  if (msg.includes('invalid or unsupported gguf') || msg.includes('corrupt gguf'))
+    return 'invalid_binary'
   if (
     msg.includes('flash') &&
-    (msg.includes('unsupported') || msg.includes('not supported') || msg.includes('invalid') || msg.includes('error'))
+    (msg.includes('unsupported') ||
+      msg.includes('not supported') ||
+      msg.includes('invalid') ||
+      msg.includes('error'))
   ) {
     return 'flash_attn'
   }
@@ -890,7 +558,7 @@ export function classifyLoadError(error: unknown, signal?: AbortSignal): LoadFai
     msg.includes('vk_error_out_of_device_memory') ||
     msg.includes('erroroutofdevicememory') ||
     msg.includes('insufficient memory') ||
-    msg.includes('alloc') && msg.includes('buffer') ||
+    (msg.includes('alloc') && msg.includes('buffer')) ||
     msg.includes('oom') ||
     msg.includes('bad_alloc')
   ) {
@@ -910,6 +578,7 @@ export type BuildRecoveryLadderInput = {
   detectedTotalVram: number
   totalRamMb: number
   availableRamMb: number
+  commitFreeMb?: number
   isUnifiedMemory?: boolean
   logicalCores: number
   targetContext: number
@@ -947,15 +616,22 @@ export function buildRecoveryLadder(input: BuildRecoveryLadderInput): RecoveryAt
   const threads = resolveOptimalThreads(input.logicalCores, mode, engine.threads)
   const baseBatch = engine.batchSize ?? preset.batchSize
   const baseUbatch = Math.min(baseBatch, engine.ubatchSize ?? preset.ubatchSize)
-  const hasExtraKvFlag = hasFlag(engine.extraArgs, ['--cache-type-k', '-ctk', '--cache-type-v', '-ctv'])
+  const hasExtraKvFlag = hasFlag(engine.extraArgs, [
+    '--cache-type-k',
+    '-ctk',
+    '--cache-type-v',
+    '-ctv',
+  ])
   const hasExtraCpuMoe = hasFlag(engine.extraArgs, ['--n-cpu-moe'])
   const hasExtraCacheReuse = hasFlag(engine.extraArgs, ['--cache-reuse'])
   const hasExplicitKv = Boolean(engine.cacheTypeK || engine.cacheTypeV || hasExtraKvFlag)
   const hasExplicitLayers = engine.nGpuLayers !== undefined
   const requestedFa: FlashAttnMode = engine.flashAttn ?? preset.flashAttn
-  const layersTotal = input.arch?.blockCount && input.arch.blockCount > 0 ? input.arch.blockCount : 32
+  const layersTotal =
+    input.arch?.blockCount && input.arch.blockCount > 0 ? input.arch.blockCount : 32
   const caps = input.capabilities
-  const cacheReuse = caps?.cacheReuse === true && !hasExtraCacheReuse ? DEFAULT_AGENT_CACHE_REUSE : undefined
+  const cacheReuse =
+    caps?.cacheReuse === true && !hasExtraCacheReuse ? DEFAULT_AGENT_CACHE_REUSE : undefined
 
   const attempts: RecoveryAttempt[] = []
   const seen = new Set<string>()
@@ -964,17 +640,20 @@ export function buildRecoveryLadder(input: BuildRecoveryLadderInput): RecoveryAt
     const dev = input.detectedDevices.find((d) => d.id === candidate.backend)
     const isCpu = candidate.backend === 'cpu'
     const isDedicated =
-      !isCpu && (candidate.backend === input.detectedDevice ? input.detectedTotalVram > 0 : Boolean(dev && isDedicatedName(dev.name)))
+      !isCpu &&
+      (candidate.backend === input.detectedDevice
+        ? input.detectedTotalVram > 0
+        : Boolean(dev && isDedicatedName(dev.name)))
     const freeVramMb = isCpu
       ? 0
       : candidate.backend === input.detectedDevice
         ? input.detectedFreeVram
-        : dev?.freeMb ?? 0
+        : (dev?.freeMb ?? 0)
     const totalVramMb = isCpu
       ? 0
       : candidate.backend === input.detectedDevice
         ? input.detectedTotalVram
-        : dev?.totalMb ?? freeVramMb
+        : (dev?.totalMb ?? freeVramMb)
     const effectiveFa = caps && !caps.flashAttn ? false : candidate.flashAttn
     const effectiveCpuMoe = caps?.nCpuMoe === true ? candidate.cpuMoeLayers : undefined
     const estimate = estimateLoadMemory({
@@ -992,17 +671,46 @@ export function buildRecoveryLadder(input: BuildRecoveryLadderInput): RecoveryAt
       hardware: {
         totalRamMb: input.totalRamMb,
         availableRamMb: input.availableRamMb,
+        commitFreeMb: input.commitFreeMb,
         totalVramMb: isDedicated ? totalVramMb : 0,
         freeVramMb: isDedicated ? freeVramMb : 0,
         isUnifiedMemory: input.isUnifiedMemory,
       },
       optimizationMode: mode,
     })
+    const useHybridFlags = shouldUseHybridMemoryFlags({
+      streamedTableMb: estimate.streamedTableMb,
+      strategy: candidate.strategy ?? estimate.strategy,
+      risk: estimate.risk,
+      weightsMb: estimate.weightsMb,
+      usableVramMb: estimate.usableVramMb,
+      isDedicated,
+    })
+    const lazyMode =
+      candidate.lazyMode ??
+      (useHybridFlags && estimate.streamedTableMb > 0 && caps?.lazyMode === true ? 'on' : undefined)
+    const loadMode =
+      candidate.loadMode ?? (useHybridFlags && caps?.loadMode === true ? 'mmap' : undefined)
+    const noRepack =
+      candidate.noRepack ?? (useHybridFlags && caps?.noRepack === true ? true : undefined)
+    const cacheRam =
+      candidate.cacheRam ?? (useHybridFlags && caps?.cacheRam === true ? 0 : undefined)
+    const fitOff =
+      candidate.fitOff ??
+      (useHybridFlags && (candidate.strategy ?? estimate.strategy) === 'moe-hybrid' && caps?.fit === true
+        ? true
+        : undefined)
     const full: RecoveryAttempt = {
       ...candidate,
+      serverPath: candidate.serverPath ?? dev?.serverPath,
       flashAttn: effectiveFa,
       cpuMoeLayers: effectiveCpuMoe,
       cacheReuse: candidate.cacheReuse ?? cacheReuse,
+      lazyMode,
+      loadMode,
+      noRepack,
+      cacheRam,
+      fitOff,
       strategy: candidate.strategy ?? estimate.strategy,
       estimate,
     }
@@ -1039,6 +747,12 @@ export function buildRecoveryLadder(input: BuildRecoveryLadderInput): RecoveryAt
         threads: lkg.threads ?? threads,
         flashAttn: fa.enabled,
         cacheReuse: lkg.cacheReuse ?? cacheReuse,
+        lazyMode: lkg.lazyMode,
+        loadMode: lkg.loadMode,
+        noRepack: lkg.noRepack,
+        cacheRam: lkg.cacheRam,
+        fitOff: lkg.fitOff,
+        serverPath: lkg.serverPath,
         strategy: lkg.strategy,
         autoKv: Boolean(lkg.autoKv),
         label: `Last working (${lkg.backend}, ${Math.round(lkg.context / 1024)}K, ${lkg.cacheTypeK || 'f16'})`,
@@ -1065,8 +779,16 @@ export function buildRecoveryLadder(input: BuildRecoveryLadderInput): RecoveryAt
           : input.targetContext
 
     if (cpu) {
-      const kvK = hasExplicitKv ? engine.cacheTypeK : preset.preferQuantizedKv ? preset.defaultKv : engine.cacheTypeK
-      const kvV = hasExplicitKv ? engine.cacheTypeV : preset.preferQuantizedKv ? preset.defaultKv : engine.cacheTypeV
+      const kvK = hasExplicitKv
+        ? engine.cacheTypeK
+        : preset.preferQuantizedKv
+          ? preset.defaultKv
+          : engine.cacheTypeK
+      const kvV = hasExplicitKv
+        ? engine.cacheTypeV
+        : preset.preferQuantizedKv
+          ? preset.defaultKv
+          : engine.cacheTypeV
       const fa = resolveFlashAttnCompatibility({
         backend: 'cpu',
         cacheTypeK: kvK,
@@ -1092,7 +814,13 @@ export function buildRecoveryLadder(input: BuildRecoveryLadderInput): RecoveryAt
     }
 
     const kvAttempts = hasExplicitKv
-      ? buildKvFallbackPlan(freeDedicatedMb, contextSize, engine.cacheTypeK, engine.cacheTypeV, hasExtraKvFlag)
+      ? buildKvFallbackPlan(
+          freeDedicatedMb,
+          contextSize,
+          engine.cacheTypeK,
+          engine.cacheTypeV,
+          hasExtraKvFlag,
+        )
       : preset.preferQuantizedKv && preset.defaultKv
         ? [
             { cacheTypeK: preset.defaultKv, cacheTypeV: preset.defaultKv, auto: true },
@@ -1101,6 +829,74 @@ export function buildRecoveryLadder(input: BuildRecoveryLadderInput): RecoveryAt
         : buildKvFallbackPlan(freeDedicatedMb, contextSize, undefined, undefined, false)
 
     const primaryNgl = engine.nGpuLayers ?? 999
+    // When a model is MoE and hybrid offload is viable on this GPU, try moe-hybrid first
+    // so we don't burn a guaranteed-OOM full-gpu attempt before hybrid expert spill.
+    const moePrimary = (() => {
+      if (hasExplicitLayers || hasExtraCpuMoe || freeDedicatedMb <= 0 || caps?.nCpuMoe !== true)
+        return undefined
+      const probeKvK = hasExplicitKv ? engine.cacheTypeK : preset.preferQuantizedKv ? preset.defaultKv : 'q8_0'
+      const probeKvV = hasExplicitKv ? engine.cacheTypeV : preset.preferQuantizedKv ? preset.defaultKv : 'q8_0'
+      const probeFa = resolveFlashAttnCompatibility({
+        backend,
+        cacheTypeK: probeKvK,
+        cacheTypeV: probeKvV,
+        requested: requestedFa,
+        arch: input.arch?.architecture,
+      })
+      const est = estimateLoadMemory({
+        modelSizeBytes: input.modelSizeBytes,
+        contextSize,
+        cacheTypeK: probeKvK,
+        cacheTypeV: probeKvV,
+        batchSize: Math.min(baseBatch, 512),
+        ubatchSize: Math.min(baseUbatch, 256),
+        flashAttn: probeFa.enabled,
+        mmprojSizeBytes: input.mmprojSizeBytes,
+        nGpuLayers: layersTotal,
+        arch: input.arch,
+        hardware: {
+          totalRamMb: input.totalRamMb,
+          availableRamMb: input.availableRamMb,
+          commitFreeMb: input.commitFreeMb,
+          totalVramMb: input.detectedTotalVram,
+          freeVramMb: freeDedicatedMb,
+          isUnifiedMemory: input.isUnifiedMemory,
+        },
+        optimizationMode: mode,
+      })
+      if (!est.isMoe || est.strategy !== 'moe-hybrid' || est.recommendedCpuMoeLayers <= 0)
+        return undefined
+      return { est, kvK: probeKvK, kvV: probeKvV, fa: probeFa.enabled }
+    })()
+
+    if (moePrimary) {
+      const steps = Array.from(
+        new Set([
+          moePrimary.est.recommendedCpuMoeLayers,
+          Math.min(layersTotal, moePrimary.est.recommendedCpuMoeLayers + 4),
+          layersTotal,
+        ]),
+      )
+      for (const cpuMoe of steps) {
+        pushAttempt({
+          backend,
+          nGpuLayers: layersTotal,
+          cpuMoeLayers: cpuMoe,
+          contextSize,
+          cacheTypeK: moePrimary.kvK,
+          cacheTypeV: moePrimary.kvV,
+          batchSize: Math.min(baseBatch, 512),
+          ubatchSize: Math.min(baseUbatch, 256),
+          threads,
+          flashAttn: moePrimary.fa,
+          strategy: 'moe-hybrid',
+          autoKv: !hasExplicitKv,
+          label: `${backend} MoE hybrid (--n-cpu-moe ${cpuMoe}, ${Math.round(contextSize / 1024)}K)`,
+          source: 'moe-hybrid',
+        })
+      }
+    }
+
     for (let i = 0; i < kvAttempts.length; i++) {
       const kv = kvAttempts[i]
       const fa = resolveFlashAttnCompatibility({
@@ -1129,8 +925,16 @@ export function buildRecoveryLadder(input: BuildRecoveryLadderInput): RecoveryAt
     // Partial GPU offload ladder when memory estimate warns full offload may OOM (only if user didn't pin nGpuLayers).
     if (!hasExplicitLayers && freeDedicatedMb > 0) {
       const safestKv = kvAttempts[kvAttempts.length - 1]
-      const probeKvK = hasExplicitKv ? engine.cacheTypeK : (preset.preferQuantizedKv ? preset.defaultKv : 'q8_0')
-      const probeKvV = hasExplicitKv ? engine.cacheTypeV : (preset.preferQuantizedKv ? preset.defaultKv : 'q8_0')
+      const probeKvK = hasExplicitKv
+        ? engine.cacheTypeK
+        : preset.preferQuantizedKv
+          ? preset.defaultKv
+          : 'q8_0'
+      const probeKvV = hasExplicitKv
+        ? engine.cacheTypeV
+        : preset.preferQuantizedKv
+          ? preset.defaultKv
+          : 'q8_0'
       const probeFa = resolveFlashAttnCompatibility({
         backend,
         cacheTypeK: probeKvK,
@@ -1152,6 +956,7 @@ export function buildRecoveryLadder(input: BuildRecoveryLadderInput): RecoveryAt
         hardware: {
           totalRamMb: input.totalRamMb,
           availableRamMb: input.availableRamMb,
+          commitFreeMb: input.commitFreeMb,
           totalVramMb: input.detectedTotalVram,
           freeVramMb: freeDedicatedMb,
           isUnifiedMemory: input.isUnifiedMemory,
@@ -1168,37 +973,28 @@ export function buildRecoveryLadder(input: BuildRecoveryLadderInput): RecoveryAt
       ) {
         const kvK = hasExplicitKv ? safestKv.cacheTypeK : probeKvK
         const kvV = hasExplicitKv ? safestKv.cacheTypeV : probeKvV
-        pushAttempt({
-          backend,
-          nGpuLayers: layersTotal,
-          cpuMoeLayers: probeEst.recommendedCpuMoeLayers,
-          contextSize,
-          cacheTypeK: kvK,
-          cacheTypeV: kvV,
-          batchSize: Math.min(baseBatch, 1024),
-          ubatchSize: Math.min(baseUbatch, 256),
-          threads,
-          flashAttn: probeFa.enabled,
-          strategy: 'moe-hybrid',
-          autoKv: !hasExplicitKv,
-          label: `${backend} MoE hybrid (--n-cpu-moe ${probeEst.recommendedCpuMoeLayers}, ${Math.round(contextSize / 1024)}K)`,
-          source: 'moe-hybrid',
-        })
-        if (probeEst.recommendedCpuMoeLayers < layersTotal) {
+        const moeSteps = Array.from(
+          new Set([
+            probeEst.recommendedCpuMoeLayers,
+            Math.min(layersTotal, probeEst.recommendedCpuMoeLayers + 5),
+            layersTotal,
+          ]),
+        )
+        for (const cpuMoe of moeSteps) {
           pushAttempt({
             backend,
             nGpuLayers: layersTotal,
-            cpuMoeLayers: layersTotal,
+            cpuMoeLayers: cpuMoe,
             contextSize,
             cacheTypeK: kvK,
             cacheTypeV: kvV,
             batchSize: Math.min(baseBatch, 512),
-            ubatchSize: Math.min(baseUbatch, 128),
+            ubatchSize: Math.min(baseUbatch, 256),
             threads,
             flashAttn: probeFa.enabled,
             strategy: 'moe-hybrid',
             autoKv: !hasExplicitKv,
-            label: `${backend} MoE hybrid (--n-cpu-moe ${layersTotal}, ${Math.round(contextSize / 1024)}K)`,
+            label: `${backend} MoE hybrid (--n-cpu-moe ${cpuMoe}, ${Math.round(contextSize / 1024)}K)`,
             source: 'moe-hybrid',
           })
         }
@@ -1274,6 +1070,24 @@ export function buildRecoveryLadder(input: BuildRecoveryLadderInput): RecoveryAt
   return attempts
 }
 
+// Custom engines and explicit eager-loading flags may keep per-layer tables resident.
+// Probed runtimes (CUDA or Vulkan) that advertise --lazy-mode keep disk-backed tables lazy.
+function accountForTable(
+  arch: GGUFArchitectureInfo,
+  engine: ReturnType<typeof normalizeEngineConfig>,
+  caps?: ServerCapabilities,
+) {
+  if (!arch.layout?.groups.ngram) return
+  const explicitEager = engine.extraArgs.some(
+    (a) =>
+      /^(?:-lzm|--lazy-mode)=off$/i.test(a) ||
+      /^(?:--no-mmap|--mlock)(?:=|$)/.test(a) ||
+      /^(?:-lm|--load-mode)=(?!mmap|auto)/i.test(a),
+  )
+  const unsupportedCustom = Boolean(engine.serverPath && (!caps || !caps.lazyMode))
+  arch.eagerTable = explicitEager || unsupportedCustom
+}
+
 export async function estimateModelLoad(
   path: string,
   options?: {
@@ -1281,16 +1095,30 @@ export async function estimateModelLoad(
     mmproj?: string | null
     engine?: EngineConfig
   },
-): Promise<{ validation: GGUFValidationResult; estimate?: MemoryEstimate; hardware: HardwareInfo }> {
+): Promise<{
+  validation: GGUFValidationResult
+  estimate?: MemoryEstimate
+  hardware: HardwareInfo
+}> {
   const hardware = await getHardwareInfo()
   const validation = await validateGGUF(path, { checkShards: true })
   if (!validation.valid || !validation.info) {
     return { validation, hardware }
   }
   const engine = normalizeEngineConfig(options?.engine)
+  const activeCaps = await probeServerCapabilities(engine.serverPath || hardware.runtimePath || server)
+  accountForTable(validation.info.arch, engine, activeCaps)
   const mode = engine.optimizationMode ?? 'balanced'
   const preset = resolveOptimizationPreset(mode)
-  const contextSize = resolveContext(options?.context, Math.min(hardware.context, preset.maxAutoContext))
+  const contextSize = resolveContext(
+    options?.context,
+    evaluateFit(
+      validation.info.split?.totalShardSize ?? validation.info.fileSize,
+      memorySnapshot(hardware),
+      validation.info.arch,
+      mode,
+    ).context,
+  )
   const mmprojPath =
     options?.mmproj === null
       ? undefined
@@ -1331,12 +1159,30 @@ export async function estimateModelLoad(
   return { validation, estimate, hardware }
 }
 
-export async function library(report: Report) {
+export async function library(report: Report, mode: OptimizationMode = 'balanced') {
   const dir = getModelsDir()
   detection ??= detect()
   const hardware = await detection
+  const snapshot = memorySnapshot(hardware)
+  for (const m of catalog)
+    for (const q of m.quants) {
+      const key = q.parts[0].file
+      const path = join(dir, basename(key))
+      if ((await stat(path).catch(() => null))?.size !== q.parts[0].size) {
+        modelArchitectures.delete(key)
+        continue
+      }
+      if (!modelArchitectures.has(key)) {
+        const info = await validateGGUF(path, { checkShards: true }).catch(() => undefined)
+        if (info?.valid && info.info) modelArchitectures.set(key, info.info.arch)
+      }
+    }
+  const ranking = rankQuants(snapshot, mode, modelArchitectures)
+  hardware.recommended = ranking[0].best.modelId
+  hardware.context = ranking[0].best.recommendedContext
   const models = await Promise.all(
     catalog.map(async (m) => {
+      const ranked = ranking.find((r) => r.best.modelId === m.id)!
       const quants = await Promise.all(
         m.quants.map(async (q) => {
           let installedAll = true
@@ -1360,11 +1206,12 @@ export async function library(report: Report) {
             path: primaryPath,
             installed: installedAll,
             partial: installedAll ? 0 : partialBytes,
-            fit: quantFit(q.size, hardware.ram, hardware.vram),
+            fit: ranked.variants.find((v) => v.quantId === q.id)!.fit,
+            explanation: ranked.variants.find((v) => v.quantId === q.id)!.reason,
           }
         }),
       )
-      const recQuantId = recommendQuant(m, hardware.ram, hardware.vram)
+      const recQuantId = ranked.best.quantId
       const rec = quants.find((q) => q.id === recQuantId) || quants[0]
       return {
         id: m.id,
@@ -1417,7 +1264,8 @@ export async function activate(
     )
   }
   if (engine.serverPath) {
-    if (!isAbsolute(engine.serverPath)) throw Error('Choose an absolute path for the engine binary.')
+    if (!isAbsolute(engine.serverPath))
+      throw Error('Choose an absolute path for the engine binary.')
     const info = await stat(engine.serverPath).catch(() => null)
     if (!info?.isFile()) throw Error('Custom engine binary not found: ' + engine.serverPath)
   }
@@ -1439,17 +1287,14 @@ export async function activate(
       : knownEntry.model.name
     : modelInfo.arch.name || basename(path).replace(/\.gguf$/i, '')
   const modelAlias = knownEntry?.model.id || 'locode-gguf'
-  detection ??= detect()
-  const hw = await detection
-  const liveAvailableRamMb = Math.round(freemem() / 1048576)
-  const targetContext = resolveContext(requestedContext, hw.context)
+  if (requestedContext !== undefined) resolveContext(requestedContext, 8192)
   const currentActive = activeModel()
   if (
     currentActive &&
     currentActive.path === path &&
     currentActive.mmproj === mmprojPath &&
     currentActive.engineKey === engine.key &&
-    (currentActive.context === targetContext ||
+    (currentActive.context === requestedContext ||
       (requestedContext === undefined && currentActive.requestedContext === undefined)) &&
     (await runtime.checkExistingServer())
   ) {
@@ -1459,32 +1304,75 @@ export async function activate(
   }
   signal.throwIfAborted()
   await stopLocal()
+  // Refresh budgets after releasing the previous model, before choosing a placement.
+  const hw = await (detection = detect())
+  signal.throwIfAborted()
+  const sysMem = await getSystemMemory(true)
+  const liveAvailableRamMb = sysMem.freePhysicalMb || Math.round(freemem() / 1048576)
+  const liveCommitFreeMb = sysMem.commitFreeMb
+  const preferredBinary = engine.serverPath || hw.runtimePath || server
+  const capabilities = await probeServerCapabilities(preferredBinary)
+  accountForTable(modelInfo.arch, engine, capabilities)
+  const auto = evaluateFit(
+    modelInfo.split?.totalShardSize ?? modelInfo.fileSize,
+    {
+      ...memorySnapshot(hw),
+      availableRamMb: liveAvailableRamMb,
+      ...(engine.device === 'cpu' ? { freeVramMb: 0, totalVramMb: 0 } : {}),
+    },
+    modelInfo.arch,
+    engine.optimizationMode,
+  )
+  const targetContext = resolveContext(requestedContext, auto.context)
   const deviceChoice = engine.device
+  const alternateDedicated = hw.devices
+    .filter((d) => d.id !== hw.device && isDedicatedName(d.name))
+    .map((d) => d.id)
   const backends =
     deviceChoice === 'cpu'
       ? ['cpu']
       : deviceChoice && deviceChoice !== 'auto'
         ? [deviceChoice, 'cpu']
         : hw.device
-          ? [hw.device, 'cpu']
+          ? [hw.device, ...alternateDedicated, 'cpu']
           : ['cpu']
 
+  const binaryStat = await stat(preferredBinary).catch(() => undefined)
+  // Cache working config across CUDA/Vulkan binary version & settings changes.
+  const configKey = JSON.stringify([
+    'tune3',
+    engine.key,
+    preferredBinary,
+    binaryStat?.mtimeMs,
+    mmprojPath,
+    mmprojSizeBytes,
+    modelInfo.split?.shardSizes,
+    requestedContext ?? 'auto',
+  ])
   const lastKnownGood = await loadWorkingConfig(getDataDir(), path, hw.fingerprint, {
     modelSize: modelStat.size,
     modelMtimeMs: modelStat.mtimeMs,
-    engineKey: engine.key,
+    engineKey: configKey,
   })
-  const hasExtraKvFlag = hasFlag(engine.extraArgs, ['--cache-type-k', '-ctk', '--cache-type-v', '-ctv'])
+  const hasExtraKvFlag = hasFlag(engine.extraArgs, [
+    '--cache-type-k',
+    '-ctk',
+    '--cache-type-v',
+    '-ctv',
+  ])
   const hasExtraBatch = hasFlag(engine.extraArgs, ['-b', '--batch-size'])
   const hasExtraUbatch = hasFlag(engine.extraArgs, ['-ub', '--ubatch-size'])
   const hasExtraFlashAttn = hasFlag(engine.extraArgs, ['-fa', '--flash-attn'])
   const hasExtraCpuMoe = hasFlag(engine.extraArgs, ['--n-cpu-moe'])
   const hasExtraCacheReuse = hasFlag(engine.extraArgs, ['--cache-reuse'])
+  const hasExtraLazyMode = hasFlag(engine.extraArgs, ['-lzm', '--lazy-mode'])
+  const hasExtraLoadMode = hasFlag(engine.extraArgs, ['-lm', '--load-mode'])
+  const hasExtraNoRepack = hasFlag(engine.extraArgs, ['--no-repack', '-nr', '--repack'])
+  const hasExtraCacheRam = hasFlag(engine.extraArgs, ['--cache-ram', '-cram'])
+  const hasExtraFit = hasFlag(engine.extraArgs, ['--fit', '-fit'])
   const modelSizeBytes = modelInfo.split?.totalShardSize ?? modelInfo.fileSize
-  const binaryPath = engine.serverPath || server
-  const capabilities = await probeServerCapabilities(binaryPath)
 
-  const ladder = buildRecoveryLadder({
+  let ladder = buildRecoveryLadder({
     backends,
     detectedDevice: hw.device,
     detectedDevices: hw.devices,
@@ -1492,6 +1380,7 @@ export async function activate(
     detectedTotalVram: hw.vram,
     totalRamMb: hw.ram,
     availableRamMb: liveAvailableRamMb,
+    commitFreeMb: liveCommitFreeMb,
     isUnifiedMemory: hw.isUnifiedMemory,
     logicalCores: hw.threads,
     targetContext,
@@ -1505,36 +1394,31 @@ export async function activate(
   })
 
   const update = (text: string) => report('localProgress', { text })
-  let lastError: unknown
-  let disableFlashAttnForSession = false
-  let attempted = 0
-
-  for (let i = 0; i < ladder.length; i++) {
-    const step = ladder[i]
-    attempted++
-    const useFlashAttn = disableFlashAttnForSession && !hasExtraFlashAttn ? false : step.flashAttn
-    const effectiveAttempt = { ...step, flashAttn: useFlashAttn }
+  async function configure(step: RecoveryAttempt) {
+    const stepServer = engine.serverPath || step.serverPath || preferredBinary
+    const stepCaps =
+      stepServer === preferredBinary ? capabilities : await probeServerCapabilities(stepServer)
     const mergedExtraArgs = mergeRuntimeExtraArgs(
       engine.extraArgs,
-      effectiveAttempt,
+      step,
       {
         hasExtraBatch,
         hasExtraUbatch,
         hasExtraFlashAttn,
         hasExtraCpuMoe,
         hasExtraCacheReuse,
+        hasExtraLazyMode,
+        hasExtraLoadMode,
+        hasExtraNoRepack,
+        hasExtraCacheRam,
+        hasExtraFit,
       },
-      capabilities,
+      stepCaps,
     )
 
-    if (step.estimate.warnings.length > 0 && i === 0) {
-      update(`${step.estimate.warnings[0]} Starting ${step.label}…`)
-    }
-
-    const loadStart = Date.now()
     runtime.setConfig({
       managed: true,
-      serverPath: engine.serverPath || server,
+      serverPath: stepServer,
       modelPath: path,
       modelAlias,
       port: 8081,
@@ -1551,9 +1435,105 @@ export async function activate(
       reasoning: engine.reasoningBudget === 0 ? 'off' : 'auto',
       reasoningBudget: engine.reasoningBudget,
     })
+  }
+  let warmId: string | undefined
+  let trialNumber = 0
+  const cached =
+    ladder[0]?.source === 'last-good' &&
+    ladder[0].backend === backends[0] &&
+    ladder[0].estimate.risk !== 'oom'
+  const hasLargeLazyTable = Boolean(
+    !modelInfo.arch.eagerTable && (modelInfo.arch.layout?.groups.ngram ?? 0) > 4 * 1024 ** 3,
+  )
+  const trialBudget =
+    hasLargeLazyTable && liveCommitFreeMb !== undefined && liveCommitFreeMb < 4500 ? 1 : 2
+  const scores = new Map<string, { prefill: number; decode: number }>()
+  if (!cached) {
+    const tuned = await autotuneModelConfig({
+      hardware: {
+        totalRamMb: hw.ram,
+        availableRamMb: liveAvailableRamMb,
+        commitFreeMb: liveCommitFreeMb,
+        totalVramMb: hw.vram,
+        freeVramMb: hw.freeVram,
+        device: hw.device,
+        isUnifiedMemory: hw.isUnifiedMemory,
+        logicalCores: hw.threads,
+      },
+      modelSizeBytes,
+      mmprojSizeBytes,
+      arch: modelInfo.arch,
+      contextSize: targetContext,
+      requestedContext,
+      engine: requestedEngine,
+      capabilities,
+      backend: backends[0],
+      maxBenchmarks: trialBudget,
+      benchmark: async (c) => {
+        signal.throwIfAborted()
+        if (warmId) {
+          await stopLocal()
+          warmId = undefined
+        }
+        update('Testing ' + ++trialNumber + ' · ' + c.label)
+        try {
+          await configure({
+            ...c,
+            source: 'autotuned',
+            autoKv: !hasExtraKvFlag && !engine.cacheTypeK && !engine.cacheTypeV,
+          })
+          const trial = AbortSignal.any([signal, AbortSignal.timeout(120000)])
+          await runtime.ensureReady(update, trial)
+          const timing = await measureSpeed(runtime.getApiBase(), trial)
+          update(c.id + ' · ' + timing.prefill + ' prompt, ' + timing.decode + ' generated tok/s')
+          warmId = c.id
+          scores.set(c.id, timing)
+          return timing
+        } catch (error) {
+          signal.throwIfAborted()
+          update('Trial skipped: ' + String(error).slice(0, 200))
+          return { prefill: 0, decode: 0 }
+        } finally {
+          if (!warmId || signal.aborted) await stopLocal()
+        }
+      },
+    })
+    if (signal.aborted || warmId !== tuned.best.id) {
+      await stopLocal()
+      warmId = undefined
+    }
+    signal.throwIfAborted()
+    const first: RecoveryAttempt[] = tuned.candidates
+      .filter((c) => c.measuredScore !== undefined)
+      .map((c) => ({
+        ...c,
+        source: 'autotuned',
+        autoKv: !hasExtraKvFlag && !engine.cacheTypeK && !engine.cacheTypeV,
+      }))
+    if (first.length) {
+      update('Selected ' + tuned.best.label)
+      const ids = new Set(first.map(attemptSignature))
+      ladder = [...first, ...ladder.filter((a) => !ids.has(attemptSignature(a)))]
+    }
+  }
+  let lastError: unknown
+  let disableFlashAttnForSession = false
+  let attempted = 0
 
+  for (let i = 0; i < ladder.length; i++) {
+    const step = ladder[i]
+    attempted++
+    const useFlashAttn = disableFlashAttnForSession && !hasExtraFlashAttn ? false : step.flashAttn
+    const effectiveAttempt = { ...step, flashAttn: useFlashAttn }
+    if (step.estimate.warnings.length && i === 0)
+      update(step.estimate.warnings[0] + ' Starting ' + step.label)
+    const loadStart = Date.now()
     try {
-      await runtime.ensureReady(update, signal)
+      if (warmId !== attemptSignature(step) || !runtime.getStatus().isReady) {
+        await configure(effectiveAttempt)
+        await runtime.ensureReady(update, signal)
+      }
+      warmId = undefined
       signal.throwIfAborted()
       const loadMs = Date.now() - loadStart
       const thinkingCaps = await probeThinkingCaps(runtime.getApiBase())
@@ -1570,7 +1550,7 @@ export async function activate(
         modelPath: path,
         modelSize: modelStat.size,
         modelMtimeMs: modelStat.mtimeMs,
-        engineKey: engine.key,
+        engineKey: configKey,
         hardwareFingerprint: hw.fingerprint,
         backend: step.backend,
         nGpuLayers: step.backend === 'cpu' ? 0 : step.nGpuLayers,
@@ -1584,6 +1564,12 @@ export async function activate(
         flashAttn: useFlashAttn,
         flashAttnMode: engine.flashAttn,
         cacheReuse: step.cacheReuse,
+        lazyMode: step.lazyMode,
+        loadMode: step.loadMode,
+        noRepack: step.noRepack,
+        cacheRam: step.cacheRam,
+        fitOff: step.fitOff,
+        serverPath: engine.serverPath || step.serverPath || preferredBinary,
         strategy: step.strategy,
         optimizationMode: engine.optimizationMode ?? 'balanced',
         autoKv: step.autoKv,
@@ -1610,11 +1596,18 @@ export async function activate(
         threads: step.threads,
         flashAttn: useFlashAttn,
         cacheReuse: step.cacheReuse,
+        lazyMode: step.lazyMode,
+        loadMode: step.loadMode,
+        noRepack: step.noRepack,
+        cacheRam: step.cacheRam,
+        fitOff: step.fitOff,
+        serverPath: engine.serverPath || step.serverPath || preferredBinary,
         strategy: step.strategy,
         optimizationMode: engine.optimizationMode ?? 'balanced',
         memoryEstimate: step.estimate,
         hardwareFingerprint: hw.fingerprint,
         restoredFromLastGood: step.source === 'last-good',
+        trialSpeed: scores.get(attemptSignature(step)),
         recoveryAttempts: attempted,
       }
       await recordMetric(getDataDir(), {
@@ -1693,43 +1686,51 @@ export async function loadLocal(
   const item = catalog.find((m) => m.id === request.modelId)
   let path = request.path
   if (item) {
-    const quant = resolveQuant(item, request.quantId)
+    const quantId =
+      request.quantId ??
+      rankQuants(
+        memorySnapshot(await getHardwareInfo()),
+        request.engine?.optimizationMode,
+        modelArchitectures,
+      ).find((m) => m.best.modelId === item.id)?.best.quantId
+    const quant = resolveQuant(item, quantId)
     const partSuffix = (idx?: number, count?: number) =>
       count && count > 1 && idx !== undefined ? ` · part ${idx + 1}/${count}` : ''
-    path = await download(
-      getModelsDir(),
-      item,
-      signal,
-      () => {},
-      quant.parts,
-      {
-        validateGguf: true,
-        onStats: (stats) => {
-          const speed = formatRate(stats.bytesPerSecond)
-          const eta = formatEta(stats.etaSeconds)
-          const extras = [speed, eta].filter(Boolean).join(' · ')
-          const text =
-            stats.phase === 'verifying'
-              ? `Verifying checksum for ${item.name} (${quant.label})…`
-              : stats.phase === 'resuming'
-                ? `Resuming ${item.name} (${quant.label}${partSuffix(stats.partIndex, stats.partCount)})…`
-                : `Downloading ${item.name} (${quant.label}${partSuffix(stats.partIndex, stats.partCount)})${extras ? ` · ${extras}` : ''}`
-          report('localProgress', {
-            text,
-            bytes: stats.bytes,
-            total: stats.total,
-            bytesPerSecond: stats.bytesPerSecond,
-            etaSeconds: stats.etaSeconds,
-            phase: stats.phase,
-            resumedBytes: stats.resumedBytes,
-          })
-        },
+    path = await download(getModelsDir(), item, signal, () => {}, quant.parts, {
+      validateGguf: true,
+      onStats: (stats) => {
+        const speed = formatRate(stats.bytesPerSecond)
+        const eta = formatEta(stats.etaSeconds)
+        const extras = [speed, eta].filter(Boolean).join(' · ')
+        const text =
+          stats.phase === 'verifying'
+            ? `Verifying checksum for ${item.name} (${quant.label})…`
+            : stats.phase === 'resuming'
+              ? `Resuming ${item.name} (${quant.label}${partSuffix(stats.partIndex, stats.partCount)})…`
+              : `Downloading ${item.name} (${quant.label}${partSuffix(stats.partIndex, stats.partCount)})${extras ? ` · ${extras}` : ''}`
+        report('localProgress', {
+          text,
+          bytes: stats.bytes,
+          total: stats.total,
+          bytesPerSecond: stats.bytesPerSecond,
+          etaSeconds: stats.etaSeconds,
+          phase: stats.phase,
+          resumedBytes: stats.resumedBytes,
+        })
       },
-    )
-    await library(report)
+    })
+    await library(report, request.engine?.optimizationMode)
   }
   if (!path) throw Error('Choose a GGUF model.')
-  await activate(path, signal, report, request.context, request.mmproj, request.thinking, request.engine)
+  await activate(
+    path,
+    signal,
+    report,
+    request.context,
+    request.mmproj,
+    request.thinking,
+    request.engine,
+  )
 }
 
 export function serverExited() {

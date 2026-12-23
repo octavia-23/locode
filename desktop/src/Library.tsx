@@ -27,6 +27,7 @@ type ModelQuantOption = {
   installed: boolean
   partial: number
   fit: QuantFit
+  explanation?: string
 }
 
 type Model = {
@@ -131,10 +132,10 @@ const gb = (mb: number) => (mb / 1024).toFixed(1) + ' GB'
 const gbBytes = (bytes: number) => (bytes / 1e9).toFixed(bytes >= 10e9 ? 1 : 2) + ' GB'
 
 const FIT_LABELS: Record<QuantFit, string> = {
-  gpu: 'Fits VRAM',
+  gpu: 'Likely fits VRAM',
   tight: 'Tight VRAM',
   ram: 'RAM offload',
-  heavy: 'Very tight',
+  heavy: 'May exceed memory',
 }
 
 const EMBLEMS: Record<string, string> = {
@@ -394,7 +395,7 @@ export function Library({
               <div className="entryMeta">
                 <strong>
                   {m.name}
-                  {m.id === pc?.recommended && <em>Recommended</em>}
+                  {m.id === pc?.recommended && activeQuant?.id===m.recommendedQuant && fit!=='heavy' && <em>Recommended</em>}
                   {m.tag && <span className="modelTag">{m.tag}</span>}
                 </strong>
                 <small>
@@ -405,7 +406,7 @@ export function Library({
                   {m.license ? ` · ${m.license}` : ''}
                   {m.tools ? ' · Tools' : ''}
                   {fit ? ` · ` : ''}
-                  {fit && <span className={'fit ' + fit}>{FIT_LABELS[fit]}</span>}
+                  {fit && <span title={activeQuant?.explanation} className={'fit ' + fit}>{FIT_LABELS[fit]}</span>}
                 </small>
               </div>
               <div className="entryActions">
@@ -422,6 +423,7 @@ export function Library({
                     {quants.map((q) => (
                       <option key={q.id} value={q.id}>
                         {q.label} · {gbBytes(q.size)}
+                        {q.id === m.recommendedQuant && q.fit !== 'heavy' ? ' · Recommended' : ''}
                         {q.installed ? ' ✓' : ''}
                       </option>
                     ))}

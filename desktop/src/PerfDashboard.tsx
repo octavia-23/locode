@@ -9,6 +9,7 @@ import {
 export type OptimizationModeId = 'performance' | 'balanced' | 'low-memory' | 'battery-saver'
 
 export type PerfMemoryEstimate = {
+  streamedTableMb?: number
   weightsMb: number
   mmprojMb?: number
   kvCacheMb: number
@@ -436,6 +437,9 @@ export default function PerfDashboard({
               <em className="memWeights" />
               Weights {fmtMb(memoryEstimate.weightsMb)}
             </span>
+            {memoryEstimate.streamedTableMb ? (
+              <span title="Read from disk on demand. Cached pages may still use RAM.">N-gram table · {fmtMb(memoryEstimate.streamedTableMb)} on disk</span>
+            ) : null}
             {memoryEstimate.mmprojMb ? (
               <span>
                 <em className="memMmproj" />

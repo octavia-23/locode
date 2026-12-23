@@ -46,6 +46,12 @@ export type WorkingConfig = {
   flashAttn?: boolean
   flashAttnMode?: FlashAttnMode
   cacheReuse?: number
+  lazyMode?: 'on' | 'off'
+  loadMode?: 'mmap' | 'auto'
+  noRepack?: boolean
+  cacheRam?: number
+  fitOff?: boolean
+  serverPath?: string
   strategy?: 'full-gpu' | 'moe-hybrid' | 'partial-gpu' | 'cpu-only'
   optimizationMode?: OptimizationMode
   autoKv?: boolean
@@ -68,14 +74,7 @@ export function computeHardwareFingerprint(input: HardwareFingerprintInput = {})
     .sort((a, b) => a.id.localeCompare(b.id) || a.name.localeCompare(b.name))
   return createHash('sha256')
     .update(
-      JSON.stringify([
-        1,
-        cpuModel,
-        cpuThreads,
-        totalRamMb,
-        devices,
-        input.driverVersion ?? '',
-      ]),
+      JSON.stringify([1, cpuModel, cpuThreads, totalRamMb, devices, input.driverVersion ?? '']),
     )
     .digest('hex')
     .slice(0, 32)
@@ -199,6 +198,11 @@ export async function calibrate(
     context: number
     backend: string
     kvCache: string
+    trialSpeed?: { prefill: number; decode: number }
+    nGpuLayers?: number
+    cpuMoeLayers?: number
+    batchSize?: number
+    ubatchSize?: number
     engineKey: string
   },
   base: string,
@@ -225,6 +229,10 @@ export async function calibrate(
         model.engineKey,
         model.backend,
         model.kvCache,
+        model.nGpuLayers,
+        model.cpuMoeLayers,
+        model.batchSize,
+        model.ubatchSize,
         model.context,
         hwFingerprint,
         device,
@@ -233,7 +241,7 @@ export async function calibrate(
     .digest('hex')
   const dir = join(data, 'calibration')
   const file = join(dir, key + '.json')
-  if (!force) {
+  if (!force && !model.trialSpeed) {
     const cached: Profile | undefined = await readFile(file, 'utf8')
       .then(JSON.parse)
       .catch(() => undefined)
@@ -247,6 +255,22 @@ export async function calibrate(
       return cached
   }
   signal.throwIfAborted()
+  const result: Profile = {
+    ...(!force && model.trialSpeed
+      ? tune(model.trialSpeed.prefill, model.trialSpeed.decode)
+      : await measureSpeed(base, signal)),
+    tested: Date.now(),
+    device,
+    model: model.name,
+    hardwareFingerprint: hwFingerprint,
+  }
+  signal.throwIfAborted()
+  await mkdir(dir, { recursive: true })
+  await writeJsonAtomic(file, result)
+  return result
+}
+
+export async function measureSpeed(base: string, signal: AbortSignal) {
   // A fixed synthetic input exercises the actual loaded quant, device and KV configuration.
   // No workspace data is sent. Bypass prefix reuse to measure fresh prompt processing.
   async function sample(tokens: number) {
@@ -279,15 +303,5 @@ export async function calibrate(
   }
   // The first prefill and decode can include GPU pipeline compilation.
   await sample(3)
-  const result: Profile = {
-    ...(await sample(24)),
-    tested: Date.now(),
-    device,
-    model: model.name,
-    hardwareFingerprint: hwFingerprint,
-  }
-  signal.throwIfAborted()
-  await mkdir(dir, { recursive: true })
-  await writeJsonAtomic(file, result)
-  return result
+  return sample(24)
 }

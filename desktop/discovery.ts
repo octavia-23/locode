@@ -1,16 +1,13 @@
+import { evaluateFit } from './recommendations.js'
+export { recommendCatalogModels } from './recommendations.js'
 import { createHash } from 'node:crypto'
 import { open, readdir, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import {
   catalog,
-  estimateLoadMemory,
   isMmprojFile,
-  quantFit,
-  recommendQuant,
-  resolveOptimizationPreset,
   type MemoryRisk,
-  type OptimizationMode,
   type QuantFit,
 } from './catalog.js'
 import { inspectGGUF, parseSplitFileName } from './gguf.js'
@@ -188,17 +185,6 @@ function matchCatalogByFileName(fileName: string, totalSize: number) {
   return undefined
 }
 
-function recommendContextForHardware(totalSize: number, hw?: DiscoveryHardware): number {
-  if (!hw) return 8192
-  const sizeMb = totalSize / 1048576
-  const effectiveVram = hw.isUnifiedMemory ? 0 : hw.freeVramMb || hw.totalVramMb
-  if (effectiveVram > 0 && sizeMb <= effectiveVram * 0.55) return 32768
-  if (effectiveVram > 0 && sizeMb <= effectiveVram * 0.72) return 16384
-  if (effectiveVram > 0 && sizeMb <= effectiveVram * 0.9) return 8192
-  if (hw.availableRamMb >= sizeMb + 6144) return 8192
-  return 4096
-}
-
 export async function discoverLocalModels(
   options: DiscoveryScanOptions = {},
 ): Promise<DiscoveryResult> {
@@ -294,9 +280,8 @@ export async function discoverLocalModels(
         const totalSize = gguf.split?.totalShardSize ?? gguf.fileSize
         const fingerprint = await fastFileFingerprint(full, gguf.fileSize, options.computeFullHash)
         const catalogMatch = matchCatalogByFileName(entry.name, totalSize)
-        const fit = options.hardware
-          ? quantFit(totalSize, options.hardware.totalRamMb, options.hardware.isUnifiedMemory ? 0 : options.hardware.totalVramMb)
-          : undefined
+        const candidate=options.hardware?evaluateFit(totalSize,options.hardware,gguf.arch):undefined
+        const fit=candidate?.fit
         models.push({
           path: full,
           fileName: entry.name,
@@ -314,7 +299,7 @@ export async function discoverLocalModels(
           fingerprint,
           catalogMatch,
           fit,
-          recommendedContext: recommendContextForHardware(totalSize, options.hardware),
+          recommendedContext: candidate?.context??8192,
         })
       } catch (err) {
         skipped.push({
@@ -355,126 +340,4 @@ export async function discoverLocalModels(
   const ollamaHints = includeDefaults ? await scanOllamaManifestHints(homedir()) : []
 
   return { models, duplicates, ollamaHints, skipped, scannedDirs, truncated }
-}
-
-function estimateTokensPerSecond(
-  sizeBytes: number,
-  offload: 'gpu' | 'partial' | 'cpu',
-  isMoe: boolean,
-): number {
-  const effectiveGb = Math.max(0.8, sizeBytes / 1073741824)
-  // MoE models only activate a small subset of parameters per token.
-  const activeGb = isMoe ? Math.max(1.8, effectiveGb * 0.16) : effectiveGb
-  // Conservative bandwidth heuristics: ~180 GB/s mid-range laptop GPU, ~35 GB/s dual-channel DDR5.
-  if (offload === 'gpu') return Math.max(6, Math.round(145 / activeGb))
-  if (offload === 'partial') return Math.max(4, Math.round(52 / activeGb))
-  return Math.max(2, Math.round(22 / activeGb))
-}
-
-function formatGb(mb: number): string {
-  return `${(Math.max(0, mb) / 1024).toFixed(1)} GB`
-}
-
-export function recommendCatalogModels(
-  hardware: DiscoveryHardware,
-  options: { mode?: OptimizationMode; limit?: number } = {},
-): CatalogRecommendation[] {
-  const mode = options.mode ?? 'balanced'
-  const preset = resolveOptimizationPreset(mode)
-  const effectiveTotalVram = hardware.isUnifiedMemory ? 0 : Math.max(0, hardware.totalVramMb)
-  const effectiveFreeVram = hardware.isUnifiedMemory ? 0 : Math.max(0, hardware.freeVramMb || effectiveTotalVram)
-
-  const recs: CatalogRecommendation[] = catalog.map((m) => {
-    const quantId = recommendQuant(m, hardware.totalRamMb, effectiveTotalVram)
-    const quant = m.quants.find((q) => q.id === quantId) || m.quants[0]
-    const fit = quantFit(quant.size, hardware.totalRamMb, effectiveTotalVram)
-    const ctxCandidates = [32768, 16384, 8192, 4096].filter((c) => c <= preset.maxAutoContext)
-    let chosenCtx = ctxCandidates[ctxCandidates.length - 1] ?? 4096
-    let chosenEst = estimateLoadMemory({
-      modelSizeBytes: quant.size,
-      contextSize: chosenCtx,
-      cacheTypeK: preset.preferQuantizedKv ? preset.defaultKv : effectiveFreeVram <= 8192 ? 'q8_0' : undefined,
-      cacheTypeV: preset.preferQuantizedKv ? preset.defaultKv : effectiveFreeVram <= 8192 ? 'q8_0' : undefined,
-      hardware: {
-        totalRamMb: hardware.totalRamMb,
-        availableRamMb: hardware.availableRamMb,
-        totalVramMb: effectiveTotalVram,
-        freeVramMb: effectiveFreeVram,
-        isUnifiedMemory: hardware.isUnifiedMemory,
-      },
-      optimizationMode: mode,
-    })
-
-    for (const ctx of ctxCandidates) {
-      const est = estimateLoadMemory({
-        modelSizeBytes: quant.size,
-        contextSize: ctx,
-        cacheTypeK: preset.preferQuantizedKv ? preset.defaultKv : effectiveFreeVram <= 8192 && ctx >= 16384 ? 'q8_0' : undefined,
-        cacheTypeV: preset.preferQuantizedKv ? preset.defaultKv : effectiveFreeVram <= 8192 && ctx >= 16384 ? 'q8_0' : undefined,
-        hardware: {
-          totalRamMb: hardware.totalRamMb,
-          availableRamMb: hardware.availableRamMb,
-          totalVramMb: effectiveTotalVram,
-          freeVramMb: effectiveFreeVram,
-          isUnifiedMemory: hardware.isUnifiedMemory,
-        },
-        optimizationMode: mode,
-      })
-      if (est.risk === 'comfortable' || est.risk === 'tight') {
-        chosenCtx = ctx
-        chosenEst = est
-        break
-      }
-    }
-
-    const offload: 'gpu' | 'partial' | 'cpu' =
-      effectiveTotalVram > 0 && chosenEst.fitsGpu
-        ? 'gpu'
-        : effectiveTotalVram > 0 && chosenEst.recommendedGpuLayers > 0
-          ? 'partial'
-          : 'cpu'
-    const isMoe = Boolean(m.tag?.toLowerCase().includes('moe') || /a\d+b/i.test(m.name))
-    const predictedTps = estimateTokensPerSecond(quant.size, offload, isMoe)
-    const headroomMb =
-      offload === 'gpu'
-        ? Math.max(0, effectiveFreeVram - chosenEst.gpuRequiredMb)
-        : Math.max(0, hardware.availableRamMb - chosenEst.cpuRequiredMb)
-
-    const fitWeight = fit === 'gpu' ? 100 : fit === 'tight' ? 75 : fit === 'ram' ? 50 : 10
-    const riskWeight =
-      chosenEst.risk === 'comfortable' ? 30 : chosenEst.risk === 'tight' ? 15 : chosenEst.risk === 'high' ? 0 : -40
-    const speedWeight = Math.min(25, predictedTps * 0.6)
-    const capabilityBonus = Math.min(20, Math.sqrt(quant.size / 1073741824) * 5)
-    const score = Math.round(fitWeight + riskWeight + speedWeight + capabilityBonus)
-
-    const ctxLabel = `${Math.round(chosenCtx / 1024)}K ctx`
-    const reason =
-      offload === 'gpu'
-        ? `Fits in ${formatGb(effectiveTotalVram)} VRAM with ${formatGb(headroomMb)} headroom at ${quant.label} / ${ctxLabel} (~${predictedTps} tok/s est.)`
-        : offload === 'partial'
-          ? `Partial GPU offload (${chosenEst.recommendedGpuLayers}/${chosenEst.totalLayers} layers) with ${formatGb(headroomMb)} RAM headroom at ${quant.label} / ${ctxLabel} (~${predictedTps} tok/s est.)`
-          : `Runs on system RAM with ${formatGb(headroomMb)} headroom at ${quant.label} / ${ctxLabel} (~${predictedTps} tok/s est.)`
-
-    return {
-      modelId: m.id,
-      name: m.name,
-      publisher: m.publisher,
-      tag: m.tag,
-      quantId: quant.id,
-      quantLabel: quant.label,
-      sizeBytes: quant.size,
-      fit,
-      recommendedContext: chosenCtx,
-      risk: chosenEst.risk,
-      headroomMb: Math.round(headroomMb),
-      predictedTps,
-      offload,
-      supportsToolCalling: true,
-      score,
-      reason,
-    }
-  })
-
-  recs.sort((a, b) => b.score - a.score)
-  return options.limit ? recs.slice(0, options.limit) : recs
 }

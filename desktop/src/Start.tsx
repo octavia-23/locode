@@ -66,7 +66,7 @@ export function Start({
   const hw = library?.hardware
   const rec = library?.models.find((m) => m.id === hw?.recommended)
   const quant =
-    rec?.quants?.find((q) => q.installed) || rec?.quants?.find((q) => q.id === rec.recommendedQuant)
+    rec?.quants?.find((q) => q.id === rec.recommendedQuant) || rec?.quants?.find((q) => q.installed)
   const installed = quant?.installed ?? rec?.installed
   const percent = local.total ? Math.floor(((local.bytes || 0) * 100) / local.total) : undefined
   const loading = local.loading
@@ -99,7 +99,7 @@ export function Start({
                 : 'Preparing local inference'
               : ready
                 ? 'Ready to use'
-                : hw
+                : quant?.fit==='heavy' ? 'Memory may be insufficient. Close other apps before loading.' : hw
                   ? 'Recommended for ' +
                     (hw.ram / 1024).toFixed(0) +
                     ' GB RAM' +

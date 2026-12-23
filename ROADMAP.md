@@ -8,9 +8,15 @@ Locode's goal is to get the **best possible performance and reliability out of A
 
 ---
 
-## Shipped on `main`
+## Implemented in the source tree
 
-Everything listed here is implemented, verified, and available on `main` today (current release: [`v0.2.1`](https://github.com/octavia-23/locode/releases/tag/v0.2.1)).
+This inventory describes the source tree. For packaged features, see the [release notes](https://github.com/octavia-23/locode/releases). Verification varies by feature and hardware.
+
+### What we verified
+
+- **Automated checks** cover candidate generation, memory budgets, mixed and split GGUF layouts, recommendations, recovery and benchmark caching.
+- **Hardware checks** on one RTX 4050 Laptop GPU cover LFM3 1.7B Q4_K_M and OLMoE 1B-7B Q3_K_M at 4,096 tokens. See the [reproduction steps and results](docs/rtx-4050-tuning.md).
+- **Experimental** configurations include larger MoEs, other accelerators and very low-bit variants. A file fitting in combined memory does not guarantee usable generation speed or coding quality.
 
 ### Local Inference & Hardware Efficiency
 - **Bundled offline Windows runtime:** Pinned Vulkan `llama.cpp` (`b13598`) and Node sidecar with SHA-256 verification, bound to `127.0.0.1` (`--no-webui --offline`), plus support for custom `llama.cpp`/CUDA builds, Strata, Ollama, and OpenAI-compatible endpoints.
@@ -39,11 +45,12 @@ Everything listed here is implemented, verified, and available on `main` today (
 
 ---
 
-## In Progress
+## Implemented with limited hardware coverage
 
-Active Wave 5 engineering work streams:
+- **Startup autotuning.** The managed server compares up to two eligible configurations on a cache miss. Subsequent loads can reuse the last working settings. Users can cancel loading. Results depend on other workloads and the engine build.
+- **Tensor-aware memory estimates.** GGUF offsets provide per-layer storage sizes for supported layouts. Runtime allocations, KV cache and headroom still require estimates. Hybrid placement depends on engine support for `--n-cpu-moe`.
+- **Model recommendations.** The library, discovery and onboarding share the same fit calculations, including context, quantization, available memory and mode. Before download, architecture information may be incomplete.
 
-- **MoE-aware hybrid offload & autotune:** Splitting GGUF memory estimates into attention/shared (GPU-resident) vs routed expert tensors (`--n-cpu-moe`) so 30B-A3B MoE models fit cleanly on 6–8 GB GPUs + 16–32 GB RAM without false OOM warnings.
 - **Runtime flag probing & prefix reuse:** Probing the installed `llama-server --help` capabilities (cached by path/mtime/size) to safely enable `--n-cpu-moe`, `--cache-reuse`, flash attention, and KV cache flags only when supported, plus ranked memory-safe candidate autotuning.
 - **Zero-VRAM local vector & hybrid search:** Pure-TypeScript incremental search index (`LocalVectorIndex` + `semantic_search` tool) combining BM25, sparse hashed character-trigram TF-IDF cosine similarity, and optional pluggable embeddings with RRF fusion — using **0 MB GPU VRAM** and excluding `.gitignore` and sensitive files.
 - **Prompt, rules & memory management UI:** Dedicated Prompt Manager for reusable templates (with `{{file}}`, `{{selection}}`, `{{diff}}`, `{{cwd}}` variables), editable `LOCODE.md`/`AGENTS.md` rules with live token overhead counts, and `ProjectMemory` inspection/cleanup.

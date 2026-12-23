@@ -298,7 +298,7 @@ export const CONTEXT_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072, 262144]
 export const MIN_CONTEXT = 2048
 export const MAX_CONTEXT = 262144
 
-export type SpeculativeMode = 'off' | 'draft-mtp' | 'ngram-mod'
+export type SpeculativeMode = 'off' | 'ngram-simple' | 'draft-mtp' | 'ngram-mod'
 
 export type EngineConfig = {
   preferredEngine?: 'auto' | 'llamacpp' | 'strata'
@@ -482,7 +482,10 @@ export function normalizeEngineConfig(raw?: EngineConfig): {
   const cacheTypeK = VALID_KV_TYPES.find((type) => type === raw?.cacheTypeK)
   const cacheTypeV = VALID_KV_TYPES.find((type) => type === raw?.cacheTypeV)
   const specType: SpeculativeMode | undefined =
-    raw?.specType === 'draft-mtp' || raw?.specType === 'ngram-mod' || raw?.specType === 'off'
+    raw?.specType === 'ngram-simple' ||
+    raw?.specType === 'draft-mtp' ||
+    raw?.specType === 'ngram-mod' ||
+    raw?.specType === 'off'
       ? raw.specType
       : undefined
   const specDraftMax =
@@ -532,7 +535,7 @@ export function normalizeEngineConfig(raw?: EngineConfig): {
     cacheTypeK,
     cacheTypeV,
     ...(strictAccuracy ? { strictAccuracy } : {}),
-    ...(specType && specType !== 'off' ? { specType } : {}),
+    ...(specType ? { specType } : {}),
     ...(specType === 'draft-mtp' && specDraftMax !== undefined ? { specDraftMax } : {}),
     reasoningBudget,
     extraArgs,

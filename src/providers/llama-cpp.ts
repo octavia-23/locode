@@ -169,14 +169,16 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
     onToken?: (token: string) => void,
     options?: import('./types.js').ChatOptions
   ): Promise<ChatProviderResponse> {
-    const formattedTools = tools.map(t => ({
-      type: 'function',
-      function: {
-        name: t.name,
-        description: t.description,
-        parameters: t.parameters
-      }
-    }));
+    const formattedTools = [...tools]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map(t => ({
+        type: 'function',
+        function: {
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters
+        }
+      }));
 
     const formattedMessages = messages.map(m => {
       const content = m.images && m.images.length > 0
@@ -219,7 +221,8 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
             repeat_penalty: options?.repeatPenalty ?? 1.0,
             max_tokens: options?.maxTokens || 4096,
             ...thinkingFields,
-            ...(this.runtime.getConfig().managed ? { cache_prompt: true } : {}),
+            ...(options?.grammar ? { grammar: options.grammar } : {}),
+            ...(this.runtime.getConfig().managed ? { cache_prompt: true, id_slot: 0 } : {}),
             stream: true,
             stream_options: { include_usage: true }
           }),
@@ -414,7 +417,8 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
         frequency_penalty: options?.frequencyPenalty ?? 0.0,
         repeat_penalty: options?.repeatPenalty ?? 1.0,
         max_tokens: options?.maxTokens || 4096,
-        ...(this.runtime.getConfig().managed ? { cache_prompt: true } : {}),
+        ...(options?.grammar ? { grammar: options.grammar } : {}),
+        ...(this.runtime.getConfig().managed ? { cache_prompt: true, id_slot: 0 } : {}),
         ...thinkingFields
       }),
       signal: fetchSignal

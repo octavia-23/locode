@@ -130,8 +130,7 @@ Host Environment:
 - Workspace Root: ${cwd}
 - Mode: ${isCloud ? 'Cloud Frontier (Deep reasoning & expanded context)' : 'Local Quantized (Fast surgical editing)'}
 ${isWindows ? `- Windows Shell Notice: Set shell to powershell for Windows PowerShell syntax in run_command. Do NOT use Linux/Unix CLI utilities like 'wc', 'cat', 'grep', 'ls -la', 'touch', or 'rm -rf' in 'run_command'. Use your built-in tools instead: 'view_file' (shows file content and total lines), 'search_code' (text/regex search), and 'list_dir' (directory listing).` : ''}
-${modeNote}${customRules}${memoryBlock}
-${repoMap ? `\n${repoMap}\n` : ''}
+
 Your core principles:
 1. LIVE INTERNET & WEB ACCESS:
    - You HAVE direct access to the live internet via \`search_web\` and \`fetch_web\`.
@@ -166,5 +165,5 @@ ${isCloud
    - NEVER delete, comment out, or weaken assertions or test cases in test files (e.g. assert, expect, assert_eq!, should) to make a test suite pass.
    - Test assertion deletion is strictly blocked at the harness level.
    - Always fix the root cause in the production implementation so that it genuinely satisfies all original test assertions without cutting corners.
-`;
+${modeNote}${customRules}${memoryBlock}${repoMap ? `\n${repoMap}\n` : ''}`;
 }

@@ -33,6 +33,7 @@ export interface ChatOptions {
   presencePenalty?: number;
   frequencyPenalty?: number;
   temperature?: number;
+  grammar?: string;
   signal?: AbortSignal;
   timeoutMs?: number;
   onReasoning?: (token: string) => void;

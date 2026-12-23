@@ -132,7 +132,7 @@ type EngineConfig = {
   cacheTypeK?: string
   cacheTypeV?: string
   strictAccuracy?: boolean
-  specType?: 'off' | 'draft-mtp' | 'ngram-mod'
+  specType?: 'off' | 'ngram-simple' | 'draft-mtp' | 'ngram-mod'
   specDraftMax?: number
   reasoningBudget?: number
   extraArgs?: string
@@ -4113,19 +4113,26 @@ function App() {
                       <label>
                         Speculative decoding
                         <select
-                          value={engineDraft.specType || 'off'}
+                          value={engineDraft.specType || 'auto'}
                           onChange={(e) => {
-                            const val = e.target.value as 'off' | 'draft-mtp' | 'ngram-mod'
+                            const val = e.target.value as
+                              | 'auto'
+                              | 'off'
+                              | 'ngram-simple'
+                              | 'draft-mtp'
+                              | 'ngram-mod'
                             setEngineDraft((prev) => ({
                               ...prev,
-                              specType: val === 'off' ? undefined : val,
+                              specType: val === 'auto' ? undefined : val,
                               specDraftMax: val === 'draft-mtp' ? (prev.specDraftMax ?? 1) : undefined,
                             }))
                           }}
                         >
-                          <option value="off">Off (default)</option>
+                          <option value="auto">Auto (ngram-simple lookup)</option>
+                          <option value="ngram-simple">ngram-simple (best for edits)</option>
                           <option value="draft-mtp">MTP built-in draft (n=1)</option>
-                          <option value="ngram-mod">n-gram self-draft</option>
+                          <option value="ngram-mod">n-gram mod</option>
+                          <option value="off">Off</option>
                         </select>
                       </label>
                       <label>

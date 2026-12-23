@@ -112,6 +112,7 @@ export type ServerCapabilities = {
   cacheRam?: boolean
   moeCacheFit?: boolean
   specType?: boolean
+  ngramSimple?: boolean
   draftMtp?: boolean
   specDraftNMax?: boolean
 }
@@ -134,7 +135,7 @@ export type RecoveryAttempt = {
   noRepack?: boolean
   cacheRam?: number
   fitOff?: boolean
-  specType?: 'draft-mtp' | 'ngram-mod'
+  specType?: 'ngram-simple' | 'draft-mtp' | 'ngram-mod'
   specDraftMax?: number
   strategy?: OffloadStrategy
   autoKv: boolean
@@ -189,7 +190,7 @@ export type OptimalLaunchPlan = {
   noRepack?: boolean
   cacheRam?: number
   fitOff?: boolean
-  specType?: 'draft-mtp' | 'ngram-mod'
+  specType?: 'ngram-simple' | 'draft-mtp' | 'ngram-mod'
   specDraftMax?: number
   strategy: OffloadStrategy
   estimate: MemoryEstimate
@@ -565,6 +566,7 @@ export function parseServerCapabilities(
     cacheRam: flagInHelp(text, '--cache-ram') || flagInHelp(text, '-cram'),
     moeCacheFit: flagInHelp(text, '--moe-cache-fit'),
     specType: flagInHelp(text, '--spec-type'),
+    ngramSimple: flagInHelp(text, '--spec-type') && /\bngram-simple\b/.test(text),
     draftMtp: flagInHelp(text, '--spec-type') && /\bdraft-mtp\b/.test(text),
     specDraftNMax: flagInHelp(text, '--spec-draft-n-max'),
   }
@@ -589,6 +591,7 @@ const DEFAULT_UNPROBED_CAPABILITIES: ServerCapabilities = {
   cacheRam: false,
   moeCacheFit: false,
   specType: false,
+  ngramSimple: false,
   draftMtp: false,
   specDraftNMax: false,
 }
@@ -796,11 +799,17 @@ export function buildRecoveryLadder(input: BuildRecoveryLadderInput): RecoveryAt
         : undefined)
     const specType =
       candidate.specType ??
-      (engine.specType === 'draft-mtp' && caps?.draftMtp === true
-        ? 'draft-mtp'
-        : engine.specType === 'ngram-mod' && caps?.specType === true
-          ? 'ngram-mod'
-          : undefined)
+      (engine.specType === 'off'
+        ? undefined
+        : engine.specType === 'draft-mtp' && caps?.draftMtp === true
+          ? 'draft-mtp'
+          : engine.specType === 'ngram-mod' && caps?.specType === true
+            ? 'ngram-mod'
+            : engine.specType === 'ngram-simple' && caps?.specType === true
+              ? 'ngram-simple'
+              : caps?.specType === true && caps?.ngramSimple !== false
+                ? 'ngram-simple'
+                : undefined)
     const specDraftMax =
       specType === 'draft-mtp'
         ? (candidate.specDraftMax ?? engine.specDraftMax ?? 1)

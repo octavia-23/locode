@@ -241,3 +241,53 @@ test('CUDA hybrid launch plan emits lazy/mmap/no-repack/cache-ram/fit flags and 
   assert.equal(lowCommit.risk, 'oom')
   assert.ok(lowCommit.warnings.some((w) => w.includes('commit memory')))
 })
+
+test('GGUF parser extracts attention.recurrent_layers and reduces KV cache to attention layers plus fixed state', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'locode-recurrent-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'hybrid.gguf')
+  const str = (s: string) => Buffer.concat([u64(s.length), Buffer.from(s)])
+  const kvStr = (k: string, v: string) => Buffer.concat([str(k), u32(8), str(v)])
+  const kvU32 = (k: string, v: number) => Buffer.concat([str(k), u32(4), u32(v)])
+  const flags = Array.from({ length: 40 }, (_, i) => (i % 4 === 3 ? 0 : 1))
+  const kvBoolArr = (k: string, arr: number[]) =>
+    Buffer.concat([str(k), u32(9), u32(7), u64(arr.length), Buffer.from(arr)])
+  const buf = Buffer.concat([
+    Buffer.from('GGUF'),
+    u32(3),
+    u64(0),
+    u64(8),
+    kvStr('general.architecture', 'qwen4exp'),
+    kvU32('qwen4exp.block_count', 40),
+    kvU32('qwen4exp.embedding_length', 2048),
+    kvU32('qwen4exp.attention.head_count', 16),
+    kvU32('qwen4exp.attention.head_count_kv', 2),
+    kvU32('qwen4exp.attention.key_length', 256),
+    kvU32('qwen4exp.attention.value_length', 256),
+    kvBoolArr('qwen4exp.attention.recurrent_layers', flags),
+  ])
+  await writeFile(path, buf)
+  const info = await inspectGGUF(path)
+  assert.equal(info.arch.attentionLayerCount, 10)
+  assert.equal(info.arch.recurrentLayerCount, 30)
+
+  const hybrid = estimateLoadMemory({
+    modelSizeBytes: 15e9,
+    arch: info.arch,
+    contextSize: 32768,
+    cacheTypeK: 'q8_0',
+    cacheTypeV: 'q8_0',
+    hardware: { totalRamMb: 16384, availableRamMb: 10000, totalVramMb: 6144, freeVramMb: 5080 },
+  })
+  const fullAttn = estimateLoadMemory({
+    modelSizeBytes: 15e9,
+    arch: { ...info.arch, attentionLayerCount: undefined, recurrentLayerCount: undefined },
+    contextSize: 32768,
+    cacheTypeK: 'q8_0',
+    cacheTypeV: 'q8_0',
+    hardware: { totalRamMb: 16384, availableRamMb: 10000, totalVramMb: 6144, freeVramMb: 5080 },
+  })
+  assert.equal(hybrid.kvLayerCount, 10)
+  assert.equal(hybrid.recurrentStateMb, 66)
+  assert.ok(hybrid.kvCacheMb < fullAttn.kvCacheMb * 0.35)
+})

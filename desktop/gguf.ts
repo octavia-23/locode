@@ -26,6 +26,8 @@ export type GGUFArchitectureInfo = {
   attentionHeadCountKv?: number
   keyLength?: number
   valueLength?: number
+  attentionLayerCount?: number
+  recurrentLayerCount?: number
   expertCount?: number
   expertUsedCount?: number
   expertFeedForwardLength?: number
@@ -271,7 +273,7 @@ function shouldCaptureKey(key: string): boolean {
   if (key.startsWith('general.') || key.startsWith('split.') || key.startsWith('clip.')) {
     return true
   }
-  return /\.(block_count|context_length|embedding_length|feed_forward_length|expert_count|expert_used_count|expert_feed_forward_length|expert_shared_count|expert_shared_feed_forward_length|leading_dense_block_count|attention\.head_count|attention\.head_count_kv|attention\.key_length|attention\.value_length)$/.test(
+  return /\.(block_count|context_length|embedding_length|feed_forward_length|expert_count|expert_used_count|expert_feed_forward_length|expert_shared_count|expert_shared_feed_forward_length|leading_dense_block_count|attention\.head_count|attention\.head_count_kv|attention\.key_length|attention\.value_length|attention\.full_attention_interval|attention\.sliding_window)$/.test(
     key,
   )
 }
@@ -391,6 +393,8 @@ function extractArchitecture(
   const expertCount = getNum('expert_count')
   const expertUsedCount = getNum('expert_used_count')
   const isMoe = Boolean(expertCount && expertCount > 1)
+  const attentionLayerCount = asPositiveNumber(metadata['_locode.attention_layer_count'])
+  const recurrentLayerCount = asPositiveNumber(metadata['_locode.recurrent_layer_count'])
   return {
     architecture,
     name: typeof metadata['general.name'] === 'string' ? metadata['general.name'] : undefined,
@@ -403,6 +407,8 @@ function extractArchitecture(
     attentionHeadCountKv: getNum('attention.head_count_kv'),
     keyLength: getNum('attention.key_length'),
     valueLength: getNum('attention.value_length'),
+    ...(attentionLayerCount !== undefined ? { attentionLayerCount } : {}),
+    ...(recurrentLayerCount !== undefined ? { recurrentLayerCount } : {}),
     expertCount,
     expertUsedCount,
     expertFeedForwardLength: getNum('expert_feed_forward_length'),
@@ -573,6 +579,44 @@ export async function inspectGGUF(
             throw new CorruptGGUFError(`Empty metadata key at index ${i} in GGUF header.`)
           }
           const valueType = await reader.readUInt32LE()
+          if (key.endsWith('.attention.recurrent_layers') && valueType === GGUFValueType.ARRAY) {
+            const elemType = await reader.readUInt32LE()
+            const countBig = await reader.readBigUInt64LE()
+            if (countBig > BigInt(Number.MAX_SAFE_INTEGER)) {
+              throw new CorruptGGUFError('GGUF array count exceeds safe bounds.')
+            }
+            const count = Number(countBig)
+            if (elemType === GGUFValueType.BOOL && count > 0 && count <= 8192) {
+              const bytes = await reader.readBytes(count)
+              let recurrent = 0
+              let attention = 0
+              for (let j = 0; j < count; j++) {
+                const flag = bytes[j]
+                if (flag > 1) {
+                  throw new CorruptGGUFError(`Invalid GGUF boolean byte (${flag}) in recurrent_layers.`)
+                }
+                if (flag === 1) recurrent++
+                else attention++
+              }
+              metadata['_locode.recurrent_layer_count'] = recurrent
+              metadata['_locode.attention_layer_count'] = attention
+            } else {
+              const elemSize = SCALAR_SIZES[elemType]
+              if (elemSize !== undefined) {
+                const total = count * elemSize
+                if (!Number.isSafeInteger(total)) {
+                  throw new CorruptGGUFError('GGUF array byte size overflows safe integer.')
+                }
+                await reader.skip(total)
+              } else {
+                for (let j = 0; j < Math.min(count, 500_000); j++) {
+                  await skipValue(reader, elemType, 1)
+                }
+              }
+            }
+            entriesRead++
+            continue
+          }
           const capture = shouldCaptureKey(key)
           if (capture) {
             const value = await readScalarOrString(reader, valueType, true)

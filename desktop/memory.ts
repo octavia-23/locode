@@ -177,6 +177,8 @@ export type MemoryEstimate = {
   weightsMb: number
   mmprojMb: number
   kvCacheMb: number
+  kvLayerCount?: number
+  recurrentStateMb?: number
   computeBufferMb: number
   gpuWeightsMb: number
   cpuWeightsMb: number
@@ -350,6 +352,8 @@ export function estimateLoadMemory(input: MemoryEstimateInput): MemoryEstimate {
 
   let totalLayers: number
   let kvCacheMb: number
+  let kvLayerCount: number | undefined
+  let recurrentStateMb = 0
   let embeddingLength: number
   if (hasExactKv && arch?.blockCount) {
     totalLayers = arch.blockCount
@@ -361,15 +365,25 @@ export function estimateLoadMemory(input: MemoryEstimateInput): MemoryEstimate {
       : 128
     const keyDim = arch.keyLength ?? defaultHeadDim
     const valDim = arch.valueLength ?? keyDim
+    // Hybrid recurrent architectures (e.g. Qwen4, Nemotron, Jamba) only allocate growing KV cache
+    // on full-attention layers; recurrent layers hold a small fixed-size state independent of context.
+    const effectiveKvLayers =
+      arch.attentionLayerCount && arch.attentionLayerCount > 0
+        ? Math.min(totalLayers, arch.attentionLayerCount)
+        : totalLayers
+    kvLayerCount = effectiveKvLayers
+    if (arch.recurrentLayerCount && arch.recurrentLayerCount > 0) {
+      recurrentStateMb = Math.max(32, Math.round(arch.recurrentLayerCount * 2.2 * 10) / 10)
+    }
     kvCacheMb =
-      (contextSize * totalLayers * nHeadKv * (keyDim * kBytes + valDim * vBytes)) / 1048576
+      (contextSize * effectiveKvLayers * nHeadKv * (keyDim * kBytes + valDim * vBytes)) / 1048576
   } else {
     const fallback = estimateFallbackLayersAndKv(weightsMb, contextSize, kBytes, vBytes)
     totalLayers = arch?.blockCount && arch.blockCount > 0 ? arch.blockCount : fallback.totalLayers
     kvCacheMb = fallback.kvCacheMb
     embeddingLength = arch?.embeddingLength ?? fallback.embeddingLength
   }
-  kvCacheMb = Math.max(1, Math.round(kvCacheMb * 10) / 10)
+  kvCacheMb = Math.max(1, Math.round((kvCacheMb + recurrentStateMb) * 10) / 10)
 
   // Compute buffer scales with batch/ubatch and model width; flash attention removes quadratic scratch memory.
   const baseCompute =
@@ -671,6 +685,8 @@ export function estimateLoadMemory(input: MemoryEstimateInput): MemoryEstimate {
     weightsMb,
     mmprojMb,
     kvCacheMb,
+    ...(kvLayerCount !== undefined ? { kvLayerCount } : {}),
+    ...(recurrentStateMb > 0 ? { recurrentStateMb } : {}),
     computeBufferMb,
     gpuWeightsMb,
     cpuWeightsMb,

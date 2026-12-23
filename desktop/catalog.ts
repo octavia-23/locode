@@ -305,9 +305,11 @@ export type EngineConfig = {
   serverPath?: string
   device?: string
   nGpuLayers?: number
+  cpuMoeLayers?: number
   threads?: number
   cacheTypeK?: string
   cacheTypeV?: string
+  strictAccuracy?: boolean
   specType?: SpeculativeMode
   specDraftMax?: number
   reasoningBudget?: number
@@ -440,9 +442,11 @@ export function normalizeEngineConfig(raw?: EngineConfig): {
   serverPath?: string
   device?: string
   nGpuLayers?: number
+  cpuMoeLayers?: number
   threads?: number
   cacheTypeK?: KvType
   cacheTypeV?: KvType
+  strictAccuracy?: boolean
   specType?: SpeculativeMode
   specDraftMax?: number
   reasoningBudget: number
@@ -464,6 +468,13 @@ export function normalizeEngineConfig(raw?: EngineConfig): {
     typeof raw?.nGpuLayers === 'number' && Number.isInteger(raw.nGpuLayers) && raw.nGpuLayers >= 0
       ? raw.nGpuLayers
       : undefined
+  const cpuMoeLayers =
+    typeof raw?.cpuMoeLayers === 'number' &&
+    Number.isInteger(raw.cpuMoeLayers) &&
+    raw.cpuMoeLayers >= 0
+      ? raw.cpuMoeLayers
+      : undefined
+  const strictAccuracy = raw?.strictAccuracy === true ? true : undefined
   const threads =
     typeof raw?.threads === 'number' && Number.isInteger(raw.threads) && raw.threads > 0
       ? raw.threads
@@ -516,9 +527,11 @@ export function normalizeEngineConfig(raw?: EngineConfig): {
     serverPath,
     device,
     nGpuLayers,
+    ...(cpuMoeLayers !== undefined ? { cpuMoeLayers } : {}),
     threads,
     cacheTypeK,
     cacheTypeV,
+    ...(strictAccuracy ? { strictAccuracy } : {}),
     ...(specType && specType !== 'off' ? { specType } : {}),
     ...(specType === 'draft-mtp' && specDraftMax !== undefined ? { specDraftMax } : {}),
     reasoningBudget,
@@ -533,9 +546,11 @@ export function normalizeEngineConfig(raw?: EngineConfig): {
     serverPath,
     device,
     nGpuLayers,
+    ...(cpuMoeLayers !== undefined ? { cpuMoeLayers } : {}),
     threads,
     cacheTypeK,
     cacheTypeV,
+    ...(strictAccuracy ? { strictAccuracy } : {}),
     ...(specType ? { specType } : {}),
     ...(specDraftMax !== undefined ? { specDraftMax } : {}),
     reasoningBudget,
@@ -630,6 +645,7 @@ export function buildKvFallbackPlan(
   explicitCacheTypeK?: KvType,
   explicitCacheTypeV?: KvType,
   hasExtraKvFlag: boolean = false,
+  strictAccuracy: boolean = false,
 ): KvAttempt[] {
   if (hasExtraKvFlag || explicitCacheTypeK || explicitCacheTypeV) {
     return [{ cacheTypeK: explicitCacheTypeK, cacheTypeV: explicitCacheTypeV, auto: false }]
@@ -638,6 +654,12 @@ export function buildKvFallbackPlan(
     return [{ cacheTypeK: undefined, cacheTypeV: undefined, auto: false }]
   }
   if (freeDedicatedMb <= 8192 && contextSize >= 16384) {
+    if (strictAccuracy) {
+      return [
+        { cacheTypeK: 'q8_0', cacheTypeV: 'q8_0', auto: true },
+        { cacheTypeK: undefined, cacheTypeV: undefined, auto: false },
+      ]
+    }
     return [
       { cacheTypeK: 'q8_0', cacheTypeV: 'q8_0', auto: true },
       { cacheTypeK: 'q4_0', cacheTypeV: 'q4_0', auto: true },
@@ -645,6 +667,12 @@ export function buildKvFallbackPlan(
     ]
   }
   if (freeDedicatedMb > 8192 && contextSize >= 65536) {
+    if (strictAccuracy) {
+      return [
+        { cacheTypeK: undefined, cacheTypeV: undefined, auto: false },
+        { cacheTypeK: 'q8_0', cacheTypeV: 'q8_0', auto: true },
+      ]
+    }
     return [
       { cacheTypeK: undefined, cacheTypeV: undefined, auto: false },
       { cacheTypeK: 'q8_0', cacheTypeV: 'q8_0', auto: true },

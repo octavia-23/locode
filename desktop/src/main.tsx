@@ -127,9 +127,11 @@ type EngineConfig = {
   serverPath?: string
   device?: string
   nGpuLayers?: number
+  cpuMoeLayers?: number
   threads?: number
   cacheTypeK?: string
   cacheTypeV?: string
+  strictAccuracy?: boolean
   specType?: 'off' | 'draft-mtp' | 'ngram-mod'
   specDraftMax?: number
   reasoningBudget?: number
@@ -4075,6 +4077,37 @@ function App() {
                           <option value="q8_0">q8_0 (less VRAM)</option>
                           <option value="q4_0">q4_0 (smallest, enables 256K)</option>
                           <option value="bf16">bf16</option>
+                        </select>
+                      </label>
+                      <label>
+                        CPU MoE layers (--n-cpu-moe)
+                        <input
+                          type="number"
+                          min={0}
+                          placeholder="Auto"
+                          value={engineDraft.cpuMoeLayers ?? ''}
+                          onChange={(e) =>
+                            setEngineDraft((prev) => ({
+                              ...prev,
+                              cpuMoeLayers:
+                                e.target.value === '' ? undefined : Number(e.target.value),
+                            }))
+                          }
+                        />
+                      </label>
+                      <label>
+                        Hallucination guard
+                        <select
+                          value={engineDraft.strictAccuracy ? 'strict' : 'balanced'}
+                          onChange={(e) =>
+                            setEngineDraft((prev) => ({
+                              ...prev,
+                              strictAccuracy: e.target.value === 'strict' ? true : undefined,
+                            }))
+                          }
+                        >
+                          <option value="balanced">Balanced (allow q4_0 KV)</option>
+                          <option value="strict">Strict (avoid q4_0 KV)</option>
                         </select>
                       </label>
                       <label>

@@ -261,6 +261,10 @@ export async function discoverLocalModels(
         skipped.push({ path: full, reason: 'Vision projector (mmproj)' })
         continue
       }
+      if (/[-_.]ngram[-_.]/i.test(entry.name)) {
+        skipped.push({ path: full, reason: 'Auxiliary n-gram embedding table' })
+        continue
+      }
       const splitName = parseSplitFileName(full)
       if (splitName && splitName.index > 1) {
         skipped.push({ path: full, reason: `Secondary split shard (${splitName.index}/${splitName.count})` })

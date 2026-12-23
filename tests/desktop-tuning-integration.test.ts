@@ -342,3 +342,40 @@ test('speculative decoding capability probe, config normalization, and 256K pres
   assert.equal(overridden.filter((a) => a === '--spec-type').length, 1)
   assert.equal(overridden.includes('draft-mtp'), false)
 })
+
+test('balanced preset is less restrictive while strictAccuracy removes q4_0 KV fallback and cpuMoeLayers overrides auto', async () => {
+  const { buildKvFallbackPlan, normalizeEngineConfig, resolveOptimizationPreset } = await import(
+    '../desktop/catalog.js'
+  )
+  const balanced = resolveOptimizationPreset('balanced')
+  assert.equal(balanced.vramHeadroomMb, 576)
+  assert.equal(balanced.gpuOffloadBias, 0.92)
+  assert.equal(balanced.maxAutoContext, 65536)
+
+  const strictPlan = buildKvFallbackPlan(6144, 65536, undefined, undefined, false, true)
+  assert.equal(strictPlan.some((a) => a.cacheTypeK === 'q4_0'), false)
+  assert.equal(strictPlan[0].cacheTypeK, 'q8_0')
+
+  const norm = normalizeEngineConfig({ cpuMoeLayers: 31, strictAccuracy: true })
+  assert.equal(norm.cpuMoeLayers, 31)
+  assert.equal(norm.strictAccuracy, true)
+
+  const caps = parseServerCapabilities('--n-cpu-moe N\n--flash-attn\n', 'llama-server.exe', true)
+  const plan = buildOptimalLaunchPlan({
+    hardware: {
+      totalRamMb: 16384,
+      availableRamMb: 9000,
+      totalVramMb: 6144,
+      freeVramMb: 5920,
+      device: 'CUDA0',
+      logicalCores: 12,
+    },
+    modelSizeBytes: 15e9,
+    arch: { architecture: 'qwen4exp', isMoe: true, expertCount: 256, blockCount: 41 },
+    contextSize: 8192,
+    engine: { cpuMoeLayers: 31, strictAccuracy: true },
+    capabilities: caps,
+  })
+  assert.equal(plan.cpuMoeLayers, 31)
+  assert.ok(plan.extraArgs.includes('--n-cpu-moe') && plan.extraArgs.includes('31'))
+})

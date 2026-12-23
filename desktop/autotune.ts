@@ -189,8 +189,9 @@ export function buildOptimalLaunchPlan(input: OptimalLaunchPlanInput): OptimalLa
   let cacheTypeV = engine.cacheTypeV
   if (!hasExplicitKv && canUseQuantKv) {
     if (preset.preferQuantizedKv && preset.defaultKv) {
-      cacheTypeK = preset.defaultKv
-      cacheTypeV = preset.defaultKv
+      const autoKv = engine.strictAccuracy && preset.defaultKv === 'q4_0' ? 'q8_0' : preset.defaultKv
+      cacheTypeK = autoKv
+      cacheTypeV = autoKv
     } else if (isDedicated && hw.freeVramMb <= 8192 && (contextSize >= 16384 || hasLargeLazyTable)) {
       cacheTypeK = 'q8_0'
       cacheTypeV = 'q8_0'
@@ -236,6 +237,36 @@ export function buildOptimalLaunchPlan(input: OptimalLaunchPlanInput): OptimalLa
   if (isCpu) {
     nGpuLayers = 0
     strategy = 'cpu-only'
+  } else if (
+    !hasExtraCpuMoe &&
+    engine.cpuMoeLayers !== undefined &&
+    caps?.nCpuMoe === true
+  ) {
+    nGpuLayers = engine.nGpuLayers ?? layersTotal
+    cpuMoeLayers = Math.min(layersTotal, Math.max(0, engine.cpuMoeLayers))
+    strategy = cpuMoeLayers > 0 ? 'moe-hybrid' : 'full-gpu'
+    effectiveEstimate = estimateLoadMemory({
+      modelSizeBytes: input.modelSizeBytes,
+      contextSize,
+      cacheTypeK,
+      cacheTypeV,
+      batchSize,
+      ubatchSize,
+      flashAttn,
+      mmprojSizeBytes: input.mmprojSizeBytes,
+      nGpuLayers,
+      cpuMoeLayers,
+      arch: input.arch,
+      hardware: {
+        totalRamMb: hw.totalRamMb,
+        availableRamMb: hw.availableRamMb,
+        commitFreeMb: hw.commitFreeMb,
+        totalVramMb: isDedicated ? hw.totalVramMb : 0,
+        freeVramMb: isDedicated ? hw.freeVramMb : 0,
+        isUnifiedMemory: hw.isUnifiedMemory,
+      },
+      optimizationMode: mode,
+    })
   } else if (
     !hasExplicitLayers &&
     !hasExtraCpuMoe &&

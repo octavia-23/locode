@@ -927,13 +927,34 @@ export function buildRecoveryLadder(input: BuildRecoveryLadderInput): RecoveryAt
           engine.cacheTypeK,
           engine.cacheTypeV,
           hasExtraKvFlag,
+          engine.strictAccuracy,
         )
       : preset.preferQuantizedKv && preset.defaultKv
         ? [
-            { cacheTypeK: preset.defaultKv, cacheTypeV: preset.defaultKv, auto: true },
-            ...buildKvFallbackPlan(freeDedicatedMb, contextSize, undefined, undefined, false),
+            {
+              cacheTypeK:
+                engine.strictAccuracy && preset.defaultKv === 'q4_0' ? 'q8_0' : preset.defaultKv,
+              cacheTypeV:
+                engine.strictAccuracy && preset.defaultKv === 'q4_0' ? 'q8_0' : preset.defaultKv,
+              auto: true,
+            },
+            ...buildKvFallbackPlan(
+              freeDedicatedMb,
+              contextSize,
+              undefined,
+              undefined,
+              false,
+              engine.strictAccuracy,
+            ),
           ]
-        : buildKvFallbackPlan(freeDedicatedMb, contextSize, undefined, undefined, false)
+        : buildKvFallbackPlan(
+            freeDedicatedMb,
+            contextSize,
+            undefined,
+            undefined,
+            false,
+            engine.strictAccuracy,
+          )
 
     const primaryNgl = engine.nGpuLayers ?? 999
     // When a model is MoE and hybrid offload is viable on this GPU, try moe-hybrid first
@@ -941,7 +962,13 @@ export function buildRecoveryLadder(input: BuildRecoveryLadderInput): RecoveryAt
     const moePrimary = (() => {
       if (hasExplicitLayers || hasExtraCpuMoe || freeDedicatedMb <= 0 || caps?.nCpuMoe !== true)
         return undefined
-      const probeKvK = hasExplicitKv ? engine.cacheTypeK : preset.preferQuantizedKv ? preset.defaultKv : 'q8_0'
+      const probeKvK = hasExplicitKv
+        ? engine.cacheTypeK
+        : preset.preferQuantizedKv
+          ? engine.strictAccuracy && preset.defaultKv === 'q4_0'
+            ? 'q8_0'
+            : preset.defaultKv
+          : 'q8_0'
       const probeKvV = hasExplicitKv ? engine.cacheTypeV : preset.preferQuantizedKv ? preset.defaultKv : 'q8_0'
       const probeFa = resolveFlashAttnCompatibility({
         backend,
@@ -977,12 +1004,16 @@ export function buildRecoveryLadder(input: BuildRecoveryLadderInput): RecoveryAt
     })()
 
     if (moePrimary) {
+      const targetCpuMoe =
+        engine.cpuMoeLayers !== undefined
+          ? Math.min(layersTotal, Math.max(0, engine.cpuMoeLayers))
+          : moePrimary.est.recommendedCpuMoeLayers
       const steps = Array.from(
-        new Set([
-          moePrimary.est.recommendedCpuMoeLayers,
-          Math.min(layersTotal, moePrimary.est.recommendedCpuMoeLayers + 4),
-          layersTotal,
-        ]),
+        new Set(
+          engine.cpuMoeLayers !== undefined
+            ? [targetCpuMoe, layersTotal]
+            : [targetCpuMoe, Math.min(layersTotal, targetCpuMoe + 4), layersTotal],
+        ),
       )
       for (const cpuMoe of steps) {
         pushAttempt({

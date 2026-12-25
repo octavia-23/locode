@@ -64,6 +64,8 @@ export type SplitPaneProps = {
   storageKey?: string
   collapsed?: boolean
   collapseSide?: 'primary' | 'secondary'
+  exitingSecondary?: boolean
+  retainSecondary?: boolean
   sizeSide?: 'primary' | 'secondary'
   className?: string
   handleLabel?: string
@@ -83,6 +85,8 @@ export default function SplitPane({
   storageKey,
   collapsed = false,
   collapseSide = 'primary',
+  exitingSecondary = false,
+  retainSecondary = false,
   sizeSide = 'primary',
   className,
   handleLabel,
@@ -289,7 +293,7 @@ export default function SplitPane({
       ? { flex: `0 0 ${currentSize}px`, [dimensionKey]: currentSize }
       : undefined
   const secondaryStyle =
-    !hideSecondary && sizeSide === 'secondary' && !hidePrimary
+    (!hideSecondary || exitingSecondary) && sizeSide === 'secondary' && !hidePrimary
       ? { flex: `0 0 ${currentSize}px`, [dimensionKey]: currentSize }
       : undefined
 
@@ -334,10 +338,13 @@ export default function SplitPane({
         </div>
       )}
 
-      {!hideSecondary && (
+      {(!hideSecondary || exitingSecondary || retainSecondary) && (
         <div
-          className={'splitPaneSlot' + (sizeSide === 'secondary' && !hidePrimary ? ' fixed' : ' flex')}
+          className={'splitPaneSlot' + (sizeSide === 'secondary' && !hidePrimary ? ' fixed' : ' flex') +
+            (exitingSecondary ? ' exiting' : '')}
           style={secondaryStyle}
+          hidden={hideSecondary && !exitingSecondary}
+          inert={exitingSecondary || undefined}
         >
           {secondary}
         </div>

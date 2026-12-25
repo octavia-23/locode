@@ -20,7 +20,7 @@ import {
   indentOnInput,
 } from '@codemirror/language'
 import { languages } from '@codemirror/language-data'
-import { defaultKeymap, history, historyKeymap } from '@codemirror/commands'
+import { defaultKeymap, history, historyKeymap, isolateHistory } from '@codemirror/commands'
 import {
   search,
   openSearchPanel,
@@ -42,7 +42,6 @@ import {
   Save,
   Search,
   WrapText,
-  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
@@ -81,12 +80,6 @@ function palette(dark: boolean) {
   )
 }
 
-export type EditorTab = {
-  path: string
-  dirty?: boolean
-  pinned?: boolean
-}
-
 export type CodeImageData = {
   url: string
   mime?: string
@@ -102,6 +95,7 @@ export type CodeProps = {
   path: string
   dark: boolean
   revision: number
+  visible: boolean
   attach: (path: string) => void
   onSave?: (
     path: string,
@@ -109,10 +103,6 @@ export type CodeProps = {
     meta?: CodeSaveMeta,
   ) => Promise<CodeSaveMeta | void>
   onDirtyChange?: (path: string, dirty: boolean) => void
-  tabs?: EditorTab[]
-  activeTab?: string
-  onSelectTab?: (path: string) => void
-  onCloseTab?: (path: string) => void
   onAskSelection?: (path: string, selection: string, startLine: number, endLine: number) => void
   imageData?: CodeImageData
   largeFileThresholdBytes?: number
@@ -162,13 +152,10 @@ export default function Code({
   path,
   dark,
   revision,
+  visible,
   attach,
   onSave,
   onDirtyChange,
-  tabs,
-  activeTab,
-  onSelectTab,
-  onCloseTab,
   onAskSelection,
   imageData,
   largeFileThresholdBytes = DEFAULT_LARGE_FILE_BYTES,
@@ -215,8 +202,7 @@ export default function Code({
   const onDirtyChangeRef = useRef(onDirtyChange)
   const pathRef = useRef(path)
   const canEditRef = useRef(false)
-  const loadedKeyRef = useRef('')
-  const lastReloadTickRef = useRef(0)
+  const loadedRevision = useRef<{ revision: number; reloadTick: number } | null>(null)
   const loadedLangKeyRef = useRef('')
   const savedTimerRef = useRef<number | undefined>(undefined)
 
@@ -269,6 +255,7 @@ export default function Code({
     if (!saveFn || !currentDoc || savingRef.current || !canEditRef.current) return
     if (currentDoc.sensitive) return
     const nextText = editor.current ? editor.current.state.doc.toString() : contentRef.current
+    editor.current?.dispatch({ annotations: isolateHistory.of('full') })
     savingRef.current = true
     setSaving(true)
     setError('')
@@ -278,7 +265,6 @@ export default function Code({
         hash: currentDoc.hash,
       })
       baselineRef.current = nextText
-      contentRef.current = nextText
       const nextSize = new Blob([nextText]).size
       const mergedMeta =
         savedMeta && typeof savedMeta === 'object'
@@ -294,8 +280,8 @@ export default function Code({
         return updated
       })
       setExternalChange(false)
-      updateDirty(false)
-      setSavedNotice(true)
+      updateDirty(contentRef.current !== nextText)
+      setSavedNotice(contentRef.current === nextText)
       if (savedTimerRef.current) window.clearTimeout(savedTimerRef.current)
       savedTimerRef.current = window.setTimeout(() => setSavedNotice(false), 1800)
     } catch (e) {
@@ -315,45 +301,33 @@ export default function Code({
     }
   }, [])
 
-  // Reset per-file UI state when switching files
+  // Refresh only the visible file. A hidden editor checks the latest revision when reopened.
   useEffect(() => {
-    setPreviewMode(false)
-    setAllowLargeEdit(false)
-    setZoomActual(false)
-    setExternalChange(false)
-    setSavedNotice(false)
-    setSelection(null)
-    setPos('1:1')
-    setError('')
-    updateDirty(false, path)
-  }, [path, updateDirty])
-
-  // Load file contents (unless binary image already provided via prop)
-  useEffect(() => {
-    if (imageData?.url && !isSvg) {
-      setDoc(undefined)
-      setError('')
-      return
-    }
-    const key = `${cwd}::${path}`
-    const isReload = reloadTick !== lastReloadTickRef.current
-    lastReloadTickRef.current = reloadTick
-    const isExternalRefresh = loadedKeyRef.current === key && !isReload
-    if (isExternalRefresh && dirtyRef.current) {
-      setExternalChange(true)
-      return
-    }
+    if (!visible || saving || (imageData?.url && !isSvg)) return
+    const loaded = loadedRevision.current
+    if (loaded?.revision === revision && loaded.reloadTick === reloadTick) return
+    const isRefresh = loaded !== null && loaded.reloadTick === reloadTick
     let live = true
     setError('')
-    if (!isExternalRefresh) setDoc(undefined)
     request<Doc>({ op: 'read', cwd, path })
       .then((d) => {
         if (!live) return
-        loadedKeyRef.current = key
-        loadedLangKeyRef.current = ''
+        if (savingRef.current) return
+        loadedRevision.current = { revision, reloadTick }
+        if (isRefresh && d.text === baselineRef.current && d.sensitive === docRef.current?.sensitive) {
+          setExternalChange(false)
+          setDoc(d)
+          return
+        }
+        if (isRefresh && dirtyRef.current) {
+          setExternalChange(true)
+          return
+        }
         baselineRef.current = d.text
         contentRef.current = d.text
         setExternalChange(false)
+        setSelection(null)
+        setPos('1:1')
         updateDirty(false, path)
         setDoc(d)
         setDocVersion((v) => v + 1)
@@ -365,7 +339,11 @@ export default function Code({
     return () => {
       live = false
     }
-  }, [cwd, path, revision, reloadTick, imageData?.url, isSvg, updateDirty])
+  }, [cwd, path, revision, reloadTick, imageData?.url, isSvg, updateDirty, visible, saving])
+
+  useEffect(() => {
+    if (visible) editor.current?.requestMeasure()
+  }, [visible])
 
   // Mount CodeMirror once per disk load / file / preview switch; reconfigure via compartments
   // (Saving updates doc metadata without bumping docVersion, preserving cursor/scroll/history.)
@@ -540,64 +518,14 @@ export default function Code({
   }
 
   function reloadFromDisk() {
-    setExternalChange(false)
-    updateDirty(false)
     setReloadTick((t) => t + 1)
   }
 
-  const currentTabPath = activeTab || path
   const imgMeta = imageData || doc
   const fileSize = imgMeta?.size
 
   return (
     <div className="reader" onKeyDown={onReaderKeyDown}>
-      {tabs && tabs.length > 0 && (
-        <div className="editorTabs" role="tablist" aria-label="Open files">
-          {tabs.map((tab) => {
-            const isActive = tab.path === currentTabPath
-            const isDirty = Boolean(tab.dirty || (isActive && dirty))
-            return (
-              <div
-                key={tab.path}
-                className={'editorTab' + (isActive ? ' active' : '') + (tab.pinned ? ' pinned' : '')}
-                role="tab"
-                aria-selected={isActive}
-                title={tab.path}
-                onMouseDown={(e) => {
-                  if (e.button === 1 && onCloseTab) {
-                    e.preventDefault()
-                    onCloseTab(tab.path)
-                  }
-                }}
-              >
-                <button
-                  type="button"
-                  className="editorTabLabel"
-                  onClick={() => onSelectTab?.(tab.path)}
-                >
-                  {isDirty && <span className="unsavedDot" aria-label="Unsaved changes" />}
-                  <span>{basename(tab.path)}</span>
-                </button>
-                {onCloseTab && (
-                  <button
-                    type="button"
-                    className="editorTabClose"
-                    title={`Close ${basename(tab.path)}`}
-                    aria-label={`Close ${basename(tab.path)}`}
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      onCloseTab(tab.path)
-                    }}
-                  >
-                    <X />
-                  </button>
-                )}
-              </div>
-            )
-          })}
-        </div>
-      )}
-
       <div className="readerBar">
         <span title={path}>
           {dirty && <span className="unsavedDot" aria-label="Unsaved changes" />}
@@ -792,10 +720,10 @@ export default function Code({
         <span className={dirty ? 'dirtyLabel' : ''}>
           {saving
             ? 'Saving…'
-            : savedNotice
-              ? 'Saved'
-              : dirty
-                ? 'Unsaved'
+            : dirty
+              ? 'Unsaved'
+              : savedNotice
+                ? 'Saved'
                 : canEdit
                   ? 'Editable'
                   : 'Read only'}

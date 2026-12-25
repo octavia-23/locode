@@ -42,6 +42,7 @@ type Props = {
   connected: boolean
   model: string
   configured: boolean
+  hasProject: boolean
   creating: boolean
   open: () => void
   models: () => void
@@ -56,6 +57,7 @@ export function Start({
   connected,
   model,
   configured,
+  hasProject,
   creating,
   open,
   models,
@@ -65,86 +67,98 @@ export function Start({
 }: Props) {
   const hw = library?.hardware
   const rec = library?.models.find((m) => m.id === hw?.recommended)
+  const recommendedQuant = rec?.quants?.find((q) => q.id === rec.recommendedQuant)
   const quant =
-    rec?.quants?.find((q) => q.id === rec.recommendedQuant) || rec?.quants?.find((q) => q.installed)
+    (recommendedQuant?.installed ? recommendedQuant : rec?.quants?.find((q) => q.installed)) ||
+    recommendedQuant || rec?.quants?.find((q) => q.id === rec.defaultQuant)
   const installed = quant?.installed ?? rec?.installed
-  const percent = local.total ? Math.floor(((local.bytes || 0) * 100) / local.total) : undefined
+  const percent = local.total && local.total > 0
+    ? Math.min(100, Math.max(0, Math.floor(((local.bytes || 0) * 100) / local.total)))
+    : undefined
   const loading = local.loading
   const ready = connected && configured && !loading
+  let modelTitle = 'Connecting to the engine…'
+  if (loading) modelTitle = local.text || 'Preparing model…'
+  else if (ready) modelTitle = model
+  else if (connected) modelTitle = rec?.name ?? (library ? 'Find a model' : 'Checking hardware…')
+  const hardware = hw && [
+    hw.ram > 0 ? Math.round(hw.ram / 1024) + ' GB RAM' : '',
+    hw.vram > 0 ? Math.round(hw.vram / 1024) + ' GB VRAM' : hw.gpu,
+  ].filter(Boolean).join(' · ')
+  const partial = quant?.partial ?? rec?.partial
+  const showRecommendedAction = connected && !ready && !loading && Boolean(rec)
+  const downloadSize = ((quant?.size ?? rec?.size ?? 0) / 1e9).toFixed(2) + ' GB'
+  const downloadLabel = (partial ? 'Resume' : 'Download') + ' · ' + downloadSize
+  let detail = library ? 'Browse local models or import a GGUF file.' : 'Detecting memory and graphics'
+  if (loading) detail = percent === undefined ? 'Preparing local inference' : 'Downloading model'
+  else if (ready) detail = 'Ready to use'
+  else if (quant?.fit === 'heavy') detail = 'This model may need more memory than your system has available.'
+  else if (rec && hardware) detail = hardware
+
+  function modelAction() {
+    if (loading) command({ type: 'cancelLoad' })
+    else if (!ready && connected && rec) command({ type: 'load', modelId: rec.id, quantId: quant?.id })
+    else models()
+  }
+
   return (
-    <section className="start">
-      <Landscape dark={dark} />
-      <h1>{ready ? 'Make your first edit' : 'Welcome to Locode'}</h1>
-      <p>
-        {ready
-          ? 'Try a guided task in a fresh folder, or open your own project.'
-          : loading
-            ? 'Getting your model ready. You can open a project while you wait.'
-            : 'Choose a model to start coding on your computer.'}
-      </p>
-      <div className={'setupStrip' + (ready ? ' loaded' : '')}>
-        <div className="setupBadge">{ready ? <Check /> : <Cpu />}</div>
-        <div className="setupInfo">
-          <strong>
-            {loading
-              ? local.text
-              : ready
-                ? model
-                : rec?.name || (connected ? 'Checking hardware…' : 'Connecting…')}
-          </strong>
-          <small>
-            {loading
-              ? percent !== undefined
-                ? percent + '% downloaded'
-                : 'Preparing local inference'
-              : ready
-                ? 'Ready to use'
-                : quant?.fit==='heavy' ? 'Memory may be insufficient. Close other apps before loading.' : hw
-                  ? 'Recommended for ' +
-                    (hw.ram / 1024).toFixed(0) +
-                    ' GB RAM' +
-                    (hw.vram ? ' · ' + (hw.vram / 1024).toFixed(0) + ' GB VRAM' : ' · ' + hw.gpu)
-                  : 'Detecting memory and graphics'}
-          </small>
-          {loading && <progress max={100} value={percent} />}
-        </div>
-        {loading ? (
-          <button onClick={() => command({ type: 'cancelLoad' })}>
-            <X />
-            Cancel
-          </button>
-        ) : ready ? (
-          <button onClick={models}>Change model</button>
-        ) : (
-          rec && (
-            <button
-              className="primary"
-              disabled={!connected}
-              onClick={() => command({ type: 'load', modelId: rec.id, quantId: quant?.id })}
-            >
-              {installed ? (
-                <>
-                  <Play />
-                  Load model
-                </>
-              ) : (
-                <>
-                  <Download />
-                  {quant?.partial ? 'Resume' : 'Download'} ·{' '}
-                  {((quant?.size ?? rec.size) / 1e9).toFixed(2)} GB
-                </>
-              )}
+    <section className="start" aria-labelledby="start-title">
+      <div className="startHero">
+        <div className="startIntro">
+          <h1 id="start-title">{ready ? 'Ready to code' : 'Welcome to Locode'}</h1>
+          <p>
+            {ready
+              ? 'Open your own project or try a guided edit in a sample folder.'
+              : 'Choose a model to start coding on your computer.'}
+          </p>
+          <div className="startActions">
+            <button className={ready ? 'primary' : 'startSecondary'} onClick={open} disabled={creating}>
+              <FolderOpen />
+              Open a project
             </button>
-          )
-        )}
+            <button onClick={skip} disabled={creating}>
+              {hasProject ? 'Back to chat' : ready ? 'Continue to chat' : 'Skip setup'}
+              <ArrowRight />
+            </button>
+          </div>
+        </div>
+        <div className="startArtwork">
+          <Landscape dark={dark} />
+        </div>
+      </div>
+      <div className={'setupStrip' + (ready ? ' loaded' : '')}>
+        <div className="setupBadge" aria-hidden="true">
+          {loading ? <span className="runSignal" /> : ready ? <Check /> : <Cpu />}
+        </div>
+        <div className="setupInfo">
+          <strong role="status">{modelTitle}</strong>
+          <div className="setupDetail">
+            {detail}
+            {loading && percent !== undefined && <span>{percent}%</span>}
+          </div>
+          {loading && <progress aria-label="Model setup progress" max={100} value={percent} />}
+        </div>
+        <div className="setupActions">
+          <button onClick={modelAction} className={showRecommendedAction ? 'primary' : 'startSecondary'} disabled={creating}>
+            {loading ? <><X />Cancel</> : ready ? 'Change model' : showRecommendedAction
+              ? installed ? <><Play />Load model</>
+                : <><Download />{downloadLabel}</>
+              : <><HardDrive />Browse models</>}
+          </button>
+          {showRecommendedAction && <button onClick={models}>Browse models</button>}
+        </div>
       </div>
       {!loading && local.text && (
         <p className="startError" role="alert">
           {local.text}
         </p>
       )}
-      {ready ? (
-        <>
+      {ready && (
+        <section className="startSamples" aria-labelledby="samples-title">
+          <div className="startSamplesHead">
+            <h2 id="samples-title">Guided projects</h2>
+            <div className="startHint"><ShieldCheck /> Review changes before applying them</div>
+          </div>
           <div className="samples">
             {demos.map((d) => (
               <button
@@ -158,34 +172,18 @@ export function Start({
                     <path fill="currentColor" fillRule="evenodd" stroke="none" d={d.art} />
                   </svg>
                 </span>
-                <small>{d.tag}</small>
-                <strong>{d.title}</strong>
-                <span>{d.text}</span>
-                <ArrowRight />
+                <span className="sampleInfo">
+                  <small>{d.tag}</small>
+                  <strong>{d.title}</strong>
+                  <span>{d.text}</span>
+                </span>
+                <ArrowRight className="sampleArrow" aria-hidden="true" />
               </button>
             ))}
           </div>
-          <div className="startHint">
-            <ShieldCheck />
-            Review the diff before any edit is applied.
-          </div>
-        </>
-      ) : (
-        <div className="startOptions">
-          <button disabled={loading} onClick={models}>
-            <HardDrive />
-            Other models or GGUF
-          </button>
-          <button onClick={skip}>
-            Skip setup
-            <ArrowRight />
-          </button>
-        </div>
+          {creating && <p className="startHint" role="status">Preparing the sample project…</p>}
+        </section>
       )}
-      <button className="openOwn" onClick={open}>
-        <FolderOpen />
-        Open a project
-      </button>
     </section>
   )
 }

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   chatsApi,
   inferenceApi,
@@ -30,6 +30,7 @@ import {
   Activity,
   Archive,
   ArchiveRestore,
+  ArrowLeft,
   ArrowUp,
   BookOpen,
   Box,
@@ -52,8 +53,6 @@ import {
   ListPlus,
   MessageSquare,
   Minus,
-  Monitor,
-  Moon,
   PanelLeft,
   Paperclip,
   Pencil,
@@ -66,7 +65,6 @@ import {
   ShieldCheck,
   Square,
   SquarePen,
-  Sun,
   Trash2,
   X,
   Zap,
@@ -84,8 +82,13 @@ import mark from '../mark.svg'
 import './style.css'
 import { Patch, type PatchData } from './Patch'
 import CommandPalette, { type PaletteCommand } from './CommandPalette'
-import { AssistantContent, WorkspaceChatImage } from './ChatImages'
+import ChatSearch from './ChatSearch'
+import { AssistantContent, AssistantFrame, WorkspaceChatImage } from './ChatImages'
 import SplitPane, { usePersistedSize } from './SplitPane'
+import ModalLayer from './ModalLayer'
+import SettingsPanel, { type ThemePref } from './SettingsPanel'
+import ComposerPicker, { type ComposerChoice } from './ComposerPicker'
+import ConversationScroll from './ConversationScroll'
 import { ErrorBoundary } from './ErrorBoundary'
 import {
   ContextMeter,
@@ -203,6 +206,7 @@ type Metrics = { tokens: number; prefillTps?: number; genTps?: number; liveGenTp
 type AgentEvent = Message & {
   id?: string
   chatId?: string
+  transient?: boolean
   budget?: ContextInspectorData
   beforeTokens?: number
   afterTokens?: number
@@ -231,6 +235,8 @@ type EditingTarget = {
 }
 
 const emptyMetrics: Metrics = { tokens: 0 }
+const emptyStreamTiming = { start: 0, chunks: 0, lastUpdate: 0 }
+const emptySteps: Step[] = []
 const MAX_STORED_IMAGE_LEN = 500_000
 const CHAT_SAVE_DEBOUNCE_MS = 450
 const MAX_RECENT_COMMANDS = 8
@@ -380,13 +386,16 @@ const MAIN_UI_STYLES = `
 }
 .chatTopBar {
   display: flex;
+  align-self: stretch;
   align-items: center;
   justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 4px;
   padding: 6px 14px 0;
   flex: none;
 }
 .chatTopBar button {
+  flex: none;
   font-size: 11.5px;
   color: var(--muted);
   padding: 4px 7px;
@@ -402,14 +411,14 @@ const MAIN_UI_STYLES = `
   height: 13px;
 }
 .chatTopTitle {
-  margin-right: auto;
+  flex: 1 1 12ch;
+  min-width: 0;
   font-size: 12.5px;
   font-weight: 550;
   color: var(--text-soft);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 48%;
 }
 .msgItem {
   display: flex;
@@ -485,32 +494,6 @@ const MAIN_UI_STYLES = `
   padding: 6px 10px;
   margin: 0 0 8px;
 }
-.searchResultRow {
-  display: flex;
-  align-items: center;
-  width: 100%;
-  justify-content: flex-start;
-  padding: 9px 10px;
-  gap: 9px;
-  font-size: 13px;
-  text-align: left;
-}
-.searchResultRow svg {
-  width: 15px;
-  height: 15px;
-  flex: none;
-}
-.searchResultRow span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.searchResultRow small {
-  margin-left: auto;
-  font-size: 11px;
-  color: var(--muted);
-  flex: none;
-}
 .queueToggleBtn {
   font-size: 11.5px;
   color: var(--accent-ink);
@@ -521,25 +504,6 @@ const MAIN_UI_STYLES = `
 }
 .queueToggleBtn:disabled {
   opacity: 0.45;
-}
-.modeSelect {
-  height: 28px;
-  padding: 0 7px;
-  border-radius: 7px;
-  border: 1px solid var(--line);
-  background: var(--surface-soft);
-  color: var(--text-control);
-  font-size: 11.5px;
-  font-weight: 500;
-  cursor: pointer;
-}
-.modeSelect:hover:enabled {
-  background: var(--hover-soft);
-  color: var(--text-strong);
-}
-.modeSelect:disabled {
-  opacity: 0.55;
-  cursor: default;
 }
 `
 
@@ -605,7 +569,6 @@ function savedContext(): number | undefined {
     : undefined
 }
 
-type ThemePref = 'system' | 'light' | 'dark'
 function savedThinking(): ThinkingLevel {
   const value = saved<unknown>('thinking', 'medium')
   return THINKING_LEVELS.some((t) => t.id === value) ? (value as ThinkingLevel) : 'medium'
@@ -689,15 +652,6 @@ function saved<T>(key: string, fallback: T): T {
 
 function windowButton(action: 'close' | 'toggleMaximize' | 'minimize') {
   if (native) void getCurrentWindow()[action]()
-}
-
-function chatMatchesQuery(chat: Chat, rawQuery: string): boolean {
-  const q = rawQuery.trim().toLowerCase()
-  if (!q) return true
-  if (typeof chat.title === 'string' && chat.title.toLowerCase().includes(q)) return true
-  return chat.messages.some(
-    (m) => typeof m.text === 'string' && m.text.toLowerCase().includes(q),
-  )
 }
 
 function sortChats(list: Chat[]): Chat[] {
@@ -854,14 +808,17 @@ function App() {
   const [cal, setCal] = useState<Calibration>()
   const fast = override ?? cal?.result?.fast ?? false
   const [panel, setPanel] = useState<Panel>('')
+  const [closingPanel, setClosingPanel] = useState<Panel>('')
   const [path, setPath] = useState('')
   const [revision, revise] = useState(0)
   const [wide, widen] = useState(false)
   const [shells, setShells] = useState<string[]>([])
   const [shell, showShell] = useState(false)
   const [selected, setSelected] = useState('')
+  const [followRequest, requestFollow] = useState(0)
   const [collapsed, collapse] = useState(false)
   const [modal, setModal] = useState('')
+  const [settingsFocus, setSettingsFocus] = useState<'' | 'Models' | 'Model settings'>('')
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [promptManagerOpen, setPromptManagerOpen] = useState(false)
   const [promptTemplates, setPromptTemplates] = useState<PromptTemplateItem[]>([])
@@ -873,7 +830,6 @@ function App() {
   const [recentCommandIds, setRecentCommandIds] = useState<string[]>(() =>
     saved<string[]>('recentCommands', []).slice(0, MAX_RECENT_COMMANDS),
   )
-  const [query, setQuery] = useState('')
   const [showArchived, setShowArchived] = useState(false)
   const [editingChatId, setEditingChatId] = useState('')
   const [editingTitle, setEditingTitle] = useState('')
@@ -930,14 +886,14 @@ function App() {
   const [dirtyPathsByCwd, setDirtyPathsByCwd] = useState<Record<string, string[]>>({})
 
   const input = useRef<HTMLTextAreaElement>(null)
-  const end = useRef<HTMLDivElement>(null)
+  const dockRef = useRef<HTMLDivElement>(null)
   const running = useRef({ id: '', chat: '' })
   const contextRef = useRef(contextPref)
   const thinkingRef = useRef(thinkingPref)
   const engineRef = useRef(engine)
   const optimizationModeRef = useRef(optimizationMode)
   const mmprojRef = useRef(mmprojMap)
-  const streamTiming = useRef({ start: 0, chunks: 0 })
+  const streamTiming = useRef({ ...emptyStreamTiming })
   const reasoningTiming = useRef({ start: 0, text: '' })
   const chatsHydratedRef = useRef(false)
   const chatsLoadStartedRef = useRef(false)
@@ -950,10 +906,15 @@ function App() {
   chatsLatestRef.current = chats
 
   const selectedChat = chats.find((c) => c.id === selected)
-  const edits = chats
-    .filter((c) => c.cwd === cwd)
-    .flatMap((c) => c.messages.filter((m) => m.type === 'patch' && m.patch).reverse())
+  const edits = useMemo(
+    () => chats
+      .filter((c) => c.cwd === cwd)
+      .flatMap((c) => c.messages.filter((m) => m.type === 'patch' && m.patch).reverse()),
+    [chats, cwd],
+  )
   const docked = panel !== '' && (panel !== 'Files' || !!path)
+  const exitingDock = !docked && closingPanel !== ''
+  const visibleDockPanel = docked ? panel : closingPanel
   const ready = providers.length > 0
   const managed = config.provider === 'llamacpp' && !config.endpoint
   const [guided, setGuided] = useState(false)
@@ -964,10 +925,7 @@ function App() {
     () => sortChats(chats.filter((c) => (showArchived ? true : !c.archived))),
     [chats, showArchived],
   )
-  const searchMatches = useMemo(
-    () => sortChats(chats.filter((c) => chatMatchesQuery(c, query))),
-    [chats, query],
-  )
+  const searchableChats = useMemo(() => modal === 'Search chats' ? sortChats(chats) : [], [chats, modal])
 
   const localCaps =
     config.provider === 'llamacpp' && !local.loading ? local.thinkingCaps : undefined
@@ -1241,9 +1199,9 @@ function App() {
     }
   }, [cwd, ready, revision])
 
-  function refresh() {
+  const refresh = useCallback(() => {
     revise((n) => n + 1)
-  }
+  }, [])
   function restored(snapshotId: string) {
     setChats((prev) =>
       prev.map((c) => ({
@@ -1256,7 +1214,7 @@ function App() {
     )
     refresh()
   }
-  function openFile(file: string) {
+  const openFile = useCallback((file: string) => {
     if (cwd) {
       setEditorTabsByCwd((prev) => {
         const list = prev[cwd] || []
@@ -1266,12 +1224,12 @@ function App() {
     }
     setPath(file)
     setPanel('Files')
-  }
+  }, [cwd])
   function handleCloseTab(file: string) {
-    if (!cwd) return
+    if (!cwd) return false
     const dirtyList = dirtyPathsByCwd[cwd] || []
     if (dirtyList.includes(file)) {
-      if (!window.confirm(`Discard unsaved changes in ${basename(file)}?`)) return
+      if (!window.confirm(`Discard unsaved changes in ${basename(file)}?`)) return false
     }
     const list = editorTabsByCwd[cwd] || []
     const idx = list.indexOf(file)
@@ -1285,8 +1243,9 @@ function App() {
       const nextActive = nextList[Math.min(idx, nextList.length - 1)] || ''
       setPath(nextActive)
     }
+    return true
   }
-  function handleDirtyChange(file: string, dirty: boolean) {
+  const handleDirtyChange = useCallback((file: string, dirty: boolean) => {
     if (!cwd) return
     setDirtyPathsByCwd((prev) => {
       const list = prev[cwd] || []
@@ -1297,19 +1256,36 @@ function App() {
         [cwd]: dirty ? [...list, file] : list.filter((p) => p !== file),
       }
     })
-  }
-  function insertIntoComposer(snippet: string) {
-    setPrompt((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${snippet}` : snippet))
+  }, [cwd])
+  const closeDock = useCallback(() => {
+    if (docked) {
+      if (dockRef.current?.contains(document.activeElement)) {
+        requestAnimationFrame(() => input.current?.focus({ preventScroll: true }))
+      }
+      setClosingPanel(wide ? '' : panel)
+    }
+    setPanel('')
+    widen(false)
+  }, [docked, wide, panel])
+  const focusComposerFromDock = useCallback(() => {
     setMentionTrigger(null)
     widen(false)
     if (window.innerWidth <= 980) closeDock()
     requestAnimationFrame(() => input.current?.focus())
-  }
-  function handleAskSelection(file: string, selection: string, startLine: number, endLine: number) {
+  }, [closeDock])
+  const attachFromDock = useCallback((file: string) => {
+    setPrompt((prev) => prev + '@"' + file + '" ')
+    focusComposerFromDock()
+  }, [focusComposerFromDock])
+  const insertIntoComposer = useCallback((snippet: string) => {
+    setPrompt((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${snippet}` : snippet))
+    focusComposerFromDock()
+  }, [focusComposerFromDock])
+  const handleAskSelection = useCallback((file: string, selection: string, startLine: number, endLine: number) => {
     const range = startLine === endLine ? `L${startLine}` : `L${startLine}-L${endLine}`
     insertIntoComposer(`About @\"${file}\" (${range}):\n\`\`\`\n${selection}\n\`\`\`\n`)
-  }
-  function handleTerminalToAgent(text: string, mode?: 'selection' | 'error') {
+  }, [insertIntoComposer])
+  const handleTerminalToAgent = useCallback((text: string, mode?: 'selection' | 'error') => {
     const trimmed = text.trim()
     if (!trimmed) return
     const prefix =
@@ -1317,31 +1293,38 @@ function App() {
         ? 'Explain and help fix this terminal output:\n```\n'
         : 'Regarding this terminal output:\n```\n'
     insertIntoComposer(`${prefix}${trimmed}\n\`\`\`\n`)
-  }
+  }, [insertIntoComposer])
   function toggleShell() {
     if (!cwd) return
     if (!shells.includes(cwd)) setShells((s) => [...s, cwd])
     showShell((prev) => !prev)
   }
-  function closeDock() {
-    setPanel('')
-    widen(false)
+  function toggleDock(next: Panel) {
+    if (panel === next) closeDock()
+    else {
+      setClosingPanel('')
+      widen(false)
+      setPanel(next)
+    }
   }
-  function trace(chat: string, kind: string, text: string) {
+  function trace(chat: string, kind: string, text: string, detail?: Pick<Step, 'tool' | 'output' | 'error'>) {
     const at = Date.now()
+    const step = { id: crypto.randomUUID(), at, kind, text, ...detail }
     setChats((prev) =>
       prev.map((c) => {
         if (c.id !== chat) return c
         const steps = c.steps || []
-        if (steps.at(-1)?.text === text) return c
-        return { ...c, steps: [...steps.slice(-249), { at, kind, text }] }
+        if (!detail && steps.at(-1)?.text === text) return c
+        return { ...c, steps: [...steps.slice(-249), step] }
       }),
     )
   }
   function selectRoot(folder: string) {
     if (cwd !== folder) {
       setPath('')
-      closeDock()
+      setClosingPanel('')
+      setPanel('')
+      widen(false)
       showShell(false)
     }
     setCwd(folder)
@@ -1375,7 +1358,7 @@ function App() {
     lastRunCancelledRef.current = cancelled
     setGuided(false)
     running.current = { id: '', chat: '' }
-    streamTiming.current = { start: 0, chunks: 0 }
+    streamTiming.current = { ...emptyStreamTiming }
     reasoningTiming.current = { start: 0, text: '' }
     setBusy(false)
     setStream('')
@@ -1506,14 +1489,17 @@ function App() {
     }
     const run = running.current
     if (event.id !== run.id || !run.id) return
-    if (event.type === 'status' && !/^generating.*tokens\)/i.test(event.text))
+    if (event.type === 'status' && !event.transient && !/^(thinking|generating|executing)\b/i.test(event.text))
       trace(run.chat, 'status', event.text)
-    if (event.type === 'tool')
+    if (event.type === 'tool') {
+      const tool = event.name || 'Tool'
       trace(
         run.chat,
         event.failed ? 'error' : 'ok',
-        (event.name || 'Tool') + (event.failed ? ' failed' : ' completed'),
+        tool.replaceAll('_', ' ') + (event.failed ? ' failed' : ' completed'),
+        { tool, [event.failed ? 'error' : 'output']: event.text.slice(0, 1600) },
       )
+    }
     if (event.type === 'warning' || event.type === 'error' || event.type === 'success')
       trace(run.chat, event.type, event.text.slice(0, 240))
     if (event.type === 'approval') {
@@ -1574,15 +1560,13 @@ function App() {
       }
       case 'token': {
         const now = performance.now()
-        if (!streamTiming.current.start) {
-          streamTiming.current = { start: now, chunks: 1 }
-        } else {
-          streamTiming.current.chunks += 1
-          const elapsed = (now - streamTiming.current.start) / 1000
-          if (streamTiming.current.chunks >= 3 && elapsed >= 0.2) {
-            const liveGenTps = Math.round((streamTiming.current.chunks / elapsed) * 10) / 10
-            setMetrics((prev) => ({ ...prev, liveGenTps }))
-          }
+        const timing = streamTiming.current
+        if (!timing.start) timing.start = timing.lastUpdate = now
+        timing.chunks += 1
+        if (timing.chunks >= 3 && now - timing.lastUpdate >= 250) {
+          timing.lastUpdate = now
+          const liveGenTps = Math.round((timing.chunks * 10_000) / (now - timing.start)) / 10
+          setMetrics((prev) => ({ ...prev, liveGenTps }))
         }
         setStream((old) => old + event.text)
         return
@@ -1591,7 +1575,7 @@ function App() {
         setApproval(event)
         return
       case 'usage':
-        streamTiming.current = { start: 0, chunks: 0 }
+        streamTiming.current = { ...emptyStreamTiming }
         setMetrics({
           tokens: event.tokens,
           prefillTps: event.prefillTps,
@@ -1616,7 +1600,7 @@ function App() {
     reasoningTiming.current = { start: 0, text: '' }
     setReasoningStream('')
     setReasoningSec(0)
-    streamTiming.current = { start: 0, chunks: 0 }
+    streamTiming.current = { ...emptyStreamTiming }
     setStream('')
     const { type, name, text, after, failed } = event
     append(run.chat, { type, name, text, after, failed })
@@ -1716,8 +1700,8 @@ function App() {
   }, [])
 
   useEffect(() => {
-    end.current?.scrollIntoView({ block: 'end' })
-  }, [selectedChat, stream, approval])
+    if (docked) setClosingPanel('')
+  }, [docked])
 
   // Auto-dispatch next queued prompt after a run finishes cleanly
   useEffect(() => {
@@ -1735,23 +1719,15 @@ function App() {
   // Keyboard shortcuts (case-insensitive for Caps Lock safety)
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
+      if (promptManagerOpen) return
       const mod = e.ctrlKey || e.metaKey
       const key = e.key.toLowerCase()
 
       if (e.key === 'Escape') {
-        if (paletteOpen) {
-          e.preventDefault()
-          setPaletteOpen(false)
-          return
-        }
+        if (modal || paletteOpen) return
         if (editingChatId) {
           e.preventDefault()
           setEditingChatId('')
-          return
-        }
-        if (modal) {
-          e.preventDefault()
-          setModal('')
           return
         }
       }
@@ -1769,11 +1745,11 @@ function App() {
         return
       }
 
-      if ((e.target as HTMLElement)?.closest('.shellDock,.codeMount')) return
+      if (modal || (e.target as HTMLElement)?.closest('.shellDock,.codeMount')) return
 
       if (mod && e.shiftKey && key === 'e' && cwd && !modal && !paletteOpen) {
         e.preventDefault()
-        setPanel((p) => (p === 'Files' ? '' : 'Files'))
+        toggleDock('Files')
         return
       }
 
@@ -1783,7 +1759,6 @@ function App() {
           setNotice('Agent is running — stop it before switching conversations.')
           return
         }
-        setQuery('')
         setModal('Search chats')
         return
       }
@@ -1799,7 +1774,11 @@ function App() {
     }
     window.addEventListener('keydown', shortcut)
     return () => window.removeEventListener('keydown', shortcut)
-  }, [busy, cwd, modal, paletteOpen, editingChatId, shell, shells])
+  }, [busy, cwd, modal, paletteOpen, promptManagerOpen, editingChatId, shell, shells, panel, docked, wide])
+
+  useEffect(() => {
+    if (!modal) setSettingsFocus('')
+  }, [modal])
 
   function newChat(path: string) {
     if (busy) {
@@ -1816,7 +1795,7 @@ function App() {
     setModal('')
     setMetrics(emptyMetrics)
     setAuto(false)
-    input.current?.focus()
+    requestAnimationFrame(() => input.current?.focus({ preventScroll: true }))
   }
 
   function visit(chat: Chat) {
@@ -1834,7 +1813,7 @@ function App() {
     setModal('')
     setMetrics(emptyMetrics)
     setAuto(false)
-    input.current?.focus()
+    requestAnimationFrame(() => input.current?.focus({ preventScroll: true }))
   }
 
   async function chooseProject() {
@@ -2023,6 +2002,8 @@ function App() {
       .then((res) => setStrataStatus(res?.strata ?? null))
       .catch(() => setStrataStatus(null))
   }
+
+  const returnsToSettings = Boolean(settingsFocus && (modal === 'Models' || modal === 'Model settings'))
 
   async function browseEngine() {
     const path = await open({
@@ -2218,6 +2199,7 @@ function App() {
     sample?: Demo
     targetChat?: Chat
     images?: Array<{ url: string; name: string }>
+    follow?: boolean
   }) {
     const text = opts.promptText.trim()
     if (!text || !ready || running.current.id) return
@@ -2256,6 +2238,7 @@ function App() {
       ...(imagesToSend ? { images: imagesToSend } : {}),
     })
     setSelected(chat.id)
+    if (opts.follow) requestFollow((request) => request + 1)
     setGuided(Boolean(opts.sample))
     setBusy(true)
     setPrompt('')
@@ -2264,7 +2247,7 @@ function App() {
     setMentionTrigger(null)
     setNotice('')
     setMetrics(emptyMetrics)
-    streamTiming.current = { start: 0, chunks: 0 }
+    streamTiming.current = { ...emptyStreamTiming }
     setStatus('Starting agent…')
     reasoningTiming.current = { start: 0, text: '' }
     setReasoningStream('')
@@ -2316,10 +2299,11 @@ function App() {
         promptText: text,
         targetChat: { ...selectedChat, messages: baseMessages },
         images: imagesToSend,
+        follow: true,
       })
       return
     }
-    await startRun({ promptText: text, images: imagesToSend })
+    await startRun({ promptText: text, images: imagesToSend, follow: true })
   }
 
   function answer(allow: boolean) {
@@ -2368,7 +2352,7 @@ function App() {
         shortcut: 'Ctrl+Shift+E',
         disabled: !cwd,
         keywords: ['tree', 'code'],
-        run: () => setPanel((p) => (p === 'Files' ? '' : 'Files')),
+        run: () => toggleDock('Files'),
       },
       {
         id: 'ws.changes',
@@ -2462,10 +2446,7 @@ function App() {
         group: 'Chat',
         shortcut: 'Ctrl+K',
         disabled: busy,
-        run: () => {
-          setQuery('')
-          setModal('Search chats')
-        },
+        run: () => setModal('Search chats'),
       },
       {
         id: 'chat.stop',
@@ -2628,7 +2609,6 @@ function App() {
         group: 'View',
         disabled: busy || creating,
         run: () => {
-          setSelected('')
           setStarting(true)
           setModal('')
         },
@@ -2639,9 +2619,9 @@ function App() {
     busy,
     projects.length,
     panel,
-    cwd,
     docked,
     wide,
+    cwd,
     shell,
     queuedPrompts.length,
     showArchived,
@@ -2780,10 +2760,7 @@ function App() {
           </button>
           <button
             disabled={busy}
-            onClick={() => {
-              setQuery('')
-              setModal('Search chats')
-            }}
+            onClick={() => setModal('Search chats')}
           >
             <Search />
             Search<kbd>Ctrl K</kbd>
@@ -2792,7 +2769,6 @@ function App() {
             disabled={busy || creating}
             className={starting ? 'active' : ''}
             onClick={() => {
-              setSelected('')
               setStarting(true)
               setModal('')
             }}
@@ -2888,23 +2864,72 @@ function App() {
     return combined.map((p) => ({ path: p, dirty: dirtySet.has(p) }))
   }, [cwd, editorTabsByCwd, dirtyPathsByCwd, path])
 
+  const installedModels = useMemo(() => (library?.models ?? []).flatMap((model) => {
+    const quant = model.quants?.find((option) => option.installed && option.path === local.path)
+      ?? model.quants?.find((option) => option.installed)
+    return quant || model.installed ? [{ model, quant }] : []
+  }), [library, local.path])
+  const modelChoices: ComposerChoice[] = [
+    ...(!managed || busy || local.loading ? [] : installedModels.map(({ model, quant }) => ({
+      label: model.name,
+      detail: quant?.label,
+      checked: local.path === (quant?.path ?? model.path),
+      run: () => {
+        if (local.path !== (quant?.path ?? model.path)) {
+          command({ type: 'load', modelId: model.id, quantId: quant?.id, context: contextPref })
+        }
+      },
+    }))),
+    { label: 'Model library…', run: settings },
+    { label: 'Inference settings…', run: providerSettings },
+  ]
+  const contextChoices: ComposerChoice[] = [undefined, ...CONTEXT_PRESETS].map((size) => ({
+    label: size === undefined ? 'Auto' : formatCtx(size),
+    detail: size === undefined
+      ? library?.hardware.context ? formatCtx(library.hardware.context) + ' recommended' : undefined
+      : size.toLocaleString() + ' tokens',
+    checked: contextPref === size,
+    run: () => changeContext(size),
+  }))
+  const thinkingChoices: ComposerChoice[] = availableThinking.map((level) => ({
+    label: level.label,
+    detail: level.detail,
+    checked: thinkingSpec.id === level.id,
+    run: () => changeThinking(level.id),
+  }))
+
+  const runPhase = approval ? 'Waiting for approval'
+    : /^generating\b/i.test(status) ? 'Generating response'
+      : /^thinking\b/i.test(status) ? 'Thinking'
+        : status || 'Starting agent…'
+  const generationSpeed = busy && stream && metrics.liveGenTps
+    ? metrics.liveGenTps
+    : metrics.genTps || (busy ? metrics.liveGenTps : undefined)
+  const generationLabel = generationSpeed && generationSpeed > 0 ? generationSpeed.toFixed(1) + ' tok/s gen' : ''
+
   const dockNode = (
-    <div className="splitDockWrap">
-      <ErrorBoundary label={panel || 'Side panel'} compact>
+    <div
+      ref={dockRef}
+      className="splitDockWrap"
+      onAnimationEnd={(event) => {
+        if (exitingDock && event.target === event.currentTarget) setClosingPanel('')
+      }}
+    >
+      <ErrorBoundary label={visibleDockPanel || 'Side panel'} compact>
         <Dock
-          key={cwd + panel}
-          {...{ panel, cwd, path, revision, dark, busy, wide, restored }}
+          key={cwd}
+          panel={visibleDockPanel}
+          {...{ cwd, path, revision, dark, busy, wide, restored }}
           toggle={() => widen(!wide)}
           changes={edits}
-          steps={selectedChat?.steps || []}
+          steps={selectedChat?.steps || emptySteps}
+          phaseLabel={busy ? runPhase : undefined}
           close={closeDock}
           open={openFile}
           tabs={activeEditorTabs}
-          activeTab={path}
-          onSelectTab={openFile}
           onCloseTab={handleCloseTab}
           onDirtyChange={handleDirtyChange}
-          onFileSaved={() => refresh()}
+          onFileSaved={refresh}
           onAskSelection={handleAskSelection}
           contextData={contextMeterData?.budget}
           chatId={selectedChat?.id}
@@ -2913,13 +2938,7 @@ function App() {
               setBackendBudgets((prev) => ({ ...prev, [selectedChat.id]: nextBudget }))
             }
           }}
-          attach={(file) => {
-            setPrompt((p) => p + '@"' + file + '" ')
-            setMentionTrigger(null)
-            widen(false)
-            if (window.innerWidth <= 980) closeDock()
-            requestAnimationFrame(() => input.current?.focus())
-          }}
+          attach={attachFromDock}
         />
       </ErrorBoundary>
     </div>
@@ -2929,7 +2948,7 @@ function App() {
     <div className="chatPane">
       {starting ? (
         <div className="startWrap">
-          <Suspense fallback={null}>
+          <Suspense fallback={<p className="startLoading" role="status">Opening Quick start…</p>}>
             <LazyStart
               dark={dark}
               library={library}
@@ -2938,9 +2957,13 @@ function App() {
               creating={creating}
               model={managed ? local.name || config.model : config.model}
               configured={managed ? Boolean(local.path) : Boolean(config.model)}
+              hasProject={Boolean(cwd)}
               open={chooseProject}
               models={settings}
-              skip={leaveStart}
+              skip={() => {
+                leaveStart()
+                requestAnimationFrame(() => input.current?.focus({ preventScroll: true }))
+              }}
               demo={launchDemo}
               command={(msg) => command({ ...msg, context: contextPref })}
             />
@@ -2974,10 +2997,7 @@ function App() {
                     }
                     utilization={contextMeterData.budget.utilization}
                     active={panel === 'Context'}
-                    onClick={() => {
-                      widen(false)
-                      setPanel(panel === 'Context' ? '' : 'Context')
-                    }}
+                    onClick={() => toggleDock('Context')}
                   />
                 )}
                 <button
@@ -3018,108 +3038,101 @@ function App() {
                   JSON
                 </button>
               </div>
-              <div className="feed">
-                <div className="column">
-                  {selectedChat.messages.map((m, i) => {
-                    const isUser = m.type === 'user'
-                    const isAssistant = m.type === 'assistant'
-                    if (isUser || isAssistant) {
-                      return (
-                        <div
-                          key={`${selectedChat.id}-${i}`}
-                          className={'msgItem ' + (isUser ? 'isUser' : 'isAssistant')}
-                        >
-                          <MessageRow message={m} cwd={selectedChat.cwd} />
-                          <MessageActionBar
-                            role={isUser ? 'user' : 'assistant'}
-                            text={m.text || ''}
-                            busy={busy}
-                            onEdit={isUser ? () => startEditUserMessage(selectedChat, i) : undefined}
-                            onRegenerate={
-                              isAssistant
-                                ? () => regenerateAssistantMessage(selectedChat, i)
-                                : undefined
-                            }
-                            onFork={() => forkChatFrom(selectedChat, i)}
-                          />
-                        </div>
-                      )
-                    }
-                    if (m.type === 'compacted') {
-                      return (
-                        <CompactionDivider
-                          key={`${selectedChat.id}-${i}`}
-                          beforeTokens={m.beforeTokens ?? 0}
-                          afterTokens={m.afterTokens ?? 0}
+              <ConversationScroll chatId={selectedChat.id} followRequest={followRequest}>
+                {selectedChat.messages.map((m, i) => {
+                  const isUser = m.type === 'user'
+                  const isAssistant = m.type === 'assistant'
+                  if (isUser || isAssistant) {
+                    return (
+                      <div
+                        key={`${selectedChat.id}-${i}`}
+                        className={'msgItem ' + (isUser ? 'isUser' : 'isAssistant')}
+                      >
+                        <MessageRow message={m} cwd={selectedChat.cwd} />
+                        <MessageActionBar
+                          role={isUser ? 'user' : 'assistant'}
+                          text={m.text || ''}
+                          busy={busy}
+                          onEdit={isUser ? () => startEditUserMessage(selectedChat, i) : undefined}
+                          onRegenerate={
+                            isAssistant
+                              ? () => regenerateAssistantMessage(selectedChat, i)
+                              : undefined
+                          }
+                          onFork={() => forkChatFrom(selectedChat, i)}
                         />
-                      )
-                    }
-                    return <MessageRow message={m} cwd={selectedChat.cwd} key={`${selectedChat.id}-${i}`} />
-                  })}
-                  {reasoningStream && (
-                    <details className="thinking">
-                      <summary>
-                        <Brain />
-                        {stream
-                          ? 'Thought for ' + reasoningSec.toFixed(1) + 's'
-                          : 'Thinking… ' + reasoningSec.toFixed(1) + 's'}
-                      </summary>
-                      <pre>{reasoningStream}</pre>
-                    </details>
-                  )}
-                  {stream && <div className="response">{stream}</div>}
-                  {approval && (
-                    <div className="approval">
-                      {selectedChat.messages.at(-1)?.type === 'patch' &&
-                      ['edit_file', 'write_file', 'multi_edit_file'].includes(
-                        approval.name || '',
-                      ) ? (
-                        <>
-                          <strong>Apply these changes?</strong>
-                          <details>
-                            <summary>Tool details</summary>
-                            <pre>{approval.text}</pre>
-                          </details>
-                        </>
-                      ) : (
-                        <>
-                          <strong>Allow {approval.name}?</strong>
-                          <p>{approval.reason}</p>
-                          <pre>{approval.text}</pre>
-                        </>
-                      )}
-                      <div className="actions">
-                        <button onClick={() => answer(false)}>Deny</button>
-                        <button className="primary" onClick={() => answer(true)}>
-                          Allow once
-                        </button>
                       </div>
+                    )
+                  }
+                  if (m.type === 'compacted') {
+                    return (
+                      <CompactionDivider
+                        key={`${selectedChat.id}-${i}`}
+                        beforeTokens={m.beforeTokens ?? 0}
+                        afterTokens={m.afterTokens ?? 0}
+                      />
+                    )
+                  }
+                  return <MessageRow message={m} cwd={selectedChat.cwd} key={`${selectedChat.id}-${i}`} />
+                })}
+                {reasoningStream && (
+                  <details className="thinking">
+                    <summary>
+                      <Brain />
+                      {stream
+                        ? 'Thought for ' + reasoningSec.toFixed(1) + 's'
+                        : 'Thinking… ' + reasoningSec.toFixed(1) + 's'}
+                    </summary>
+                    <pre>{reasoningStream}</pre>
+                  </details>
+                )}
+                {stream && (
+                  <div className="msgItem isAssistant">
+                    <AssistantFrame streaming>
+                      <div className="response">{stream}</div>
+                    </AssistantFrame>
+                  </div>
+                )}
+                {approval && (
+                  <div className="approval">
+                    {selectedChat.messages.at(-1)?.type === 'patch' &&
+                    ['edit_file', 'write_file', 'multi_edit_file'].includes(
+                      approval.name || '',
+                    ) ? (
+                      <>
+                        <strong>Apply these changes?</strong>
+                        <details>
+                          <summary>Tool details</summary>
+                          <pre>{approval.text}</pre>
+                        </details>
+                      </>
+                    ) : (
+                      <>
+                        <strong>Allow {approval.name}?</strong>
+                        <p>{approval.reason}</p>
+                        <pre>{approval.text}</pre>
+                      </>
+                    )}
+                    <div className="actions">
+                      <button onClick={() => answer(false)}>Deny</button>
+                      <button className="primary" onClick={() => answer(true)}>
+                        Allow once
+                      </button>
                     </div>
-                  )}
-                  {busy && !approval && (
-                    <p className="progress">
-                      <i />
-                      {status}
-                    </p>
-                  )}
-                  {(() => {
-                    const parts: string[] = []
-                    if (metrics.tokens > 0 && !busy)
-                      parts.push(metrics.tokens.toLocaleString() + ' tokens')
-                    if (metrics.prefillTps && metrics.prefillTps > 0)
-                      parts.push(metrics.prefillTps.toFixed(1) + ' tok/s prefill')
-                    const genSpeed =
-                      busy && stream && metrics.liveGenTps
-                        ? metrics.liveGenTps
-                        : metrics.genTps || (busy ? metrics.liveGenTps : undefined)
-                    if (genSpeed && genSpeed > 0) parts.push(genSpeed.toFixed(1) + ' tok/s gen')
-                    return parts.length > 0 ? (
-                      <small className="metrics">{parts.join(' · ')}</small>
-                    ) : null
-                  })()}
-                  <div ref={end} />
-                </div>
-              </div>
+                  </div>
+                )}
+                {(() => {
+                  if (busy) return null
+                  const parts: string[] = []
+                  if (metrics.tokens > 0) parts.push(metrics.tokens.toLocaleString() + ' tokens')
+                  if (metrics.prefillTps && metrics.prefillTps > 0)
+                    parts.push(metrics.prefillTps.toFixed(1) + ' tok/s prefill')
+                  if (generationLabel) parts.push(generationLabel)
+                  return parts.length > 0 ? (
+                    <small className="metrics">{parts.join(' · ')}</small>
+                  ) : null
+                })()}
+              </ConversationScroll>
             </>
           )}
           <div className="composerColumn">
@@ -3253,6 +3266,17 @@ function App() {
                       : 'Ask Locode anything · type @ for files or / for commands…'
                   }
                 />
+                {busy && (
+                  <div className={'composerStatus' + (approval ? ' awaitingApproval' : '')}>
+                    <span className="runSignal" aria-hidden="true" />
+                    <span className="composerPhase" role="status" title={status || undefined}>{runPhase}</span>
+                    {generationLabel && (
+                      <small className="composerRate" title={metrics.prefillTps ? metrics.prefillTps.toFixed(1) + ' tok/s prefill' : undefined}>
+                        {generationLabel}
+                      </small>
+                    )}
+                  </div>
+                )}
                 <div className="controls">
                   <button title="Attach file" disabled={busy} onClick={() => void attach()}>
                     <Paperclip />
@@ -3268,11 +3292,12 @@ function App() {
                   >
                     <BookOpen />
                   </button>
-                  <button
+                  <ComposerPicker
                     disabled={busy}
                     className="model"
-                    onClick={settings}
+                    label="Model"
                     title={config.model}
+                    choices={modelChoices}
                   >
                     {local.path ? <i className="live" /> : <Box />}
                     <span>
@@ -3285,31 +3310,30 @@ function App() {
                         : config.model}
                     </span>
                     <ChevronDown />
-                  </button>
-                  <select
-                    className="modeSelect"
-                    aria-label="Execution mode"
-                    title={AGENT_MODES.find((m) => m.id === agentMode)?.detail || 'Execution mode'}
-                    value={agentMode}
+                  </ComposerPicker>
+                  <ComposerPicker
+                    label="Execution mode"
                     disabled={busy}
-                    onChange={(e) => setAgentMode(e.target.value as AgentMode)}
+                    choices={AGENT_MODES.map((mode) => ({
+                      label: mode.label,
+                      detail: mode.detail,
+                      checked: agentMode === mode.id,
+                      run: () => setAgentMode(mode.id),
+                    }))}
                   >
-                    {AGENT_MODES.map((m) => (
-                      <option key={m.id} value={m.id} title={m.detail}>
-                        {m.label}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    disabled={busy || Boolean(local.loading)}
+                    {AGENT_MODES.find((mode) => mode.id === agentMode)?.label}
+                    <ChevronDown />
+                  </ComposerPicker>
+                  <ComposerPicker
                     className="ctx"
-                    title="Context window"
-                    onClick={() => setModal('Context window')}
+                    label="Context window"
+                    disabled={busy || Boolean(local.loading)}
+                    choices={contextChoices}
                   >
                     <Layers />
                     <span>{formatCtx(activeContext)}</span>
                     <ChevronDown />
-                  </button>
+                  </ComposerPicker>
                   {contextMeterData && (
                     <ContextMeter
                       budget={contextMeterData.budget}
@@ -3331,18 +3355,19 @@ function App() {
                     </button>
                   )}
                   {!fastMode && availableThinking.length > 0 && (
-                    <button
+                    <ComposerPicker
                       disabled={busy}
                       className="ctx"
+                      label="Thinking level"
                       title={
                         'Thinking: ' + thinkingSpec.label + ' (' + thinkingSpec.detail + ')'
                       }
-                      onClick={() => setModal('Thinking level')}
+                      choices={thinkingChoices}
                     >
                       <Brain />
                       <span>{thinkingSpec.short}</span>
                       <ChevronDown />
-                    </button>
+                    </ComposerPicker>
                   )}
                   <button
                     disabled={busy}
@@ -3462,10 +3487,7 @@ function App() {
                 }
                 leaveStart()
                 if (tab === 'Terminal') toggleShell()
-                else {
-                  widen(false)
-                  setPanel(panel === tab ? '' : tab)
-                }
+                else toggleDock(tab)
               }}
             >
               <Icon />
@@ -3502,26 +3524,23 @@ function App() {
         </div>
       )}
       <div className="workBody">
-        {docked ? (
-          wide ? (
-            dockNode
-          ) : (
-            <SplitPane
-              direction="horizontal"
-              sizeSide="secondary"
-              size={dockSize}
-              onSizeChange={setDockSize}
-              min={320}
-              max={960}
-              defaultSize={540}
-              handleLabel="Resize side panel"
-              primary={chatPaneNode}
-              secondary={dockNode}
-            />
-          )
-        ) : (
-          chatPaneNode
-        )}
+        <SplitPane
+          className="workSplit"
+          direction="horizontal"
+          sizeSide="secondary"
+          collapseSide="secondary"
+          collapsed={!docked}
+          exitingSecondary={exitingDock}
+          retainSecondary={Boolean(path || edits.length)}
+          size={dockSize}
+          onSizeChange={setDockSize}
+          min={320}
+          max={960}
+          defaultSize={540}
+          handleLabel="Resize side panel"
+          primary={chatPaneNode}
+          secondary={dockNode}
+        />
       </div>
       <Suspense fallback={null}>
         {shells.map((root) => (
@@ -3753,31 +3772,46 @@ function App() {
       )}
 
       {modal && (
-        <div
-          className="overlay"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setModal('')
-          }}
-        >
+        <ModalLayer label={modal} onDismiss={() => setModal('')}>
           <div
-            role="dialog"
-            aria-label={modal}
+            key={modal}
             className={
               modal === 'Models'
                 ? 'dialog library'
                 : modal === 'Hardware'
                   ? 'dialog hardware'
-                  : 'dialog'
+                  : modal === 'Search chats'
+                    ? 'dialog chatSearchDialog'
+                    : modal === 'Settings'
+                      ? 'dialog settingsDialog'
+                      : 'dialog'
             }
           >
             <h2>
+              {returnsToSettings && (
+                <button
+                  type="button"
+                  className="dialogBack"
+                  data-dialog-focus
+                  aria-label="Back to Settings"
+                  title="Back to Settings"
+                  onClick={() => setModal('Settings')}
+                >
+                  <ArrowLeft size={16} aria-hidden="true" />
+                </button>
+              )}
               {modal}
-              <button aria-label="Close dialog" onClick={() => setModal('')}>
+              <button
+                data-dialog-focus={!returnsToSettings && modal !== 'Search chats' &&
+                  (modal !== 'Settings' || !settingsFocus || busy) ? '' : undefined}
+                aria-label="Close dialog"
+                onClick={() => setModal('')}
+              >
                 <X />
               </button>
             </h2>
             {modal === 'Hardware' && (
-              <>
+              <div className="hwDialogBody">
                 <Benchmark
                   cal={cal}
                   mode={override}
@@ -3792,7 +3826,15 @@ function App() {
                     }
                   }}
                 />
-                <Suspense fallback={<p className="empty">Loading hardware monitor…</p>}>
+                <Suspense
+                  fallback={
+                    <div className="hwLoading" role="status" aria-live="polite">
+                      <p className="hwNote">Loading hardware monitor…</p>
+                      <div className="hwSkeleton" aria-hidden="true" />
+                      <div className="hwSkeleton" aria-hidden="true" />
+                    </div>
+                  }
+                >
                   <LazyHardware
                     optimizationMode={optimizationMode}
                     onOptimizationModeChange={(nextMode) => {
@@ -3802,10 +3844,17 @@ function App() {
                     }}
                   />
                 </Suspense>
-              </>
+              </div>
             )}
             {modal === 'Models' && (
-              <Suspense fallback={<p className="empty">Loading model library…</p>}>
+              <Suspense fallback={
+                <div className="modelLibraryLoading" role="status">
+                  <span>Loading model library…</span>
+                  <div className="modelLoadingRow" aria-hidden="true" />
+                  <div className="modelLoadingRow" aria-hidden="true" />
+                  <div className="modelLoadingRow" aria-hidden="true" />
+                </div>
+              }>
                 <LazyLibrary
                   library={library}
                   state={local}
@@ -4274,82 +4323,26 @@ function App() {
               </>
             )}
             {modal === 'Settings' && (
-              <>
-                <button disabled={busy} onClick={settings}>
-                  <Box />
-                  Models
-                </button>
-                <button disabled={busy} onClick={providerSettings}>
-                  <Cpu />
-                  Inference engine
-                </button>
-                <button disabled={busy} aria-pressed={fast} onClick={toggleFast}>
-                  <Zap /> Fast mode <span className="choiceHint">Local GGUF</span>
-                  {fast && <Check />}
-                </button>
-                <p>
-                  Uses shorter tool descriptions and requests thinking off for quicker local edits.
-                  Turn it off for complex tasks.
-                </p>
-                <h3>Appearance</h3>
-                {(
-                  [
-                    ['system', 'System', Monitor],
-                    ['light', 'Light', Sun],
-                    ['dark', 'Dark', Moon],
-                  ] as const
-                ).map(([value, name, Icon]) => (
-                  <button key={value} onClick={() => setThemePref(value)}>
-                    <Icon />
-                    {name}
-                    {themePref === value && <Check />}
-                  </button>
-                ))}
-                <h3>Tool approvals</h3>
-                {[false, true].map((value) => (
-                  <button key={String(value)} disabled={busy} onClick={() => setAuto(value)}>
-                    {value ? <Zap /> : <ShieldCheck />}
-                    {value ? 'Auto approve' : 'Ask first'}
-                    {auto === value && <Check />}
-                  </button>
-                ))}
-                <p>
-                  Ask first prompts for tools that require approval. Auto approve allows those tools
-                  to proceed for this chat. Open only trusted projects. Automatic verification can
-                  run project scripts.
-                </p>
-              </>
+              <SettingsPanel
+                busy={busy}
+                fast={fast}
+                auto={auto}
+                theme={themePref}
+                focus={settingsFocus}
+                onModels={() => {
+                  setSettingsFocus('Models')
+                  settings()
+                }}
+                onEngine={() => {
+                  setSettingsFocus('Model settings')
+                  providerSettings()
+                }}
+                onFast={toggleFast}
+                onTheme={setThemePref}
+                onAuto={setAuto}
+              />
             )}
-            {modal === 'Search chats' && (
-              <>
-                {busy && (
-                  <p className="busySearchHint">
-                    Agent is running — stop it before switching conversations.
-                  </p>
-                )}
-                <input
-                  autoFocus
-                  placeholder="Search by title or message…"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                />
-                {searchMatches.map((chat) => (
-                  <button
-                    key={chat.id}
-                    type="button"
-                    className="searchResultRow"
-                    disabled={busy}
-                    title={chat.title}
-                    onClick={() => visit(chat)}
-                  >
-                    {chat.pinned ? <Pin size={14} /> : <MessageSquare size={14} />}
-                    <span>{chat.title}</span>
-                    {chat.archived && <small>Archived</small>}
-                  </button>
-                ))}
-                {searchMatches.length === 0 && <p>No matching chats</p>}
-              </>
-            )}
+            {modal === 'Search chats' && <ChatSearch chats={searchableChats} busy={busy} onSelect={visit} />}
             {modal === 'Switch project' && (
               <>
                 {busy && (
@@ -4380,13 +4373,14 @@ function App() {
               </button>
             )}
           </div>
-        </div>
+        </ModalLayer>
       )}
     </main>
   )
 }
 
-function MessageRow({ message: m, cwd }: { message: Message; cwd: string }) {
+// Completed messages keep their identity while the live response receives chunks.
+const MessageRow = memo(function MessageRow({ message: m, cwd }: { message: Message; cwd: string }) {
   if (m.type === 'patch' && m.patch)
     return (
       <>
@@ -4417,12 +4411,9 @@ function MessageRow({ message: m, cwd }: { message: Message; cwd: string }) {
     )
   if (m.type === 'assistant')
     return (
-      <div className="assistant">
-        <img src={mark} alt="" />
-        <div>
-          <AssistantContent text={m.text} cwd={cwd} />
-        </div>
-      </div>
+      <AssistantFrame>
+        <AssistantContent text={m.text} cwd={cwd} />
+      </AssistantFrame>
     )
   if (m.type === 'reasoning')
     return (
@@ -4457,7 +4448,7 @@ function MessageRow({ message: m, cwd }: { message: Message; cwd: string }) {
       {m.text}
     </p>
   )
-}
+})
 
 createRoot(document.getElementById('root')!).render(
   <ErrorBoundary label="Locode">

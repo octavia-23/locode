@@ -33,7 +33,6 @@ const palette: Record<string, string> = {
   f: '#fff3d5',
 }
 const lightScene = {
-  bg: '#fcfbf8',
   sun: '#ffdc9c',
   cloud1: '#f1e9dc',
   cloud2: '#f6ebdc',
@@ -55,7 +54,6 @@ const lightScene = {
   shadow: '#dfcfb8',
 }
 const darkScene = {
-  bg: '#0e0b09',
   sun: '#f4c77e',
   cloud1: '#241b16',
   cloud2: '#2d221c',
@@ -118,8 +116,8 @@ export default function Landscape({ dark = false }: { dark?: boolean }) {
     }
     rect(18, 37, 110, 1, s.horizon)
     for (let step = 0; step < 7; step++) {
-      rect(9 + step * 2, 28, 2, 11 - step, s.bg)
-      rect(135 - step * 2, 28, 2, 11 - step, s.bg)
+      ctx.clearRect(9 + step * 2, 28, 2, 11 - step)
+      ctx.clearRect(135 - step * 2, 28, 2, 11 - step)
     }
     rect(41, 38, 66, 1, s.pathOuter)
     rect(55, 38, 39, 1, s.pathInner)

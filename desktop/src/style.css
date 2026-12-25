@@ -155,7 +155,9 @@ button:disabled {
 }
 button:focus-visible,
 input:focus-visible,
-select:focus-visible {
+select:focus-visible,
+summary:focus-visible,
+a:focus-visible {
   outline: 2px solid var(--accent-ring);
   outline-offset: 1px;
 }
@@ -625,8 +627,10 @@ textarea::placeholder {
   align-items: flex-start;
   gap: 12px;
 }
-.assistant img {
+.assistant > img {
+  flex: none;
   width: 23px;
+  height: 23px;
 }
 .chatImage,
 .assistant .chatImage {
@@ -656,9 +660,9 @@ textarea::placeholder {
 }
 .response {
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .feed details,
-.progress,
 .feed small,
 .success {
   font-size: 12px;
@@ -698,15 +702,55 @@ pre {
     13px/1.6 Consolas,
     monospace;
 }
-.progress i {
-  margin-right: 9px;
-  background: var(--accent);
-  animation: blink 1s infinite alternate;
+.composerStatus {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 22px;
+  padding-inline: 7px;
+  color: var(--text-soft);
+  font-size: 11px;
 }
-@keyframes blink {
-  to {
-    opacity: 0.25;
+.composerPhase {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.composerRate {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: inherit;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.runSignal {
+  position: relative;
+  flex: 0 0 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--accent);
+}
+.runSignal::after {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: currentColor;
+  content: '';
+  opacity: 0;
+}
+.awaitingApproval .runSignal {
+  background: var(--warn-dot);
+  color: var(--warn-dot);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .runSignal::after {
+    animation: run-signal 1.8s ease-out infinite;
   }
+}
+@keyframes run-signal {
+  from { opacity: 0.45; transform: scale(1); }
+  70%, to { opacity: 0; transform: scale(2.4); }
 }
 .warning,
 .notice,
@@ -719,11 +763,25 @@ pre {
   gap: 10px;
   margin: 0 24px;
 }
-.overlay {
+.modalLayer {
   position: fixed;
   inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 20px;
+  border: 0;
+  overflow: hidden;
+  background: transparent;
+  color: inherit;
+}
+.modalLayer[open] {
   display: grid;
   place-items: center;
+}
+.modalLayer::backdrop {
   background: var(--overlay);
 }
 .dialog,
@@ -736,6 +794,8 @@ pre {
 .dialog {
   width: 425px;
   max-height: 88vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   box-shadow: var(--shadow-dialog);
 }
 h2 {

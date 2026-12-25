@@ -105,10 +105,14 @@ h3,
   }
 }
 
-/* Overlays, dialogs, and command palette — translucent floating layer (never stacked) */
-.overlay,
-.paletteOverlay {
+/* Shared backdrop timing for the desktop dialogs. */
+.modalLayer::backdrop {
   animation: locode-fade 150ms var(--ease-out-fast) both;
+}
+
+.pmDialog {
+  animation: locode-surface-in var(--dur-enter) var(--ease-press) both;
+  transform-origin: center 42%;
 }
 
 .dialog,
@@ -123,16 +127,158 @@ h3,
   transform-origin: center 42%;
 }
 
-/* Popovers and menus — anchored to their trigger direction */
-.mentionPop {
-  background: var(--glass-bg);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+/* Opaque menus avoid repainting a blurred copy of the streaming transcript. */
+.mentionPop,
+.anchoredPopover {
+  background: var(--surface-dialog);
   box-shadow:
     inset 0 1px 0 var(--glass-edge),
     var(--shadow-composer);
   animation: locode-pop-in 130ms var(--ease-press) both;
   transform-origin: bottom left;
+}
+
+.composerPicker {
+  position: relative;
+}
+
+.composerPickerTrigger {
+  max-width: 100%;
+}
+
+.composerPickerTrigger > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composerPickerTrigger > svg {
+  flex: none;
+}
+
+.controls .composerPickerTrigger[aria-expanded='true'] {
+  background: var(--hover-soft);
+}
+
+.composerPickerMenu {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 36;
+  width: max-content;
+  min-width: min(190px, calc(100cqw - 16px));
+  max-width: min(320px, calc(100cqw - 16px));
+  max-height: min(290px, 36vh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 4px;
+  border: 1px solid var(--line-card);
+  border-radius: 10px;
+}
+
+.controls .composerPickerMenu button {
+  width: 100%;
+  justify-content: space-between;
+  text-align: left;
+}
+
+.composerPickerMenu button:focus,
+.composerPickerMenu button[aria-checked='true'] {
+  background: var(--hover-soft);
+}
+
+.composerPickerMenu small {
+  display: block;
+  color: var(--text-soft);
+}
+
+@container (max-width: 700px) {
+  .controls {
+    flex-wrap: wrap;
+    gap: 2px;
+  }
+
+  .controls > button,
+  .controls .composerPickerTrigger {
+    padding-inline: 6px;
+  }
+
+  .controls > .submit {
+    margin-inline-start: auto;
+  }
+}
+
+.feedViewport {
+  position: relative;
+  display: flex;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+}
+
+.feedViewport .feed {
+  overflow-anchor: none;
+}
+
+.jumpToLatest {
+  position: absolute;
+  bottom: 4px;
+  inset-inline-start: 0;
+  inset-inline-end: 0;
+  margin-inline: auto;
+  width: 34px;
+  height: 34px;
+  justify-content: center;
+  border: 1px solid var(--line-card);
+  border-radius: 50%;
+  background: var(--surface-dialog);
+  box-shadow: var(--shadow-composer);
+  color: var(--text-control);
+  animation: locode-pop-in 130ms var(--ease-press) both;
+}
+
+.jumpToLatest:hover {
+  background: var(--surface-soft);
+}
+
+.workSplit {
+  overflow: hidden;
+}
+
+.workSplit > .exiting {
+  position: absolute;
+  inset-block: 0;
+  right: 0;
+  z-index: 5;
+  pointer-events: none;
+}
+
+.wide .workSplit > .splitPaneSlot:first-child,
+.wide .workSplit > .splitHandle {
+  display: none;
+}
+
+.wide .workSplit > .splitPaneSlot:last-child {
+  flex: 1 1 auto !important;
+  width: auto !important;
+}
+
+@keyframes locode-dock-in {
+  from { opacity: 0; transform: translateX(40px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+@keyframes locode-dock-out {
+  from { opacity: 1; transform: translateX(0); }
+  to { opacity: 0; transform: translateX(40px); }
+}
+
+.workSplit .splitDockWrap {
+  animation: locode-dock-in 180ms var(--ease-press);
+}
+
+.workSplit > .exiting .splitDockWrap {
+  animation: locode-dock-out 120ms ease-out both;
 }
 
 /* Subtle scroll edge fade where list content passes under floating/sticky headers */
@@ -164,9 +310,31 @@ h3,
 
 /* Dock, sidebars, and collapsible activity groups */
 .dockScroll,
+.dockEditor:not([hidden]),
 .gitPanel,
-.actGroupBody {
+.gitGroupBody,
+.cxiRawBox,
+.planReviseForm,
+.actGroupBody,
+.hwTabPanel {
   animation: locode-panel-in var(--dur-swap) var(--ease-press) both;
+}
+
+.shellWrap:not([hidden]) {
+  animation: locode-panel-in var(--dur-swap) var(--ease-press) both;
+}
+
+.editorFile:not([hidden]) > .reader {
+  animation: locode-fade 120ms ease-out;
+}
+
+.startHero,
+.startSamples {
+  animation: locode-panel-in var(--dur-swap) var(--ease-press);
+}
+
+.patchBody {
+  animation: locode-fade var(--dur-tap) ease-out;
 }
 
 /* One-shot mount reveal for chat turns (never animates per streamed token) */
@@ -190,6 +358,7 @@ h3,
 .dockHead button,
 .ctxRow button,
 .paletteItem,
+.searchResultRow,
 .composer button,
 .msgActions button,
 .actGroupToggle,
@@ -198,7 +367,11 @@ h3,
 .treeRow,
 .editorTabLabel,
 .suggestions button,
-.samples .sample {
+.samples .sample,
+.gitFileRow,
+.cxiTopRow,
+.probRow,
+.shellTab {
   transition:
     background-color var(--dur-tap) ease,
     color var(--dur-tap) ease,
@@ -232,28 +405,48 @@ h3,
 
 /* Accessibility: gentle non-vestibular cross-fade (preserves comprehension) */
 @media (prefers-reduced-motion: reduce) {
-  .overlay,
-  .paletteOverlay,
+  .modalLayer::backdrop,
+  .pmDialog,
   .dialog,
   .paletteDialog,
   .mentionPop,
+  .anchoredPopover,
+  .jumpToLatest,
   .welcome h1,
   .welcome .composer,
   .dockScroll,
+  .dockEditor:not([hidden]),
   .gitPanel,
+  .gitGroupBody,
+  .cxiRawBox,
+  .planReviseForm,
   .actGroupBody,
+  .hwTabPanel,
+  .shellWrap:not([hidden]),
+  .startHero,
+  .startSamples,
   .user,
   .assistant {
     animation: locode-fade 140ms ease both !important;
     transform: none !important;
   }
 
+  .workSplit .splitDockWrap {
+    animation: none;
+  }
+
+  .workSplit > .exiting .splitDockWrap {
+    animation: locode-fade 1ms reverse both;
+  }
+
   .composer,
+  .patch summary svg,
   .actGroupToggle svg,
   .dialog button,
   .dockHead button,
   .ctxRow button,
   .paletteItem,
+  .searchResultRow,
   .composer button,
   .msgActions button,
   .actGroupToggle,
@@ -265,6 +458,13 @@ h3,
   .samples .sample {
     transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease !important;
     transform: none !important;
+  }
+
+  .hwBar > div,
+  .planBarFill,
+  .cxiStripBar i,
+  .cxiMicroBar i {
+    transition: none !important;
   }
 }
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useState } from 'react'
 import {
   AlertTriangle,
   Check,
@@ -53,9 +53,10 @@ export type ActivityTimelineProps = {
 const READ_TOOL_RE = /^(view_file|read_file|list_dir|search_code|find_files|batch_read_files)$/i
 
 function isReadOrSearch(step: ActivityStep) {
+  if (step.kind === 'error') return false
   if (step.kind === 'read' || step.kind === 'search') return true
-  if (step.tool && READ_TOOL_RE.test(step.tool)) return true
-  return false
+  const tool = step.tool || /^(\w+) completed$/.exec(step.text)?.[1] || ''
+  return READ_TOOL_RE.test(tool)
 }
 
 function formatDuration(ms: number) {
@@ -84,7 +85,7 @@ type TimelineNode =
   | { type: 'single'; key: string; step: ActivityStep }
   | { type: 'group'; key: string; steps: ActivityStep[]; durationMs: number; tokens: number }
 
-export default function ActivityTimeline({
+function ActivityTimeline({
   steps,
   busy = false,
   checklist,
@@ -124,7 +125,7 @@ export default function ActivityTimeline({
           const tokens = run.reduce((sum, s) => sum + (s.tokens || 0), 0)
           out.push({
             type: 'group',
-            key: `grp-${run[0].id || i}-${run.length}`,
+            key: `grp-${step.id || `${i}-${step.at}`}`,
             steps: run,
             durationMs,
             tokens,
@@ -191,7 +192,7 @@ export default function ActivityTimeline({
       step.args !== undefined || step.output || step.error || step.tool || step.file,
     )
     const isOpen = expandedSteps.has(key)
-    const formattedArgs = formatArgs(step.args)
+    const formattedArgs = isOpen ? formatArgs(step.args) : ''
     const rawOutput = step.output || ''
     const isLongOutput = rawOutput.length > maxOutputPreview
     const showFull = fullOutputs.has(key)
@@ -303,8 +304,8 @@ export default function ActivityTimeline({
 
       {busy && phaseLabel && !stuckReason && (
         <div className="actPhase" role="status">
+          <span className="runSignal" aria-hidden="true" />
           <span className="actPhaseLabel">{phaseLabel}</span>
-          <span className="actPhaseTime">{formatDuration(elapsedMs)}</span>
         </div>
       )}
 
@@ -414,3 +415,5 @@ export default function ActivityTimeline({
     </div>
   )
 }
+
+export default memo(ActivityTimeline)

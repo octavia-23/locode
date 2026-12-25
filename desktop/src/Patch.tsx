@@ -1,4 +1,4 @@
-import { Fragment, memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   AlignJustify,
   Check,
@@ -16,6 +16,7 @@ export type PatchData = {
   removed: number
   truncated: boolean
   rows: PatchRow[]
+  hunks?: Omit<PatchHunk, 'startRow' | 'endRow'>[]
 }
 
 export type PatchHunk = {
@@ -69,14 +70,15 @@ function highlight(text: string, pair?: string) {
   )
 }
 
-function isGap(prev: PatchRow | undefined, row: PatchRow) {
-  if (!prev) return false
-  if (row.old && prev.old && row.old > prev.old + 1) return true
-  if (!row.old && !prev.old && row.next && prev.next && row.next > prev.next + 1) return true
-  return false
-}
-
-export function parseHunks(rows: PatchRow[]): PatchHunk[] {
+export function parseHunks(rows: PatchRow[], structured?: PatchData['hunks']): PatchHunk[] {
+  if (structured?.length) {
+    let startRow = 0
+    return structured.filter((hunk) => hunk.rows.length > 0).map((hunk) => {
+      const current = { ...hunk, startRow, endRow: startRow + hunk.rows.length - 1 }
+      startRow += hunk.rows.length
+      return current
+    })
+  }
   if (!rows.length) return []
   const hunks: PatchHunk[] = []
   let start = 0
@@ -104,11 +106,19 @@ export function parseHunks(rows: PatchRow[]): PatchHunk[] {
       rows: slice,
     })
   }
-  for (let i = 1; i < rows.length; i++) {
-    if (isGap(rows[i - 1], rows[i])) {
+  let lastOld: number | undefined
+  let lastNew: number | undefined
+  for (let i = 0; i < rows.length; i++) {
+    const { old, next } = rows[i]
+    if ((old !== undefined && lastOld !== undefined && old > lastOld + 1) ||
+        (next !== undefined && lastNew !== undefined && next > lastNew + 1)) {
       push(start, i)
       start = i
+      lastOld = undefined
+      lastNew = undefined
     }
+    lastOld = old ?? lastOld
+    lastNew = next ?? lastNew
   }
   push(start, rows.length)
   return hunks
@@ -152,6 +162,11 @@ function pairRows(rows: PatchRow[]): SplitRow[] {
   return out
 }
 
+function hunkScrollTop(scroll: HTMLDivElement, hunk: HTMLDivElement) {
+  const labels = scroll.querySelector<HTMLElement>('.patchSplitLabels')
+  return Math.max(0, hunk.offsetTop - (labels?.offsetHeight ?? 0))
+}
+
 export const Patch = memo(function Patch({
   name,
   patch,
@@ -171,32 +186,68 @@ export const Patch = memo(function Patch({
   const scrollRef = useRef<HTMLDivElement>(null)
   const hunkRefs = useRef<Map<number, HTMLDivElement>>(new Map())
 
-  const hunks = useMemo(() => parseHunks(patch.rows), [patch.rows])
+  const hunks = useMemo(() => open ? parseHunks(patch.rows, patch.hunks) : [], [open, patch.rows, patch.hunks])
   const hasHunkControls = Boolean(onAcceptHunk || onRejectHunk || hunkStatuses)
   const hasBulkControls = Boolean(onAcceptAll || onRejectAll)
   const showHunkHeaders = hunks.length > 1 || hasHunkControls
 
-  useEffect(() => {
-    setActiveHunk((idx) => (hunks.length ? Math.min(idx, hunks.length - 1) : 0))
-  }, [hunks.length])
+  const currentHunk = Math.min(activeHunk, Math.max(0, hunks.length - 1))
+  const restoreHunk = useRef<number | null>(null)
+  const normalizedName = name?.replaceAll('\\', '/') || 'File changes'
+  const lastSlash = normalizedName.lastIndexOf('/')
+  const fileName = normalizedName.slice(lastSlash + 1)
+  const fileLocation = lastSlash > 0 ? normalizedName.slice(0, lastSlash) : ''
 
-  function jumpToHunk(nextIndex: number) {
+  useLayoutEffect(() => {
+    if (!open || restoreHunk.current === null) return
+    const scroll = scrollRef.current
+    const hunk = hunkRefs.current.get(restoreHunk.current)
+    if (scroll && hunk) scroll.scrollTop = hunkScrollTop(scroll, hunk)
+    restoreHunk.current = null
+  }, [open, view])
+
+  function jumpToHunk(nextIndex: number, smooth = false) {
     if (!hunks.length) return
     const clamped = (nextIndex + hunks.length) % hunks.length
     setActiveHunk(clamped)
-    const el = hunkRefs.current.get(clamped)
-    if (el) {
-      el.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+    const scroll = scrollRef.current
+    const hunk = hunkRefs.current.get(clamped)
+    if (!scroll || !hunk) return
+    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    scroll.scrollTo({
+      top: hunkScrollTop(scroll, hunk),
+      behavior: smooth && !reduceMotion ? 'smooth' : 'instant',
+    })
+  }
+
+  function switchView(next: PatchViewMode) {
+    if (next === view) return
+    const scroll = scrollRef.current
+    let visibleHunk = currentHunk
+    if (scroll) {
+      const active = hunkRefs.current.get(currentHunk)
+      const top = scroll.scrollTop
+      const activeInView = active && active.offsetTop + active.offsetHeight > top &&
+        active.offsetTop < top + scroll.clientHeight
+      if (!activeInView) {
+        for (const [index, hunk] of hunkRefs.current) {
+          if (hunkScrollTop(scroll, hunk) <= top + 1) visibleHunk = index
+          else break
+        }
+      }
     }
+    restoreHunk.current = visibleHunk
+    setActiveHunk(visibleHunk)
+    setView(next)
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
     const tag = (e.target as HTMLElement | null)?.tagName
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') return
-    if (hunks.length <= 1) return
+    if (hunks.length <= 1 || e.ctrlKey || e.metaKey || e.shiftKey) return
     if (e.key === 'n' || e.key === 'j' || e.key === ']' || (e.altKey && e.key === 'ArrowDown')) {
       e.preventDefault()
-      jumpToHunk(activeHunk + 1)
+      jumpToHunk(currentHunk + 1)
     } else if (
       e.key === 'p' ||
       e.key === 'k' ||
@@ -204,12 +255,12 @@ export const Patch = memo(function Patch({
       (e.altKey && e.key === 'ArrowUp')
     ) {
       e.preventDefault()
-      jumpToHunk(activeHunk - 1)
+      jumpToHunk(currentHunk - 1)
     }
   }
 
   const state =
-    status === 'undone'
+    status === 'staged' ? 'Staged' : status === 'working_tree' ? 'Working tree' : status === 'undone'
       ? 'Undone'
       : status === 'success'
         ? 'Applied'
@@ -221,7 +272,7 @@ export const Patch = memo(function Patch({
 
   function renderHunkHeader(hunk: PatchHunk, hunkState?: 'accepted' | 'rejected' | 'pending') {
     return (
-      <div className="patchHunkHead" onClick={() => setActiveHunk(hunk.index)}>
+      <div className="patchHunkHead">
         <span className="patchHunkRange">
           @@ {hunk.oldStart !== undefined ? `-${hunk.oldStart}` : ''}
           {hunk.oldStart !== undefined && hunk.newStart !== undefined ? ' ' : ''}
@@ -278,213 +329,166 @@ export const Patch = memo(function Patch({
     <details
       className={'patch' + (view === 'split' ? ' isSplit' : '')}
       open={open}
-      onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}
+      onToggle={(event) => {
+        if (!event.currentTarget.open) restoreHunk.current = currentHunk
+        setOpen(event.currentTarget.open)
+      }}
     >
       <summary>
         <ChevronDown />
         <FileCode2 />
-        <span title={name}>{name}</span>
-        <b className="plus">+{patch.added}</b>
-        <b className="minus">−{patch.removed}</b>
-        <em>{state}</em>
+        <span className="patchFile" title={name}>
+          <strong>{fileName}</strong>
+          {fileLocation && <small>{fileLocation}</small>}
+        </span>
+        <span className="patchTotals">
+          {patch.added > 0 && <b className="plus">+{patch.added}</b>}
+          {patch.removed > 0 && <b className="minus">−{patch.removed}</b>}
+        </span>
+        <em className="patchState" data-status={status}>{state}</em>
       </summary>
 
-      <div className="patchBar" role="toolbar" aria-label="Diff controls">
-        <div className="patchSeg" role="group" aria-label="Diff view mode">
-          <button
-            type="button"
-            title="Unified diff"
-            aria-pressed={view === 'unified'}
-            onClick={() => setView('unified')}
-          >
-            <AlignJustify />
-            <span>Inline</span>
-          </button>
-          <button
-            type="button"
-            title="Side-by-side diff"
-            aria-pressed={view === 'split'}
-            onClick={() => setView('split')}
-          >
-            <Columns2 />
-            <span>Split</span>
-          </button>
-        </div>
+      {open && (
+        <div className="patchBody">
+          <div className="patchBar" role="group" aria-label="Diff controls">
+            <div className="patchSeg" role="group" aria-label="Diff view mode">
+              <button
+                type="button"
+                title="Unified diff"
+                aria-pressed={view === 'unified'}
+                onClick={() => switchView('unified')}
+              >
+                <AlignJustify />
+                <span>Inline</span>
+              </button>
+              <button
+                type="button"
+                title="Side-by-side diff"
+                aria-pressed={view === 'split'}
+                onClick={() => switchView('split')}
+              >
+                <Columns2 />
+                <span>Split</span>
+              </button>
+            </div>
 
         {hunks.length > 1 && (
-          <div className="patchNav" role="group" aria-label="Hunk navigation">
-            <button
-              type="button"
-              title="Previous hunk (p)"
-              aria-label="Previous hunk"
-              onClick={() => jumpToHunk(activeHunk - 1)}
-            >
-              <ChevronUp />
-            </button>
-            <span className="patchNavCount">
-              {activeHunk + 1}/{hunks.length}
-            </span>
-            <button
-              type="button"
-              title="Next hunk (n)"
-              aria-label="Next hunk"
-              onClick={() => jumpToHunk(activeHunk + 1)}
-            >
-              <ChevronDown />
-            </button>
-          </div>
-        )}
+              <div className="patchNav" role="group" aria-label="Hunk navigation">
+                <button
+                  type="button"
+                  title="Previous hunk (p)"
+                  aria-label="Previous hunk"
+                  onClick={(event) => jumpToHunk(currentHunk - 1, event.detail > 0)}
+                >
+                  <ChevronUp />
+                </button>
+                <span className="patchNavCount" aria-live="polite">
+                  {currentHunk + 1} / {hunks.length}
+                </span>
+                <button
+                  type="button"
+                  title="Next hunk (n)"
+                  aria-label="Next hunk"
+                  onClick={(event) => jumpToHunk(currentHunk + 1, event.detail > 0)}
+                >
+                  <ChevronDown />
+                </button>
+              </div>
+            )}
 
         {hasBulkControls && (
-          <div className="patchBulk" role="group" aria-label="Bulk diff actions">
-            {onRejectAll && (
-              <button
-                type="button"
-                className="patchRejectBtn"
-                disabled={busy}
-                onClick={() => void onRejectAll()}
-              >
-                <X />
-                <span>Reject all</span>
-              </button>
+              <div className="patchBulk" role="group" aria-label="Bulk diff actions">
+                {onRejectAll && (
+                  <button
+                    type="button"
+                    className="patchRejectBtn"
+                    disabled={busy}
+                    onClick={() => void onRejectAll()}
+                  >
+                    <X />
+                    <span>Reject all</span>
+                  </button>
+                )}
+                {onAcceptAll && (
+                  <button
+                    type="button"
+                    className="patchAcceptBtn"
+                    disabled={busy}
+                    onClick={() => void onAcceptAll()}
+                  >
+                    <Check />
+                    <span>Accept all</span>
+                  </button>
+                )}
+              </div>
             )}
-            {onAcceptAll && (
-              <button
-                type="button"
-                className="patchAcceptBtn"
-                disabled={busy}
-                onClick={() => void onAcceptAll()}
-              >
-                <Check />
-                <span>Accept all</span>
-              </button>
+          </div>
+
+          <div
+            className="patchScroll"
+            ref={scrollRef}
+            tabIndex={0}
+            onKeyDown={handleKeyDown}
+            aria-label={`Diff for ${name || 'file'}. Press n or p to jump between hunks.`}
+          >
+            {view === 'split' && (
+              <div className="patchSplitLabels" aria-hidden="true">
+                <span>Before</span>
+                <span>After</span>
+              </div>
             )}
+            <div className={view === 'split' ? 'patchSplit' : 'patchCode'}>
+              {hunks.map((hunk) => {
+                const hunkState = hunkStatuses?.[hunk.index]
+                const isActive = hunks.length > 1 && currentHunk === hunk.index
+                return (
+                  <div
+                    key={hunk.index}
+                    className={'patchHunk' + (isActive ? ' active' : '') + (hunkState ? ' ' + hunkState : '')}
+                    aria-current={isActive || undefined}
+                    onFocusCapture={() => setActiveHunk(hunk.index)}
+                    ref={(el) => {
+                      if (el) hunkRefs.current.set(hunk.index, el)
+                      else hunkRefs.current.delete(hunk.index)
+                    }}
+                  >
+                    {showHunkHeaders && renderHunkHeader(hunk, hunkState)}
+                    {view === 'split'
+                      ? pairRows(hunk.rows).map((pair, index) => (
+                          <div className="patchSplitRow" key={index}>
+                            <div className={'patchSplitCell' + (!pair.left ? ' empty' : pair.left.kind === '-' ? ' removed' : '')}>
+                              <span className="patchLineNo">{pair.left?.old}</span>
+                              <code>{pair.left && highlight(pair.left.text, pair.leftPair)}</code>
+                            </div>
+                            <div className={'patchSplitCell' + (!pair.right ? ' empty' : pair.right.kind === '+' ? ' added' : '')}>
+                              <span className="patchLineNo">{pair.right?.next}</span>
+                              <code>{pair.right && highlight(pair.right.text, pair.rightPair)}</code>
+                            </div>
+                          </div>
+                        ))
+                      : hunk.rows.map((row, index) => {
+                          const previous = hunk.rows[index - 1]
+                          const next = hunk.rows[index + 1]
+                          let pair: string | undefined
+                          if (row.kind === '-' && next?.kind === '+') pair = next.text
+                          if (row.kind === '+' && previous?.kind === '-') pair = previous.text
+                          return (
+                            <div className={'patchLine ' + (row.kind === '+' ? 'added' : row.kind === '-' ? 'removed' : '')} key={hunk.startRow + index}>
+                              <span>{row.old}</span>
+                              <span>{row.next}</span>
+                              <b>{row.kind}</b>
+                              <code>{highlight(row.text, pair)}</code>
+                            </div>
+                          )
+                        })}
+                  </div>
+                )
+              })}
+            </div>
           </div>
-        )}
-      </div>
-
-      <div
-        className="patchScroll"
-        ref={scrollRef}
-        tabIndex={0}
-        onKeyDown={handleKeyDown}
-        aria-label={`Diff for ${name || 'file'}. Press n or p to jump between hunks.`}
-      >
-        {view === 'unified' ? (
-          <div className="patchCode">
-            {hunks.map((hunk) => {
-              const hunkState = hunkStatuses?.[hunk.index]
-              const isActive = hunks.length > 1 && activeHunk === hunk.index
-              return (
-                <div
-                  key={hunk.index}
-                  className={
-                    'patchHunk' +
-                    (isActive ? ' active' : '') +
-                    (hunkState === 'accepted'
-                      ? ' accepted'
-                      : hunkState === 'rejected'
-                        ? ' rejected'
-                        : '')
-                  }
-                  ref={(el) => {
-                    if (el) hunkRefs.current.set(hunk.index, el)
-                    else hunkRefs.current.delete(hunk.index)
-                  }}
-                >
-                  {showHunkHeaders
-                    ? renderHunkHeader(hunk, hunkState)
-                    : hunk.index > 0 && <div className="patchGap">···</div>}
-                  {hunk.rows.map((row, i) => {
-                    const prev = hunk.rows[i - 1]
-                    const next = hunk.rows[i + 1]
-                    const pair =
-                      row.kind === '-' && next?.kind === '+'
-                        ? next.text
-                        : row.kind === '+' && prev?.kind === '-'
-                          ? prev.text
-                          : undefined
-                    return (
-                      <div
-                        key={hunk.startRow + i}
-                        className={
-                          'patchLine ' +
-                          (row.kind === '+' ? 'added' : row.kind === '-' ? 'removed' : '')
-                        }
-                      >
-                        <span>{row.old}</span>
-                        <span>{row.next}</span>
-                        <b>{row.kind}</b>
-                        <code>{highlight(row.text, pair)}</code>
-                      </div>
-                    )
-                  })}
-                </div>
-              )
-            })}
-          </div>
-        ) : (
-          <div className="patchSplit">
-            {hunks.map((hunk) => {
-              const hunkState = hunkStatuses?.[hunk.index]
-              const isActive = hunks.length > 1 && activeHunk === hunk.index
-              const pairs = pairRows(hunk.rows)
-              return (
-                <div
-                  key={hunk.index}
-                  className={
-                    'patchHunk' +
-                    (isActive ? ' active' : '') +
-                    (hunkState === 'accepted'
-                      ? ' accepted'
-                      : hunkState === 'rejected'
-                        ? ' rejected'
-                        : '')
-                  }
-                  ref={(el) => {
-                    if (el) hunkRefs.current.set(hunk.index, el)
-                    else hunkRefs.current.delete(hunk.index)
-                  }}
-                >
-                  {showHunkHeaders
-                    ? renderHunkHeader(hunk, hunkState)
-                    : hunk.index > 0 && <div className="patchGap">···</div>}
-                  {pairs.map((p, idx) => (
-                    <Fragment key={idx}>
-                      <div className="patchSplitRow">
-                        <div
-                          className={
-                            'patchSplitCell' +
-                            (!p.left ? ' empty' : p.left.kind === '-' ? ' removed' : '')
-                          }
-                        >
-                          <span className="patchLineNo">{p.left?.old ?? ''}</span>
-                          <code>
-                            {p.left ? highlight(p.left.text, p.leftPair) : ''}
-                          </code>
-                        </div>
-                        <div
-                          className={
-                            'patchSplitCell' +
-                            (!p.right ? ' empty' : p.right.kind === '+' ? ' added' : '')
-                          }
-                        >
-                          <span className="patchLineNo">{p.right?.next ?? ''}</span>
-                          <code>
-                            {p.right ? highlight(p.right.text, p.rightPair) : ''}
-                          </code>
-                        </div>
-                      </div>
-                    </Fragment>
-                  ))}
-                </div>
-              )
-            })}
-          </div>
-        )}
-      </div>
-
-      {patch.truncated && <div className="patchGap">Large diff · partial preview</div>}
+          {patch.truncated && <div className="patchGap">Large diff · partial preview</div>}
+        </div>
+      )}
     </details>
   )
 })

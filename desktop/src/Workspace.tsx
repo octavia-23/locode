@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, memo, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ChevronRight,
@@ -47,7 +47,7 @@ import {
   type WorkspaceEntry,
 } from './bridge'
 import { Patch, parseHunks, type PatchData, type PatchHunk } from './Patch'
-import type { CodeImageData, CodeSaveMeta, EditorTab } from './Code'
+import type { CodeImageData, CodeProps, CodeSaveMeta } from './Code'
 import type { ShellProfile, ShellProps, TerminalTab } from './Shell'
 import GitPanel, {
   type GitBranchItem,
@@ -239,7 +239,7 @@ export function Shell(props: ShellProps) {
           <RefreshCw />
         </button>
       </div>
-      <Suspense fallback={null}>
+      <Suspense fallback={<div className="shellDock shellLoading" role="status">Starting terminal…</div>}>
         <LazyShell
           {...props}
           shells={availableShells}
@@ -1399,8 +1399,10 @@ export function GitView({ cwd, revision = 0, openFile }: GitViewProps) {
             </button>
           </div>
           <Patch
+            key={diffView.path + ':' + diffView.staged}
             name={diffView.path}
             patch={diffView.patch}
+            status={diffView.staged ? 'staged' : 'working_tree'}
             defaultOpen
             defaultView="unified"
           />
@@ -1425,10 +1427,8 @@ export type DockProps = {
   restored: (id: string) => void
   wide: boolean
   toggle: () => void
-  tabs?: EditorTab[]
-  activeTab?: string
-  onSelectTab?: (path: string) => void
-  onCloseTab?: (path: string) => void
+  tabs: { path: string; dirty: boolean }[]
+  onCloseTab: (path: string) => boolean
   onAskSelection?: (path: string, selection: string, startLine: number, endLine: number) => void
   onDirtyChange?: (path: string, dirty: boolean) => void
   onFileSaved?: (path: string) => void
@@ -1441,6 +1441,44 @@ export type DockProps = {
   chatId?: string
   onContextUpdated?: (budget: ContextInspectorData) => void
 }
+
+const DockFile = memo(function DockFile({ id, ...props }: Omit<CodeProps, 'imageData'> & { id: string }) {
+  const { cwd, path, revision, visible } = props
+  const isBinaryImage = IMAGE_BINARY_EXT.test(path)
+  const [image, setImage] = useState<{
+    revision: number
+    data?: CodeImageData
+    error?: string
+  }>()
+
+  useEffect(() => {
+    if (!visible || !isBinaryImage || image?.revision === revision) return
+    let live = true
+    workspaceApi.imagePreview(cwd, path).then(
+      (result) => {
+        if (live) setImage({ revision, data: result })
+      },
+      (error: unknown) => {
+        if (live) setImage({ revision, error: error instanceof Error ? error.message : String(error) })
+      },
+    )
+    return () => { live = false }
+  }, [cwd, path, revision, visible, isBinaryImage, image?.revision])
+
+  return (
+    <div className="editorFile" role="tabpanel" id={id} aria-labelledby={id + '-tab'} hidden={!visible}>
+      {isBinaryImage && !image ? (
+        <p className="dockNote" role="status">Loading image…</p>
+      ) : image?.error ? (
+        <p className="dockNote" role="alert">{image.error}</p>
+      ) : (
+        <Suspense fallback={<p className="dockNote" role="status">Loading editor…</p>}>
+          <Code {...props} imageData={image?.data} />
+        </Suspense>
+      )}
+    </div>
+  )
+})
 
 export function Dock({
   panel,
@@ -1458,8 +1496,6 @@ export function Dock({
   wide,
   toggle,
   tabs: editorTabs,
-  activeTab,
-  onSelectTab,
   onCloseTab,
   onAskSelection,
   onDirtyChange,
@@ -1477,49 +1513,23 @@ export function Dock({
   const [saving, save] = useState(false)
   const [error, setError] = useState('')
   const [compactingCtx, setCompactingCtx] = useState(false)
+  const [hasOpenedChanges, setHasOpenedChanges] = useState(false)
   const [hunkStateByChange, setHunkStateByChange] = useState<
     Record<string, Record<number, 'accepted' | 'rejected' | 'pending'>>
   >({})
-  const [imagePreview, setImagePreview] = useState<{
-    key: string
-    data?: CodeImageData
-    error?: string
-  } | null>(null)
-
-  const isBinaryImg = panel === 'Files' && Boolean(path) && IMAGE_BINARY_EXT.test(path)
-  const imageKey = `${cwd}::${path}::${revision}`
-  const activeImage = imagePreview?.key === imageKey ? imagePreview : null
-  const imageData = activeImage?.data
+  const editorId = useId()
+  const filePanelId = (file: string) => editorId + '-' + encodeURIComponent(file)
 
   useEffect(() => {
-    if (!isBinaryImg) return
-    let live = true
-    workspaceApi
-      .imagePreview(cwd, path)
-      .then((res) => {
-        if (!live) return
-        setImagePreview({
-          key: imageKey,
-          data: {
-            url: res.url,
-            mime: res.mime,
-            width: res.width,
-            height: res.height,
-            size: res.size,
-          },
-        })
-      })
-      .catch((err) => {
-        if (!live) return
-        setImagePreview({
-          key: imageKey,
-          error: err instanceof Error ? err.message : String(err),
-        })
-      })
-    return () => {
-      live = false
-    }
-  }, [isBinaryImg, cwd, path, revision, imageKey])
+    if (panel === 'Changes') setHasOpenedChanges(true)
+  }, [panel])
+
+  function closeEditorTab(file: string, restoreFocus: boolean) {
+    if (!onCloseTab(file) || !restoreFocus) return
+    const index = editorTabs.findIndex((tab) => tab.path === file)
+    const next = file === path ? editorTabs[index + 1] ?? editorTabs[index - 1] : { path }
+    if (next) document.getElementById(filePanelId(next.path) + '-tab')?.focus()
+  }
 
   const handleSave = useCallback(
     async (filePath: string, content: string, meta?: CodeSaveMeta): Promise<CodeSaveMeta> => {
@@ -1560,7 +1570,7 @@ export function Dock({
   }
 
   function changeKeyFor(m: Change, index: number) {
-    return m.changeId || m.snapshotId || `${m.name || 'edit'}-${index}`
+    return m.changeId ? `${m.changeId}:${m.name}` : m.snapshotId || `${m.name || 'edit'}-${index}`
   }
 
   async function decideChangeHunk(
@@ -1627,7 +1637,7 @@ export function Dock({
         return
       }
       const nextStatus: 'accepted' | 'rejected' = decision === 'accept' ? 'accepted' : 'rejected'
-      const hunkCount = m.patch?.rows ? parseHunks(m.patch.rows).length : 0
+      const hunkCount = m.patch ? parseHunks(m.patch.rows, m.patch.hunks).length : 0
       setHunkStateByChange((prev) => {
         const count = Math.max(hunkCount, Object.keys(prev[changeKey] || {}).length)
         const map: Record<number, 'accepted' | 'rejected' | 'pending'> = {}
@@ -1653,33 +1663,80 @@ export function Dock({
         </button>
       </div>
 
-      {panel === 'Files' &&
-        (isBinaryImg && !activeImage ? (
-          <p className="dockNote">Loading image…</p>
-        ) : isBinaryImg && activeImage?.error ? (
-          <p className="dockNote" role="alert">
-            {activeImage.error || 'Image preview unavailable.'}
-          </p>
-        ) : (
-          <Suspense fallback={<p className="dockNote">Loading editor…</p>}>
-            <Code
-              key={editorTabs?.length ? 'tabbed-editor' : path}
+      {path && (
+        <div className="dockEditor" hidden={panel !== 'Files'}>
+          <div className="editorTabs" role="tablist" aria-label="Open files">
+            {editorTabs.map((tab, index) => {
+              const active = tab.path === path
+              const id = filePanelId(tab.path)
+              return (
+                <div key={tab.path} role="presentation" className={'editorTab' + (active ? ' active' : '')}
+                  title={tab.path}
+                  onMouseDown={(event) => {
+                    if (event.button !== 1) return
+                    event.preventDefault()
+                    closeEditorTab(tab.path, event.currentTarget.contains(document.activeElement))
+                  }}
+                >
+                  <button
+                    type="button"
+                    id={id + '-tab'}
+                    className="editorTabLabel"
+                    role="tab"
+                    aria-selected={active}
+                    aria-controls={id}
+                    tabIndex={active ? 0 : -1}
+                    onClick={() => open(tab.path)}
+                    onFocus={(event) => event.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' })}
+                    onKeyDown={(event) => {
+                      const last = editorTabs.length - 1
+                      const nextIndex = event.key === 'ArrowLeft' ? (index === 0 ? last : index - 1)
+                        : event.key === 'ArrowRight' ? (index === last ? 0 : index + 1)
+                          : event.key === 'Home' ? 0 : event.key === 'End' ? last : -1
+                      if (event.key === 'Delete') {
+                        event.preventDefault()
+                        closeEditorTab(tab.path, true)
+                      } else if (nextIndex >= 0) {
+                        event.preventDefault()
+                        const next = editorTabs[nextIndex].path
+                        open(next)
+                        document.getElementById(filePanelId(next) + '-tab')?.focus()
+                      }
+                    }}
+                  >
+                    {tab.dirty && <span className="unsavedDot" aria-label="Unsaved changes" />}
+                    <span className="editorTabName">{basename(tab.path)}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="editorTabClose"
+                    title={`Close ${basename(tab.path)}`}
+                    tabIndex={active ? 0 : -1}
+                    onClick={() => closeEditorTab(tab.path, true)}
+                  >
+                    <X />
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+          {editorTabs.map((tab) => (
+            <DockFile
+              key={tab.path}
+              id={filePanelId(tab.path)}
               cwd={cwd}
-              path={path}
+              path={tab.path}
               dark={dark}
               revision={revision}
+              visible={panel === 'Files' && tab.path === path}
               attach={attach}
               onSave={handleSave}
               onDirtyChange={onDirtyChange}
-              tabs={editorTabs}
-              activeTab={activeTab}
-              onSelectTab={onSelectTab}
-              onCloseTab={onCloseTab}
               onAskSelection={onAskSelection}
-              imageData={imageData}
             />
-          </Suspense>
-        ))}
+          ))}
+        </div>
+      )}
 
       {panel === 'Git' && (
         <GitView cwd={cwd} revision={revision} openFile={open} />
@@ -1738,11 +1795,11 @@ export function Dock({
         </div>
       )}
 
-      {panel === 'Changes' && (
-        <div className="dockScroll">
+      {(panel === 'Changes' || hasOpenedChanges) && (
+        <div className="dockScroll" hidden={panel !== 'Changes'}>
           <div className="dockStats">
             <GitCompare />
-            {changes.length} agent edits <span>Current project</span>
+            {changes.length} {changes.length === 1 ? 'change' : 'changes'} <span>Current project</span>
           </div>
           {error && <p role="alert">{error}</p>}
           {!changes.length && (
@@ -1753,13 +1810,13 @@ export function Dock({
             const hasHunkData = Boolean(
               m.name && (m.before !== undefined || m.after !== undefined),
             )
-            const hasBulkData = Boolean(hasHunkData || m.snapshotId)
             return (
               <div className="changeItem" key={cKey}>
                 <Patch
                   name={m.name}
                   patch={m.patch!}
                   status={m.undone ? 'undone' : m.status}
+                  defaultOpen={i === 0}
                   defaultView="unified"
                   busy={busy || saving}
                   hunkStatuses={hunkStateByChange[cKey]}
@@ -1774,17 +1831,19 @@ export function Dock({
                       : undefined
                   }
                   onAcceptAll={
-                    hasBulkData ? () => decideAllChangeHunks(m, cKey, 'accept') : undefined
+                    hasHunkData ? () => decideAllChangeHunks(m, cKey, 'accept') : undefined
                   }
                   onRejectAll={
-                    hasBulkData ? () => decideAllChangeHunks(m, cKey, 'reject') : undefined
+                    hasHunkData ? () => decideAllChangeHunks(m, cKey, 'reject') : undefined
                   }
                 />
                 <div className="changeActions">
-                  <button onClick={() => open(m.name!.replaceAll('\\', '/'))}>
-                    <FileCode2 />
-                    Open
-                  </button>
+                  {m.name && (
+                    <button onClick={() => open(m.name!.replaceAll('\\', '/'))}>
+                      <FileCode2 />
+                      Open file
+                    </button>
+                  )}
                   {m.snapshotId && (
                     <>
                       {confirm === m.snapshotId && (

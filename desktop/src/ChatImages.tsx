@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import Markdown, { defaultUrlTransform } from 'react-markdown'
 import { imageMimeFromPath } from '../image-formats'
+import mark from '../mark.svg'
 import { workspaceApi } from './bridge'
 
 const embeddedImage = /^data:image\/(?:png|jpeg|webp|gif|bmp|x-icon|avif|svg\+xml);base64,[a-z0-9+/]+={0,2}$/i
@@ -114,5 +115,14 @@ export function AssistantContent({ text, cwd }: { text: string; cwd: string }) {
     >
       {text}
     </Markdown>
+  )
+}
+
+export function AssistantFrame({ children, streaming = false }: { children: ReactNode; streaming?: boolean }) {
+  return (
+    <div className={streaming ? 'assistant streaming' : 'assistant'}>
+      <img src={mark} alt="" />
+      <div>{children}</div>
+    </div>
   )
 }

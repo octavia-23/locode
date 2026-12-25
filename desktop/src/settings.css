@@ -1,0 +1,288 @@
+.dialog.settingsDialog {
+  width: min(600px, 100%);
+  max-height: min(88vh, 100%);
+  background: var(--surface-dialog);
+  backdrop-filter: none;
+}
+
+.dialog h2 .dialogBack {
+  margin: 0 7px 0 -5px;
+  color: var(--text-control);
+  padding: 5px;
+}
+
+.settingsPanel {
+  display: grid;
+  gap: 20px;
+}
+
+.settingsPanel section,
+.settingsChoices {
+  min-width: 0;
+}
+
+.settingsPanel h3,
+.settingsChoices legend {
+  padding: 0;
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: var(--text-strong);
+}
+
+.settingsLinks,
+.settingsThemes,
+.settingsApprovals {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.settingsLinks button {
+  min-width: 0;
+  justify-content: flex-start;
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid var(--line-card);
+  border-radius: 10px;
+  background: var(--surface);
+  text-align: left;
+}
+
+.settingsLinks button:hover:enabled {
+  border-color: var(--line-strong);
+  background: var(--hover-soft);
+}
+
+.settingsLinks button > svg:first-child {
+  box-sizing: content-box;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  padding: 7px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
+.settingsLinks button > svg:last-child {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  margin-inline-start: auto;
+  color: var(--muted);
+  transition: transform var(--dur-tap) var(--ease-press);
+}
+
+.settingsLinks button:hover:enabled > svg:last-child {
+  transform: translateX(2px);
+}
+
+.settingsPanel strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 580;
+  color: var(--text-strong);
+}
+
+.settingsPanel small {
+  display: block;
+  margin-top: 3px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.settingsSwitchRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-card);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.settingsSwitch {
+  width: 34px;
+  height: 20px;
+  flex: none;
+  justify-content: flex-start;
+  padding: 2px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--surface-soft);
+}
+
+.settingsSwitch span {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--muted);
+  transition: transform var(--dur-swap) var(--ease-press), background-color var(--dur-tap) ease;
+}
+
+.settingsSwitch[aria-checked='true'] {
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+}
+
+.settingsSwitch[aria-checked='true'] span {
+  transform: translateX(14px);
+  background: var(--accent);
+}
+
+.settingsChoices {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.settingsThemes {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.dialog .settingsChoice {
+  position: relative;
+  margin: 0;
+  cursor: pointer;
+}
+
+.dialog .settingsChoice input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  padding: 0;
+  clip-path: inset(50%);
+}
+
+.settingsChoiceCard {
+  display: block;
+  padding: 5px;
+  border: 1px solid var(--line-card);
+  border-radius: 9px;
+  background: var(--surface);
+  transition: background-color var(--dur-tap) ease, border-color var(--dur-tap) ease;
+}
+
+.settingsChoice:hover input:enabled + .settingsChoiceCard {
+  border-color: var(--line-strong);
+  background: var(--hover-soft);
+}
+
+.settingsChoice input:checked + .settingsChoiceCard {
+  border-color: var(--accent-ring);
+  background: var(--accent-soft);
+}
+
+.settingsChoice input:focus-visible + .settingsChoiceCard {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 2px;
+}
+
+.settingsChoice input:disabled + .settingsChoiceCard {
+  cursor: default;
+  opacity: 0.55;
+}
+
+/* A small preview of the workspace chrome in each available theme. */
+.settingsThemePreview {
+  position: relative;
+  display: grid;
+  grid-template-rows: 5px 11px;
+  gap: 6px;
+  height: 48px;
+  padding: 12px 10% 6px 31%;
+  overflow: hidden;
+  border: 1px solid #38312b30;
+  border-radius: 5px;
+  background: var(--preview-bg);
+  --preview-bg: #fcfbf8;
+  --preview-sidebar: #eae8e2;
+  --preview-line: #d7d0c5;
+  --preview-composer: #fff;
+}
+
+.settingsThemePreview.dark {
+  border-color: #47382e;
+  --preview-bg: #15110e;
+  --preview-sidebar: #28201a;
+  --preview-line: #514036;
+  --preview-composer: #2b221c;
+}
+
+.settingsThemePreview.system {
+  --preview-bg: linear-gradient(110deg, #fcfbf8 48%, #15110e 49%);
+  --preview-line: #968478;
+  --preview-composer: linear-gradient(110deg, #fff, #2b221c);
+}
+
+.settingsThemePreview::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 24%;
+  background: var(--preview-sidebar);
+}
+
+.settingsThemePreview > span {
+  border-radius: 3px;
+  background: var(--preview-line);
+}
+
+.settingsThemePreview > span:first-child {
+  width: 52%;
+}
+
+.settingsThemePreview > span:last-child {
+  border: 1px solid var(--preview-line);
+  background: var(--preview-composer);
+}
+
+.settingsChoiceLabel {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 3px 2px;
+  font-size: 12px;
+  color: var(--text-strong);
+}
+
+.settingsApprovals .settingsChoiceLabel {
+  padding: 9px 10px;
+}
+
+.settingsChoiceLabel svg:last-child {
+  flex: none;
+  margin-inline-start: auto;
+  color: var(--accent-ink);
+  opacity: 0;
+}
+
+.settingsChoice input:checked + .settingsChoiceCard svg:last-child {
+  opacity: 1;
+}
+
+.dialog .settingsNote {
+  margin: 8px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+@media (max-width: 450px) {
+  .settingsLinks {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settingsLinks button > svg:last-child,
+  .settingsSwitch span {
+    transition: none;
+  }
+}

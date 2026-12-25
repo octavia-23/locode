@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { CornerDownLeft, Search } from 'lucide-react'
+import ModalLayer from './ModalLayer'
 
 export type PaletteGroup =
   | 'Workspace'
@@ -103,9 +104,7 @@ export default function CommandPalette({
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
-  const inputRef = useRef<HTMLInputElement>(null)
   const itemRefs = useRef<Map<number, HTMLButtonElement>>(new Map())
-  const previousFocusRef = useRef<HTMLElement | null>(null)
 
   const recentRank = useMemo(() => {
     const map = new Map<string, number>()
@@ -184,19 +183,11 @@ export default function CommandPalette({
     return out
   }, [commands, query, recentRank])
 
-  useEffect(() => {
-    if (open) {
-      previousFocusRef.current = document.activeElement as HTMLElement | null
+  useLayoutEffect(() => {
+    if (!open) {
       setQuery('')
-      const firstEnabled = entries.findIndex((e) => !e.command.disabled)
-      setActiveIndex(firstEnabled === -1 ? 0 : firstEnabled)
-      requestAnimationFrame(() => inputRef.current?.focus())
-    } else if (previousFocusRef.current) {
-      previousFocusRef.current.focus?.()
-      previousFocusRef.current = null
+      setActiveIndex(0)
     }
-    // Only run on open transition
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
 
   useEffect(() => {
@@ -243,10 +234,8 @@ export default function CommandPalette({
   }
 
   function handleKeyDown(e: React.KeyboardEvent) {
-    if (e.key === 'Escape') {
-      e.preventDefault()
-      onClose()
-    } else if (e.key === 'ArrowDown') {
+    if (e.nativeEvent.isComposing) return
+    if (e.key === 'ArrowDown') {
       e.preventDefault()
       const next = findNextEnabled(activeIndex, 1)
       if (next !== -1) setActiveIndex(next)
@@ -270,35 +259,25 @@ export default function CommandPalette({
 
   const trimmed = query.trim()
   const activeEntry = entries[activeIndex]
-  const activeOptionId = activeEntry ? `cmd-opt-${activeEntry.command.id}` : undefined
+  const activeOptionId = activeEntry && !activeEntry.command.disabled ? `cmd-opt-${activeEntry.command.id}` : undefined
 
   return (
-    <div
-      className="paletteOverlay"
-      role="presentation"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose()
-      }}
-    >
-      <div
-        className="paletteDialog"
-        role="dialog"
-        aria-modal="true"
-        aria-label="Command palette"
-        onKeyDown={handleKeyDown}
-      >
+    <ModalLayer label="Command palette" className="paletteOverlay" onDismiss={onClose}>
+      <div className="paletteDialog">
         <div className="paletteSearch">
           <Search />
           <input
-            ref={inputRef}
+            data-dialog-focus
             type="text"
             role="combobox"
+            aria-label="Search commands"
             aria-expanded="true"
             aria-autocomplete="list"
             aria-controls="palette-listbox"
             aria-activedescendant={activeOptionId}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={handleKeyDown}
             placeholder={placeholder}
             spellCheck={false}
             autoComplete="off"
@@ -325,14 +304,18 @@ export default function CommandPalette({
                     role="option"
                     aria-selected={isActive}
                     disabled={entry.command.disabled}
+                    tabIndex={-1}
                     className={'paletteItem' + (isActive ? ' active' : '')}
                     ref={(el) => {
                       if (el) itemRefs.current.set(idx, el)
                       else itemRefs.current.delete(idx)
                     }}
-                    onMouseEnter={() => {
-                      if (!entry.command.disabled) setActiveIndex(idx)
+                    onPointerMove={(event) => {
+                      if (event.pointerType === 'mouse' && !entry.command.disabled && idx !== activeIndex) {
+                        setActiveIndex(idx)
+                      }
                     }}
+                    onMouseDown={(event) => event.preventDefault()}
                     onClick={() => execute(entry)}
                   >
                     <span className="paletteItemMain">
@@ -355,6 +338,6 @@ export default function CommandPalette({
           )}
         </div>
       </div>
-    </div>
+    </ModalLayer>
   )
 }

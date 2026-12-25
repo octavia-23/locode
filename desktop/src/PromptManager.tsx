@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import ModalLayer from './ModalLayer'
 import {
   BookOpen,
   Check,
@@ -406,6 +407,7 @@ export default function PromptManager({
                 <label className="pmSearch">
                   <Search />
                   <input
+                    data-dialog-focus
                     type="text"
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
@@ -727,16 +729,8 @@ export default function PromptManager({
   if (!onClose) return content
 
   return (
-    <div
-      className="pmOverlay"
-      role="presentation"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose()
-      }}
-    >
-      <div className="pmDialog" role="dialog" aria-modal="true" aria-label="Prompt manager">
-        {content}
-      </div>
-    </div>
+    <ModalLayer label="Prompt manager" onDismiss={onClose}>
+      <div className="pmDialog">{content}</div>
+    </ModalLayer>
   )
 }

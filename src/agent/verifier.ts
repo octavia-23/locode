@@ -347,8 +347,11 @@ export class CodeVerifier {
 
   /**
    * Strips noisy npm/build boilerplate and keeps actionable compiler/test error lines.
+   * When output exceeds the character budget, prioritizes failure/assertion blocks
+   * and the tail (where node:test, pytest, vitest, and cargo print diffs) instead of
+   * head-slicing away the actual error.
    */
-  private static sanitizeErrorOutput(raw: string): string {
+  public static sanitizeErrorOutput(raw: string, maxChars: number = 2500): string {
     const lines = raw.split('\n');
     const filtered = lines.filter(line => {
       const l = line.trim();
@@ -361,10 +364,38 @@ export class CodeVerifier {
     });
 
     const result = filtered.join('\n');
-    // Truncate to maximum 2,500 characters so we don't blow the LLM context window
-    if (result.length > 2500) {
-      return result.slice(0, 2500) + '\n... [Remaining output truncated for brevity]';
+    if (result.length <= maxChars) {
+      return result;
     }
-    return result;
+
+    // Locate the first high-signal failure section (e.g. node --test "failing tests:", pytest "FAILURES").
+    const sectionStart = filtered.findIndex(line =>
+      /^\s*(?:[✖×x]\s+failing tests:|={2,}\s*FAILURES\s*={2,}|={2,}\s*ERRORS\s*={2,}|FAILURES|AssertionError\b|error\s+TS\d+)/i.test(
+        line
+      )
+    );
+    const marker = '... [Passing/verbose lines omitted to preserve failure details] ...\n';
+    const tailBudget = maxChars - marker.length;
+
+    if (sectionStart >= 0) {
+      const headBudget = Math.min(400, Math.floor(maxChars * 0.16));
+      const head = filtered.slice(0, Math.min(sectionStart, 6)).join('\n').slice(0, headBudget);
+      const failureBlock = filtered.slice(sectionStart).join('\n');
+      const remaining = Math.max(0, maxChars - head.length - marker.length - 1);
+      if (failureBlock.length <= remaining) {
+        return `${head}\n${marker}${failureBlock}`;
+      }
+      // Failure section itself is oversized: keep its start (actual/expected diff) + summary tail.
+      const keepStart = Math.floor(remaining * 0.7);
+      const keepEnd = Math.max(0, remaining - keepStart - 40);
+      const truncatedFailure =
+        keepEnd > 0
+          ? `${failureBlock.slice(0, keepStart)}\n... [middle truncated] ...\n${failureBlock.slice(-keepEnd)}`
+          : failureBlock.slice(0, remaining);
+      return `${head}\n${marker}${truncatedFailure}`;
+    }
+
+    // Fallback: keep the tail (test summaries & final error stack usually live at the end).
+    return `${marker}${result.slice(-Math.max(100, tailBudget))}`;
   }
 }

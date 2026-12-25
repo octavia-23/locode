@@ -3,6 +3,7 @@ import { execa } from 'execa';
 import { ToolDefinition } from '../types.js';
 import { resolveSafePath, classifyCommandSecurity, isDangerousCommand } from './security.js';
 import { isCloudProvider } from '../providers/factory.js';
+import { CodeVerifier } from '../agent/verifier.js';
 import { HarnessExecutionProfile } from '../runtime/profiles.js';
 
 export interface SandboxResolution {
@@ -304,7 +305,9 @@ export const runCommandTool: ToolDefinition = {
       const isCloud = isCloudProvider(context?.provider);
       const MAX_CMD_CHARS = isCloud || (context?.numCtx && context.numCtx >= 65536) ? 35000 : 4000;
       if (trimmedOutput.length > MAX_CMD_CHARS) {
-        if (context.contextEngine?.compactToolOutput) {
+        if (exitCode !== 0) {
+          trimmedOutput = CodeVerifier.sanitizeErrorOutput(trimmedOutput, MAX_CMD_CHARS);
+        } else if (context.contextEngine?.compactToolOutput) {
           trimmedOutput = context.contextEngine.compactToolOutput(trimmedOutput, MAX_CMD_CHARS);
         } else {
           const lines = trimmedOutput.split('\n');

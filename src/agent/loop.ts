@@ -1074,9 +1074,13 @@ export class AgentLoop {
       let rawError: any;
       let streamedTokens = 0;
       const modelCaps = getModelCapabilities(this.provider);
+      // Local llama.cpp can take more than two minutes to stream a full response.
+      const requestTimeoutMs = this.context.provider === 'llamacpp' && profileTimeoutMs > 0
+        ? profileTimeoutMs
+        : Math.min(profileTimeoutMs || 120000, 120000);
       const chatOpts: import('../providers/types.js').ChatOptions = {
         signal: effectiveSignal,
-        timeoutMs: Math.min(profileTimeoutMs || 120000, 120000),
+        timeoutMs: requestTimeoutMs,
         ...(this.context.onReasoning ? { onReasoning: this.context.onReasoning } : {})
       };
       if (this.context.maxOutputTokens) {
@@ -1113,10 +1117,10 @@ export class AgentLoop {
       }
 
       if (progress.consecutiveCycleDetections > 0 || this.stagnationDetector.getRecoveryAttempts() > 0) {
-        chatOpts.temperature = 0.35;
-        chatOpts.repeatPenalty = 1.18;
-        chatOpts.frequencyPenalty = 0.25;
-        chatOpts.presencePenalty = 0.15;
+        chatOpts.temperature = 0.25;
+        chatOpts.repeatPenalty = 1.05;
+        chatOpts.frequencyPenalty = 0.1;
+        chatOpts.presencePenalty = 0.05;
       }
 
       // Pre-flight spending control: evaluate conservative projected request cost BEFORE dispatching

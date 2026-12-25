@@ -549,3 +549,50 @@ test('StagnationDetector - git workspace fingerprint catches same-line-count tra
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test('StagnationDetector - normalizes variable timeout durations to detect repeated timeout loops', () => {
+  const sig1 = StagnationDetector.extractErrorSignature('Command timed out after 7.2 seconds:\ntest_a ... ok');
+  const sig2 = StagnationDetector.extractErrorSignature('Command timed out after 7.8 seconds:\ntest_a ... ok');
+  assert.equal(sig1, sig2);
+  assert.match(sig1, /<DURATION>/);
+
+  const detector = new StagnationDetector({ maxUnchangedFailures: 3 });
+  for (let i = 0; i < 3; i++) {
+    const secs = (7.2 + i * 0.6).toFixed(1);
+    const out = `Command timed out after ${secs} seconds:\ntest_a ... ok`;
+    detector.recordStep({
+      turn: i + 1,
+      toolCallId: `timeout-${i}`,
+      normalizedTool: 'run_command',
+      normalizedArgs: { command: 'python -m unittest -v test_app', timeout: 7000 + i * 600 },
+      resultFingerprint: StagnationDetector.fingerprintResult(out, true),
+      workspaceFingerprint: 'clean',
+      isError: true,
+      testOutcome: {
+        passed: false,
+        errorSignature: StagnationDetector.extractErrorSignature(out),
+        command: 'python -m unittest -v test_app',
+      },
+    });
+  }
+  const diag = detector.diagnose();
+  assert.equal(diag.stagnated, true);
+  assert.equal(diag.reason, 'UNCHANGED_TEST_FAILURE');
+
+  // An intervening workspace edit resets the failure streak (no false positive).
+  detector.recordStep({
+    turn: 4,
+    toolCallId: 'timeout-after-edit',
+    normalizedTool: 'run_command',
+    normalizedArgs: { command: 'python -m unittest -v test_app', timeout: 9000 },
+    resultFingerprint: StagnationDetector.fingerprintResult('Command timed out after 9.0 seconds:', true),
+    workspaceFingerprint: 'edited-ws-hash',
+    isError: true,
+    testOutcome: {
+      passed: false,
+      errorSignature: StagnationDetector.extractErrorSignature('Command timed out after 9.0 seconds:'),
+      command: 'python -m unittest -v test_app',
+    },
+  });
+  assert.equal(detector.diagnose().stagnated, false);
+});

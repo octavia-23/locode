@@ -1,11 +1,57 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { AgentLoop } from '../src/agent/loop.js';
 import { LlamaCppTurboQuantProvider } from '../src/providers/llama-cpp.js';
 import { LlamaCppRuntime } from '../src/runtime/manager.js';
 import { TurnExecutor } from '../src/engine/turn-executor.js';
 import { ContextEngine } from '../src/agent/context.js';
 import { ToolDefinition } from '../src/types.js';
+import { TerminalRenderer } from '../src/ui/renderer.js';
+
+test('Local llama.cpp chat finishes streaming past the old two-minute cutoff', async t => {
+  const oldCutoff = new AbortController();
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => ms === 120_000 ? oldCutoff.signal : timeout(ms));
+
+  let response: http.ServerResponse;
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      response = res;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write('data: {"choices":[{"delta":{"content":"First part. "}}]}\n\n');
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+  const port = (server.address() as import('node:net').AddressInfo).port;
+  const cwd = await mkdtemp(join(tmpdir(), 'locode-llama-stream-'));
+  const provider = new LlamaCppTurboQuantProvider(new LlamaCppRuntime({ port, autoStart: false }), 'local');
+  const agent = new AgentLoop({
+    cwd,
+    model: 'local',
+    provider: 'llamacpp',
+    onToken: token => {
+      if (token === 'First part. ') {
+        oldCutoff.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+        response.end('data: {"choices":[{"delta":{"content":"Final part."},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+      }
+    }
+  }, new TerminalRenderer(), provider);
+
+  try {
+    await agent.run('Say hello.');
+    assert.equal(agent.getMessages().at(-1)?.content, 'First part. Final part.');
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await agent.close();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
 
 test('LlamaCppTurboQuantProvider - e2e simulated server handles chat, streaming, and tool calls', async () => {
   const capturedBodies: any[] = [];
@@ -438,4 +484,38 @@ test('Cloud providers honor explicit thinking off/on/budget settings', async t =
   });
   assert.deepEqual(captured[2].body.generationConfig.thinkingConfig, { thinkingBudget: 0 });
   assert.deepEqual(captured[3].body.generationConfig.thinkingConfig, { thinkingBudget: -1 });
+});
+
+test('LlamaCppTurboQuantProvider uses conservative anti-hallucination sampling defaults in streaming and non-streaming modes', async t => {
+  const captured: Array<any> = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    if (String(url).endsWith('/props')) {
+      return Response.json({ chat_template_caps: {} });
+    }
+    const body = init?.body ? JSON.parse(String(init.body)) : {};
+    captured.push(body);
+    if (body.stream) {
+      return new Response('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' }
+      });
+    }
+    return Response.json({
+      choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 }
+    });
+  });
+
+  const provider = new LlamaCppTurboQuantProvider(new LlamaCppRuntime({ port: 9999, autoStart: false }), 'local');
+  await provider.chat([{ role: 'user', content: 'hi' }], [], () => {});
+  await provider.chat([{ role: 'user', content: 'hi' }], []);
+
+  assert.equal(captured.length, 2);
+  for (const body of captured) {
+    assert.equal(body.temperature, 0.1);
+    assert.equal(body.top_p, 0.9);
+    assert.equal(body.top_k, 20);
+    assert.equal(body.min_p, 0.08);
+    assert.equal(body.repeat_penalty, 1.0);
+  }
 });

@@ -251,6 +251,16 @@ export class StagnationDetector {
     for (const line of lines) {
       const t = line.trim();
       if (!t) continue;
+      // Timeout error: normalize variable elapsed durations so repeated timeouts match identically
+      if (/command timed out after\s+[\d.]+\s*(?:s|sec|secs|second|seconds|ms|m)/i.test(t)) {
+        matched.push(
+          t.replace(
+            /command timed out after\s+[\d.]+\s*(?:s|sec|secs|second|seconds|ms|m)\w*/i,
+            'Command timed out after <DURATION>',
+          ),
+        );
+        continue;
+      }
       // TS error, syntax error, assertion failure, or exit code
       if (
         /error\s+TS\d+/i.test(t) ||

@@ -1,13 +1,13 @@
 # Locode
 
-Locode is a local-first AI coding agent built to get the **best possible performance and reliability out of any open-weight model** — from compact 1B models to large 24B–35B+ and MoE models — **with smaller hardware requirements**. Available as both a **Windows desktop app** (Tauri + Rust + bundled Vulkan `llama.cpp`) and a **terminal CLI**, it pairs smart GPU/RAM offloading, KV cache tuning, tight context budgeting, and local-first privacy with multi-strategy file editing, approval gates, pre-edit rollback snapshots, automated verification, and live hardware telemetry (plus optional cloud APIs).
+Locode is a local-first AI coding agent designed for running open-weight models — from compact 1B models to larger MoE models — on modest consumer hardware (including 6 GB VRAM laptops). Available as both a **Windows desktop app** (Tauri + Rust + bundled Vulkan `llama.cpp`) and a **terminal CLI**, it pairs GPU/RAM offloading, KV cache tuning, context budgeting, and local-first privacy with multi-strategy file editing, approval gates, pre-edit rollback snapshots, automated verification, and live hardware telemetry (plus optional cloud APIs).
 
 See **[ROADMAP.md](ROADMAP.md)** for what has shipped, what is in progress, and what is planned next.
 
-[![Release](https://img.shields.io/github/v/release/octavia-23/locode?color=ed6231&label=Desktop)](https://github.com/octavia-23/locode/releases/tag/v0.4.0)
+[![Release](https://img.shields.io/github/v/release/octavia-23/locode?color=ed6231&label=Desktop)](https://github.com/octavia-23/locode/releases/tag/v0.5.0)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.0+-blue.svg)](https://www.typescriptlang.org/)
 [![Rust](https://img.shields.io/badge/Tauri%20%2B%20Rust-Desktop-orange.svg)](https://tauri.app/)
-[![Tests: 396 Passing](https://img.shields.io/badge/Tests-396%20Passing-brightgreen.svg)](#testing)
+[![Tests: 417 Passing](https://img.shields.io/badge/Tests-417%20Passing-brightgreen.svg)](#testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 <p align="center">
@@ -43,7 +43,7 @@ Running `Spark X2.6 4B` locally on an RTX 4050 Laptop GPU (`Vulkan`, `64K` conte
 
 ## What's Inside
 
-- **Zero-setup local desktop app (Windows x64):** Download [`Locode_0.4.0_x64-setup.exe`](https://github.com/octavia-23/locode/releases/tag/v0.4.0) — ships with Node and a pinned Vulkan `llama.cpp` (`b13598`) runtime. No Ollama required.
+- **Zero-setup local desktop app (Windows x64):** Download [`Locode_0.5.0_x64-setup.exe`](https://github.com/octavia-23/locode/releases/tag/v0.5.0) — ships with Node and a pinned Vulkan `llama.cpp` (`b13598`) runtime. No Ollama required.
 - **8-model GGUF catalog with multi-quant picker & split-GGUF downloads:** Verified SHA-256 resumable downloads across 8 curated models (`LFM3 1.7B`, `Spark X2.6 4B`, `Qwen3.5 4B`, `Gemma 4 E4B`, `Qwen3.5 9B`, `Inkling 2 Mini`, `Muse Glimmer 1.5 30B`, `Qwen4 35B A3B`) with hardware-aware fit labels (`Fits VRAM`, `Tight VRAM`, `RAM offload`, `Very tight`), multi-part shard support, or **Open GGUF** for any local file.
 - **Vision projector support (`mmproj`):** Auto-detects matching `mmproj*.gguf` files or lets you attach one manually for multimodal prompts in chat.
 - **Adaptive thinking levels:** Queries `llama-server`'s `/props` (`chat_template_caps`) and switches per-request `enable_thinking` and `reasoning_effort` (`Off`, `Min`, `Low`, `Med`, `High`, `XHigh`, `Max`) with zero server reload. Streams live reasoning cleanly and automatically disables thinking for one recovery turn if a model exhausts its output budget inside reasoning.
@@ -126,10 +126,9 @@ Locode runs local-first with the bundled **llama.cpp** runtime (`.gguf` models w
 
 ### Desktop App (Windows x64)
 
-Download the pre-built installer from [GitHub Releases (`v0.4.0`)](https://github.com/octavia-23/locode/releases/tag/v0.4.0):
+Download the pre-built installer from [GitHub Releases (`v0.5.0`)](https://github.com/octavia-23/locode/releases/tag/v0.5.0):
 
-- **Installer:** `Locode_0.4.0_x64-setup.exe` (`48.82 MiB`)
-- **SHA-256:** `B5F77BB079DA42B00CB6C03ED00D829F41FA357BE4AE56FCC052BDD1F936FBD1`
+- **Installer:** `Locode_0.5.0_x64-setup.exe` (`SHA256SUMS.txt` attached to each GitHub Release)
 
 See [desktop/README.md](desktop/README.md) for building the desktop app from source.
 
@@ -251,11 +250,23 @@ See **[docs/PRIVACY.md](docs/PRIVACY.md)** for the complete privacy and security
 
 ---
 
+## Security & Sandbox Limitations
+
+- **Approval gates apply to subagents:** `SubagentRunner` inherits the parent's `autoApprove` policy and approval prompt handler and fails closed when approval is unavailable.
+- **No OS shell sandbox on Windows:** On Linux/macOS, `run_command` wraps commands in `bwrap` / `sandbox-exec` when available. **On Windows, commands run unsandboxed** with your user account's permissions (with sensitive env vars stripped).
+- **Command filtering is defense-in-depth, not a sandbox:** Regex and token checks block known-destructive commands (disk formatting, `rm -rf /`, `r\m -rf ~`, `find ~ -delete`, `dd ... of=/dev/...`) and prompt on high-risk operations (`git push -f`, etc.), but pattern matching cannot completely secure an arbitrary shell. **Prefer Ask-first mode** when working on important repositories or running untrusted prompts.
+- **Secret redaction:** `view_file` and `run_command` redact known secret patterns (including API keys, Stripe keys, private keys, bearer tokens, and credentialed database URLs) before returning output to the model, though redaction is best-effort.
+
+---
+
 ## Testing
 
 ```bash
-# Run full unit and integration test suite (396 passed, 1 OS-skipped symlink test)
+# Run full unit and integration test suite (417 passed, 3 skipped live-web tests)
 npm test
+
+# Run full CI-matching verification (typecheck, build, test, sidecar, desktop, Rust)
+npm run verify
 
 # Typecheck core package
 npm run typecheck

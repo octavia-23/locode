@@ -118,15 +118,7 @@ Running `Spark X2.6 4B` locally on an RTX 4050 Laptop GPU (`Vulkan`, `64K` conte
 
 ## Supported Providers
 
-| Provider | Type | Default Model | Context Support | Key Features |
-| :--- | :--- | :--- | :--- | :--- |
-| **llama.cpp** | Local | Managed `.gguf` (`Spark X2.6 4B`, `LFM3 1.7B`, or any GGUF) | Up to 262k tokens | Bundled Vulkan server, custom binary/flags, `mmproj` vision, `/props` thinking levels |
-| **Groq** | Cloud | `qwen/qwen3.8-27b` | Up to 131k tokens | Fast token generation speed |
-| **Google Gemini** | Cloud | `gemini-3.8-flash` | Up to 1M+ tokens | Thought signature preservation, native tools |
-| **Anthropic** | Cloud | `claude-3-7-sonnet-20250219` | Up to 200k tokens | Structured prompt caching, tool use |
-| **OpenAI** | Cloud | `gpt-4o` | Up to 128k tokens | Streaming function calling |
-| **OpenRouter** | Cloud | Configurable | Varies by model | Unified gateway for open & closed models |
-| **Ollama** | Local | `qwen2.5-coder:7b` | Varies | External local inference server |
+Locode runs local-first with the bundled **llama.cpp** runtime (`.gguf` models with custom binary/flags, `mmproj` vision, and `/props` thinking levels) and external **Ollama** servers. Major cloud API providers (Groq, Google Gemini, Anthropic, OpenAI, OpenRouter) and custom OpenAI-compatible endpoints are also supported via API key.
 
 ---
 

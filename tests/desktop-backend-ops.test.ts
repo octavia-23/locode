@@ -328,6 +328,18 @@ test('inspectFile and readImagePreview handle text, binary, large, and PNG dimen
   await assert.rejects(readImagePreview(root, 'notes.md'), /Unsupported image/)
 })
 
+test('SVG can be previewed as an image while remaining editable source', async (t) => {
+  const root = await makeTempDir('locode-svg-preview-', t)
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500"/>'
+  await writeFile(join(root, 'diagram.SVG'), svg)
+
+  assert.equal((await inspectFile(root, 'diagram.SVG')).kind, 'text')
+  assert.equal((await readCode(root, 'diagram.SVG')).text, svg)
+  const preview = await readImagePreview(root, 'diagram.SVG')
+  assert.equal(preview.mime, 'image/svg+xml')
+  assert.equal(preview.url, `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`)
+})
+
 // --- Pinned files & reveal command ---
 
 test('pinned files persist per project and buildRevealCommand uses safe argv without shell', async (t) => {

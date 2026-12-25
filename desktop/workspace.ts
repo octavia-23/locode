@@ -16,6 +16,7 @@ import type { Stats } from 'node:fs'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import ignoreFactory, { type Ignore } from 'ignore'
 import { resolveSafePath } from '../src/tools/security.js'
+import { imageMimeFromPath } from './image-formats.js'
 import { isSensitiveFile } from '../src/utils/secret-redactor.js'
 
 const MAX_TEXT_BYTES = 2_000_000
@@ -36,17 +37,6 @@ const DEFAULT_IGNORED_DIRS = new Set([
   'dist',
   '.next',
 ])
-
-const IMAGE_MIMES: Record<string, string> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-  '.bmp': 'image/bmp',
-  '.ico': 'image/x-icon',
-  '.avif': 'image/avif',
-}
 
 const WINDOWS_RESERVED_NAME = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$/i
 
@@ -490,7 +480,7 @@ export async function inspectFile(root: string, path: string): Promise<FileInspe
   if (!info.isFile()) throw Error('Selected path is not a file.')
   const sensitive = isSensitiveFile(rel)
   const ext = extname(rel).toLowerCase()
-  const mime = IMAGE_MIMES[ext]
+  const mime = ext === '.svg' ? undefined : imageMimeFromPath(rel)
 
   if (mime) {
     if (info.size > HARD_MAX_IMAGE_BYTES) {
@@ -601,7 +591,7 @@ export async function readImagePreview(
     forbidSymlink: true,
     mustExist: true,
   })
-  const mime = IMAGE_MIMES[extname(rel).toLowerCase()]
+  const mime = imageMimeFromPath(rel)
   if (!mime) throw Error('Unsupported image format.')
   const info = await lstat(full)
   if (!info.isFile()) throw Error('Image path is not a file.')

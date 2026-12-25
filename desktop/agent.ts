@@ -136,13 +136,13 @@ import type {
   ThinkingLevel as CoreThinkingLevel,
 } from '../src/types.js'
 
-const IMAGE_MIMES: Record<string, string> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-}
+import { imageMimeFromPath } from './image-formats.js'
+const CHAT_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+])
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024
 const MAX_CHATS_BYTES = 32 * 1024 * 1024
 const MAX_WORKER_LOGS = 200
@@ -1557,7 +1557,8 @@ input.on('line', (line) => {
           throw Error('Choose a local image file.')
         }
         const resolvedPath = resolve(request.path)
-        const mime = IMAGE_MIMES[extname(resolvedPath).toLowerCase()]
+        const detectedMime = imageMimeFromPath(resolvedPath)
+        const mime = detectedMime && CHAT_IMAGE_MIMES.has(detectedMime) ? detectedMime : undefined
         if (!mime) throw Error('Unsupported image format. Choose PNG, JPEG, WebP, or GIF.')
         const key = process.platform === 'win32' ? resolvedPath.toLowerCase() : resolvedPath
         if (typeof request.cwd === 'string' && isAbsolute(request.cwd)) {

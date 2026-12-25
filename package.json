@@ -10,7 +10,7 @@
   "scripts": {
     "start": "tsx src/cli.ts",
     "build": "tsup",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.sidecar.json --noEmit",
     "test": "tsx --test tests/**/*.test.ts",
     "benchmark": "tsx scripts/benchmark.ts"
   },

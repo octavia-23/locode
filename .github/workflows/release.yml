@@ -64,6 +64,8 @@ jobs:
       - name: Install desktop dependencies
         run: npm ci
         working-directory: desktop
+      - name: Typecheck desktop sidecar
+        run: npm run typecheck:sidecar
       - name: Build desktop frontend
         run: npm run build
         working-directory: desktop

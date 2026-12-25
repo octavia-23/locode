@@ -61,6 +61,7 @@ jobs:
       - run: npm ci
       - run: npm ci
         working-directory: desktop
+      - run: npm run typecheck:sidecar
       - run: npm run build
         working-directory: desktop
       - name: Ensure Tauri resource placeholder exists for cargo check

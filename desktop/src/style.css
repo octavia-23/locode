@@ -394,6 +394,9 @@ h1 {
   width: min(720px, 90%);
   margin: 0 auto;
 }
+.composerColumn {
+  width: min(1000px, 94%);
+}
 .composer {
   background: var(--surface);
   border: 1px solid var(--line-card);
@@ -461,6 +464,10 @@ textarea {
 textarea::placeholder {
   color: var(--muted-dim);
 }
+.composer textarea {
+  min-height: clamp(96px, 16dvh, 132px);
+  max-height: min(340px, 42dvh);
+}
 .controls {
   gap: 4px;
   margin-top: 8px;
@@ -506,6 +513,40 @@ textarea::placeholder {
 .controls .submit:hover:enabled,
 .primary:hover:enabled {
   background: var(--accent-hover);
+}
+.controls:has(.composerRunActions) {
+  flex-wrap: wrap;
+}
+.controls:has(.composerRunActions) .mode {
+  margin-left: 0;
+}
+.composerRunActions {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 5px;
+  margin-left: auto;
+}
+.controls .composerRunActions button {
+  height: 35px;
+  padding: 0 10px;
+  border-radius: 9px;
+  white-space: nowrap;
+}
+.controls .composerStop {
+  color: var(--error);
+}
+.controls .composerStop svg {
+  width: 11px;
+  height: 11px;
+}
+.controls .composerQueue {
+  width: auto;
+  margin-left: 0;
+}
+.controls .composerQueue svg {
+  width: 15px;
+  height: 15px;
 }
 .suggestions {
   justify-content: center;
@@ -586,6 +627,22 @@ textarea::placeholder {
 }
 .assistant img {
   width: 23px;
+}
+.chatImage,
+.assistant .chatImage {
+  display: block;
+  width: auto;
+  max-width: 100%;
+  max-height: 480px;
+  object-fit: contain;
+  border-radius: 10px;
+}
+.chatSvgPreview > details {
+  margin-top: 6px;
+}
+.chatSvgPreview > details > summary {
+  cursor: pointer;
+  color: var(--muted);
 }
 .assistant > div {
   min-width: 0;

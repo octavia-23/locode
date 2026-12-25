@@ -1,5 +1,6 @@
-/* Locode motion system — GPU-composited (transform + opacity only), zero JS dependencies.
- * Inspired by OpenCode's crisp micro-interactions with Locode's signature warm-press settle.
+/* Locode fluid motion, materials, typography & accessibility layer.
+ * Zero JS dependencies, GPU-composited (transform + opacity only).
+ * Grounded in Apple's Designing Fluid Interfaces & UI Typography principles.
  */
 
 :root {
@@ -9,8 +10,48 @@
   --dur-swap: 150ms;
   --dur-enter: 200ms;
   --dur-welcome: 280ms;
+  --glass-bg: color-mix(in srgb, var(--surface-dialog) 84%, transparent);
+  --glass-edge: rgba(255, 255, 255, 0.55);
+  --glass-blur: blur(18px) saturate(165%);
 }
 
+:root[data-theme='dark'] {
+  --glass-bg: color-mix(in srgb, var(--surface-dialog) 80%, transparent);
+  --glass-edge: rgba(255, 255, 255, 0.08);
+}
+
+/* Kill any tap/click delay on interactive chrome */
+button,
+[role='button'],
+[role='tab'],
+[role='option'] {
+  touch-action: manipulation;
+}
+
+/* Optical typography: size-specific tracking & leading */
+body {
+  font-optical-sizing: auto;
+  text-rendering: optimizeLegibility;
+}
+
+h1 {
+  letter-spacing: -0.032em;
+  line-height: 1.12;
+  font-optical-sizing: auto;
+}
+
+h2 {
+  letter-spacing: -0.02em;
+  line-height: 1.24;
+  font-optical-sizing: auto;
+}
+
+h3,
+.paletteGroup {
+  letter-spacing: 0.03em;
+}
+
+/* Keyframes */
 @keyframes locode-fade {
   from {
     opacity: 0;
@@ -56,7 +97,7 @@
 @keyframes locode-pop-in {
   from {
     opacity: 0;
-    transform: translateY(4px) scale(0.99);
+    transform: translateY(4px) scale(0.985);
   }
   to {
     opacity: 1;
@@ -64,7 +105,7 @@
   }
 }
 
-/* Overlays, dialogs, and command palette */
+/* Overlays, dialogs, and command palette — translucent floating layer (never stacked) */
 .overlay,
 .paletteOverlay {
   animation: locode-fade 150ms var(--ease-out-fast) both;
@@ -72,14 +113,44 @@
 
 .dialog,
 .paletteDialog {
+  background: var(--glass-bg);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  box-shadow:
+    inset 0 1px 0 var(--glass-edge),
+    var(--shadow-dialog);
   animation: locode-surface-in var(--dur-enter) var(--ease-press) both;
   transform-origin: center 42%;
 }
 
-/* Popovers and menus */
+/* Popovers and menus — anchored to their trigger direction */
 .mentionPop {
+  background: var(--glass-bg);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  box-shadow:
+    inset 0 1px 0 var(--glass-edge),
+    var(--shadow-composer);
   animation: locode-pop-in 130ms var(--ease-press) both;
   transform-origin: bottom left;
+}
+
+/* Subtle scroll edge fade where list content passes under floating/sticky headers */
+.paletteList {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 10px,
+    #000 calc(100% - 10px),
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 10px,
+    #000 calc(100% - 10px),
+    transparent 100%
+  );
 }
 
 /* Welcome entrance (subtle staggered press settle) */
@@ -104,7 +175,7 @@
   animation: locode-msg-in 180ms var(--ease-press) both;
 }
 
-/* Tactile micro-interactions & Locode's warm composer focus settle */
+/* Tactile micro-interactions & instant pointer-down feedback */
 .composer {
   transition:
     border-color 160ms var(--ease-press),
@@ -121,23 +192,45 @@
 .paletteItem,
 .composer button,
 .msgActions button,
-.actGroupToggle {
+.actGroupToggle,
+.workTabs button,
+.readerBar button,
+.treeRow,
+.editorTabLabel,
+.suggestions button,
+.samples .sample {
   transition:
     background-color var(--dur-tap) ease,
     color var(--dur-tap) ease,
     border-color var(--dur-tap) ease,
+    box-shadow var(--dur-swap) var(--ease-press),
     transform var(--dur-tap) var(--ease-press);
 }
 
 .dialog button:active:enabled,
 .dockHead button:active:enabled,
 .ctxRow button:active:enabled,
+.paletteItem:active:enabled,
 .composer button:active:enabled,
-.msgActions button:active:enabled {
+.msgActions button:active:enabled,
+.actGroupToggle:active:enabled,
+.workTabs button:active:enabled,
+.readerBar button:active:enabled,
+.treeRow:active:enabled,
+.suggestions button:active:enabled,
+.samples .sample:active:enabled {
   transform: scale(0.975);
 }
 
-/* Accessibility: honor OS reduced-motion preference cleanly */
+/* Smooth split handle indicator reveal */
+.splitHandleLine {
+  will-change: transform;
+  transition:
+    background-color var(--dur-tap) ease,
+    opacity var(--dur-tap) ease;
+}
+
+/* Accessibility: gentle non-vestibular cross-fade (preserves comprehension) */
 @media (prefers-reduced-motion: reduce) {
   .overlay,
   .paletteOverlay,
@@ -151,7 +244,8 @@
   .actGroupBody,
   .user,
   .assistant {
-    animation: none !important;
+    animation: locode-fade 140ms ease both !important;
+    transform: none !important;
   }
 
   .composer,
@@ -162,7 +256,44 @@
   .paletteItem,
   .composer button,
   .msgActions button,
-  .actGroupToggle {
-    transition: none !important;
+  .actGroupToggle,
+  .workTabs button,
+  .readerBar button,
+  .treeRow,
+  .editorTabLabel,
+  .suggestions button,
+  .samples .sample {
+    transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease !important;
+    transform: none !important;
+  }
+}
+
+/* Accessibility: solid opaque chrome when reduced transparency is requested */
+@media (prefers-reduced-transparency: reduce) {
+  .dialog,
+  .paletteDialog,
+  .mentionPop {
+    background: var(--surface-dialog) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  .paletteList {
+    mask-image: none;
+    -webkit-mask-image: none;
+  }
+}
+
+/* Accessibility: crisp higher-contrast borders & surfaces */
+@media (prefers-contrast: more) {
+  .dialog,
+  .paletteDialog,
+  .mentionPop,
+  .composer,
+  .samples .sample {
+    background: var(--surface-dialog) !important;
+    border-color: var(--text-control) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
   }
 }

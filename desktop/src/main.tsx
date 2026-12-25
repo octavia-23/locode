@@ -25,7 +25,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
-import Markdown from 'react-markdown'
+import { imageMimeFromPath } from '../image-formats'
 import {
   Activity,
   Archive,
@@ -49,6 +49,7 @@ import {
   ImagePlus,
   Layers,
   ListChecks,
+  ListPlus,
   MessageSquare,
   Minus,
   Monitor,
@@ -83,7 +84,9 @@ import mark from '../mark.svg'
 import './style.css'
 import { Patch, type PatchData } from './Patch'
 import CommandPalette, { type PaletteCommand } from './CommandPalette'
+import { AssistantContent, WorkspaceChatImage } from './ChatImages'
 import SplitPane, { usePersistedSize } from './SplitPane'
+import { ErrorBoundary } from './ErrorBoundary'
 import {
   ContextMeter,
   MentionPopover,
@@ -2744,20 +2747,22 @@ function App() {
   const sidebarNode =
     panel === 'Files' && cwd ? (
       <div className="splitExplorerWrap">
-        <Explorer
-          key={cwd}
-          cwd={cwd}
-          path={path}
-          open={openFile}
-          back={closeDock}
-          revision={revision}
-          refresh={refresh}
-          expanded={expandedByCwd[cwd] || []}
-          onExpandedChange={(next) =>
-            setExpandedByCwd((prev) => ({ ...prev, [cwd]: next }))
-          }
-          onFileChanged={refresh}
-        />
+        <ErrorBoundary label="Explorer" compact>
+          <Explorer
+            key={cwd}
+            cwd={cwd}
+            path={path}
+            open={openFile}
+            back={closeDock}
+            revision={revision}
+            refresh={refresh}
+            expanded={expandedByCwd[cwd] || []}
+            onExpandedChange={(next) =>
+              setExpandedByCwd((prev) => ({ ...prev, [cwd]: next }))
+            }
+            onFileChanged={refresh}
+          />
+        </ErrorBoundary>
       </div>
     ) : (
       <div className="splitSidebarWrap">
@@ -2885,36 +2890,38 @@ function App() {
 
   const dockNode = (
     <div className="splitDockWrap">
-      <Dock
-        key={cwd + panel}
-        {...{ panel, cwd, path, revision, dark, busy, wide, restored }}
-        toggle={() => widen(!wide)}
-        changes={edits}
-        steps={selectedChat?.steps || []}
-        close={closeDock}
-        open={openFile}
-        tabs={activeEditorTabs}
-        activeTab={path}
-        onSelectTab={openFile}
-        onCloseTab={handleCloseTab}
-        onDirtyChange={handleDirtyChange}
-        onFileSaved={() => refresh()}
-        onAskSelection={handleAskSelection}
-        contextData={contextMeterData?.budget}
-        chatId={selectedChat?.id}
-        onContextUpdated={(nextBudget) => {
-          if (selectedChat?.id) {
-            setBackendBudgets((prev) => ({ ...prev, [selectedChat.id]: nextBudget }))
-          }
-        }}
-        attach={(file) => {
-          setPrompt((p) => p + '@"' + file + '" ')
-          setMentionTrigger(null)
-          widen(false)
-          if (window.innerWidth <= 980) closeDock()
-          requestAnimationFrame(() => input.current?.focus())
-        }}
-      />
+      <ErrorBoundary label={panel || 'Side panel'} compact>
+        <Dock
+          key={cwd + panel}
+          {...{ panel, cwd, path, revision, dark, busy, wide, restored }}
+          toggle={() => widen(!wide)}
+          changes={edits}
+          steps={selectedChat?.steps || []}
+          close={closeDock}
+          open={openFile}
+          tabs={activeEditorTabs}
+          activeTab={path}
+          onSelectTab={openFile}
+          onCloseTab={handleCloseTab}
+          onDirtyChange={handleDirtyChange}
+          onFileSaved={() => refresh()}
+          onAskSelection={handleAskSelection}
+          contextData={contextMeterData?.budget}
+          chatId={selectedChat?.id}
+          onContextUpdated={(nextBudget) => {
+            if (selectedChat?.id) {
+              setBackendBudgets((prev) => ({ ...prev, [selectedChat.id]: nextBudget }))
+            }
+          }}
+          attach={(file) => {
+            setPrompt((p) => p + '@"' + file + '" ')
+            setMentionTrigger(null)
+            widen(false)
+            if (window.innerWidth <= 980) closeDock()
+            requestAnimationFrame(() => input.current?.focus())
+          }}
+        />
+      </ErrorBoundary>
     </div>
   )
 
@@ -3022,7 +3029,7 @@ function App() {
                           key={`${selectedChat.id}-${i}`}
                           className={'msgItem ' + (isUser ? 'isUser' : 'isAssistant')}
                         >
-                          <MessageRow message={m} />
+                          <MessageRow message={m} cwd={selectedChat.cwd} />
                           <MessageActionBar
                             role={isUser ? 'user' : 'assistant'}
                             text={m.text || ''}
@@ -3047,7 +3054,7 @@ function App() {
                         />
                       )
                     }
-                    return <MessageRow message={m} key={`${selectedChat.id}-${i}`} />
+                    return <MessageRow message={m} cwd={selectedChat.cwd} key={`${selectedChat.id}-${i}`} />
                   })}
                   {reasoningStream && (
                     <details className="thinking">
@@ -3115,7 +3122,7 @@ function App() {
               </div>
             </>
           )}
-          <div className="column">
+          <div className="composerColumn">
             <div className="composerArea">
               {mentionTrigger && (
                 <div className="mentionDock">
@@ -3191,7 +3198,7 @@ function App() {
                 <textarea
                   ref={input}
                   autoFocus
-                  aria-label="Message Locode"
+                  aria-label={busy ? 'Follow-up message' : 'Message Locode'}
                   value={prompt}
                   onChange={handleComposerChange}
                   onSelect={(e) => {
@@ -3242,7 +3249,7 @@ function App() {
                   }}
                   placeholder={
                     busy
-                      ? 'Queue a follow-up prompt (auto-sends when current run finishes)…'
+                      ? 'Write a follow-up to send next…'
                       : 'Ask Locode anything · type @ for files or / for commands…'
                   }
                 />
@@ -3347,27 +3354,31 @@ function App() {
                     {auto ? 'Auto approve' : 'Ask first'}
                     <ChevronDown />
                   </button>
-                  {busy && prompt.trim() && (
-                    <button
-                      type="button"
-                      className="queueToggleBtn"
-                      title="Add to prompt queue"
-                      onClick={() => enqueuePrompt(prompt)}
-                    >
-                      Queue
-                    </button>
-                  )}
                   {busy ? (
-                    <button
-                      className="submit"
-                      title="Stop"
-                      onClick={() => {
-                        setStatus('Stopping…')
-                        void send({ type: 'cancel' })
-                      }}
-                    >
-                      <Square fill="currentColor" />
-                    </button>
+                    <div className="composerRunActions">
+                      <button
+                        type="button"
+                        className="composerStop"
+                        title="Stop current response"
+                        onClick={() => {
+                          setStatus('Stopping…')
+                          void send({ type: 'cancel' })
+                        }}
+                      >
+                        <Square fill="currentColor" aria-hidden="true" />
+                        Stop
+                      </button>
+                      <button
+                        type="button"
+                        className="submit composerQueue"
+                        disabled={!prompt.trim()}
+                        title="Queue for when the current response finishes"
+                        onClick={() => void submit()}
+                      >
+                        <ListPlus aria-hidden="true" />
+                        Queue
+                      </button>
+                    </div>
                   ) : (
                     <button
                       className="submit"
@@ -3514,17 +3525,18 @@ function App() {
       </div>
       <Suspense fallback={null}>
         {shells.map((root) => (
-          <Shell
-            key={root}
-            cwd={root}
-            visible={shell && root === cwd}
-            hide={() => showShell(false)}
-            close={() => {
-              showShell(false)
-              setShells((s) => s.filter((p) => p !== root))
-            }}
-            onSendToAgent={handleTerminalToAgent}
-          />
+          <ErrorBoundary key={root} label="Terminal" compact>
+            <Shell
+              cwd={root}
+              visible={shell && root === cwd}
+              hide={() => showShell(false)}
+              close={() => {
+                showShell(false)
+                setShells((s) => s.filter((p) => p !== root))
+              }}
+              onSendToAgent={handleTerminalToAgent}
+            />
+          </ErrorBoundary>
         ))}
       </Suspense>
     </article>
@@ -4374,9 +4386,16 @@ function App() {
   )
 }
 
-function MessageRow({ message: m }: { message: Message }) {
+function MessageRow({ message: m, cwd }: { message: Message; cwd: string }) {
   if (m.type === 'patch' && m.patch)
-    return <Patch patch={m.patch} name={m.name} status={m.undone ? 'undone' : m.status} />
+    return (
+      <>
+        {cwd && m.status === 'success' && !m.undone && m.name && imageMimeFromPath(m.name) && (
+          <WorkspaceChatImage key={m.snapshotId || m.name} cwd={cwd} path={m.name} alt={m.name} />
+        )}
+        <Patch patch={m.patch} name={m.name} status={m.undone ? 'undone' : m.status} />
+      </>
+    )
   if (m.type === 'user')
     return (
       <div className="user">
@@ -4401,9 +4420,7 @@ function MessageRow({ message: m }: { message: Message }) {
       <div className="assistant">
         <img src={mark} alt="" />
         <div>
-          <Markdown components={{ img: () => null, a: ({ children }) => <span>{children}</span> }}>
-            {m.text}
-          </Markdown>
+          <AssistantContent text={m.text} cwd={cwd} />
         </div>
       </div>
     )
@@ -4442,4 +4459,8 @@ function MessageRow({ message: m }: { message: Message }) {
   )
 }
 
-createRoot(document.getElementById('root')!).render(<App />)
+createRoot(document.getElementById('root')!).render(
+  <ErrorBoundary label="Locode">
+    <App />
+  </ErrorBoundary>,
+)

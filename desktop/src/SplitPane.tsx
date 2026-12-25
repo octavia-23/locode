@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { animateSpring, project, rubberband, VelocityTracker, type SpringHandle } from './spring'
 
 function clamp(value: number, min: number, max: number) {
   if (max < min) return min
@@ -88,12 +89,41 @@ export default function SplitPane({
   step = 16,
   largeStep = 48,
 }: SplitPaneProps) {
-  const [localSize, setLocalSize, resetLocal] = usePersistedSize(storageKey, defaultSize, min, max)
+  const [localSize, setLocalSize] = usePersistedSize(storageKey, defaultSize, min, max)
   const [dragging, setDragging] = useState(false)
   const dragRef = useRef<{ startPos: number; startSize: number; pointerId: number } | null>(null)
+  const handleLineRef = useRef<HTMLSpanElement | null>(null)
+  const velocityRef = useRef(new VelocityTracker())
+  const sizeSpringRef = useRef<SpringHandle | null>(null)
+  const overshootSpringRef = useRef<SpringHandle | null>(null)
+  const overshootRef = useRef(0)
 
   const isHorizontal = direction === 'horizontal'
   const currentSize = clamp(controlledSize ?? localSize, min, max)
+
+  const setHandleOvershoot = useCallback(
+    (offset: number) => {
+      overshootRef.current = offset
+      const line = handleLineRef.current
+      if (!line) return
+      line.style.transform =
+        offset === 0
+          ? ''
+          : isHorizontal
+            ? `translateX(${offset.toFixed(2)}px)`
+            : `translateY(${offset.toFixed(2)}px)`
+    },
+    [isHorizontal],
+  )
+
+  const cancelSprings = useCallback(() => {
+    sizeSpringRef.current?.cancel()
+    sizeSpringRef.current = null
+    overshootSpringRef.current?.cancel()
+    overshootSpringRef.current = null
+  }, [])
+
+  useEffect(() => cancelSprings, [cancelSprings])
 
   const commitSize = useCallback(
     (next: number) => {
@@ -104,12 +134,39 @@ export default function SplitPane({
     [controlledSize, min, max, onSizeChange, setLocalSize],
   )
 
+  const springToSize = useCallback(
+    (target: number, velocity = 0) => {
+      cancelSprings()
+      const clampedTarget = clamp(Math.round(target), min, max)
+      if (Math.abs(clampedTarget - currentSize) < 1) {
+        commitSize(clampedTarget)
+        return
+      }
+      sizeSpringRef.current = animateSpring(
+        currentSize,
+        clampedTarget,
+        (value) => commitSize(value),
+        { damping: 1.0, response: 0.28, velocity },
+        () => {
+          sizeSpringRef.current = null
+        },
+      )
+    },
+    [cancelSprings, commitSize, currentSize, min, max],
+  )
+
   function handlePointerDown(e: React.PointerEvent<HTMLDivElement>) {
     if (e.button !== 0) return
     e.preventDefault()
+    // Interruptibility: cancel any running spring immediately on grab.
+    cancelSprings()
+    setHandleOvershoot(0)
     e.currentTarget.setPointerCapture(e.pointerId)
+    const pos = isHorizontal ? e.clientX : e.clientY
+    velocityRef.current.reset()
+    velocityRef.current.push(pos, e.timeStamp || performance.now())
     dragRef.current = {
-      startPos: isHorizontal ? e.clientX : e.clientY,
+      startPos: pos,
       startSize: currentSize,
       pointerId: e.pointerId,
     }
@@ -120,9 +177,23 @@ export default function SplitPane({
     const drag = dragRef.current
     if (!drag || e.pointerId !== drag.pointerId) return
     const pos = isHorizontal ? e.clientX : e.clientY
+    velocityRef.current.push(pos, e.timeStamp || performance.now())
     const delta = pos - drag.startPos
     const signedDelta = sizeSide === 'secondary' ? -delta : delta
-    commitSize(drag.startSize + signedDelta)
+    const rawSize = drag.startSize + signedDelta
+
+    if (rawSize < min) {
+      commitSize(min)
+      const visual = rubberband(rawSize - min, 96, 0.42)
+      setHandleOvershoot(sizeSide === 'secondary' ? -visual : visual)
+    } else if (rawSize > max) {
+      commitSize(max)
+      const visual = rubberband(rawSize - max, 96, 0.42)
+      setHandleOvershoot(sizeSide === 'secondary' ? -visual : visual)
+    } else {
+      if (overshootRef.current !== 0) setHandleOvershoot(0)
+      commitSize(rawSize)
+    }
   }
 
   function finishDrag(e: React.PointerEvent<HTMLDivElement>) {
@@ -131,13 +202,46 @@ export default function SplitPane({
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId)
     }
+    const rawVelocity = velocityRef.current.getVelocity()
+    const signedVelocity = sizeSide === 'secondary' ? -rawVelocity : rawVelocity
     dragRef.current = null
     setDragging(false)
+
+    // Spring the rubber-banded handle indicator back to neutral.
+    if (overshootRef.current !== 0) {
+      overshootSpringRef.current = animateSpring(
+        overshootRef.current,
+        0,
+        (value) => setHandleOvershoot(value),
+        { damping: 0.85, response: 0.24, epsilon: 0.15 },
+        () => {
+          overshootSpringRef.current = null
+          setHandleOvershoot(0)
+        },
+      )
+      return
+    }
+
+    // Subtle velocity handoff on deliberate quick flicks, tightly bounded for precision.
+    if (Math.abs(signedVelocity) > 260) {
+      const projectedDelta = clamp(project(signedVelocity, 0.96), -120, 120)
+      const target = clamp(currentSize + projectedDelta, min, max)
+      if (Math.abs(target - currentSize) >= 4) {
+        sizeSpringRef.current = animateSpring(
+          currentSize,
+          target,
+          (value) => commitSize(value),
+          { damping: 1.0, response: 0.26, velocity: signedVelocity },
+          () => {
+            sizeSpringRef.current = null
+          },
+        )
+      }
+    }
   }
 
   function handleDoubleClick() {
-    if (controlledSize === undefined) resetLocal()
-    onSizeChange?.(clamp(defaultSize, min, max))
+    springToSize(defaultSize)
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
@@ -146,29 +250,33 @@ export default function SplitPane({
     if (isHorizontal) {
       if (e.key === 'ArrowLeft') {
         e.preventDefault()
+        cancelSprings()
         commitSize(currentSize - deltaSize * sign)
       } else if (e.key === 'ArrowRight') {
         e.preventDefault()
+        cancelSprings()
         commitSize(currentSize + deltaSize * sign)
       }
     } else {
       if (e.key === 'ArrowUp') {
         e.preventDefault()
+        cancelSprings()
         commitSize(currentSize - deltaSize * sign)
       } else if (e.key === 'ArrowDown') {
         e.preventDefault()
+        cancelSprings()
         commitSize(currentSize + deltaSize * sign)
       }
     }
     if (e.key === 'Home') {
       e.preventDefault()
-      commitSize(min)
+      springToSize(min)
     } else if (e.key === 'End') {
       e.preventDefault()
-      commitSize(max)
+      springToSize(max)
     } else if (e.key === 'Enter') {
       e.preventDefault()
-      handleDoubleClick()
+      springToSize(defaultSize)
     }
   }
 
@@ -222,7 +330,7 @@ export default function SplitPane({
           onDoubleClick={handleDoubleClick}
           onKeyDown={handleKeyDown}
         >
-          <span className="splitHandleLine" />
+          <span className="splitHandleLine" ref={handleLineRef} />
         </div>
       )}
 

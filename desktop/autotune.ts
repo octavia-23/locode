@@ -498,6 +498,19 @@ export async function autotuneModelConfig(input: AutotuneInput): Promise<Autotun
   const hasExtraNoRepack = hasFlag(engine.extraArgs, ['--no-repack', '-nr', '--repack'])
   const hasExtraCacheRam = hasFlag(engine.extraArgs, ['--cache-ram', '-cram'])
   const hasExtraFit = hasFlag(engine.extraArgs, ['--fit', '-fit'])
+  const hasExtraSpecType = hasFlag(engine.extraArgs, ['--spec-type'])
+  const hasExtraSpecDraftMax = hasFlag(engine.extraArgs, ['--spec-draft-n-max'])
+  const hasExplicitCpuMoe = engine.cpuMoeLayers !== undefined || hasExtraCpuMoe
+  const specType =
+    engine.specType === 'draft-mtp' && caps?.draftMtp === true
+      ? 'draft-mtp'
+      : engine.specType === 'ngram-mod' && caps?.specType === true
+        ? 'ngram-mod'
+        : engine.specType === 'ngram-simple' && caps?.specType === true
+          ? 'ngram-simple'
+          : undefined
+  const specDraftMax =
+    specType === 'draft-mtp' ? (engine.specDraftMax ?? 1) : undefined
   const hasStreamedTable = basePlan.estimate.streamedTableMb > 0
   const maxCandidates = Math.max(1, input.maxCandidates ?? 8)
   const layersTotal =
@@ -551,9 +564,9 @@ export async function autotuneModelConfig(input: AutotuneInput): Promise<Autotun
       strategy: basePlan.strategy,
     })
     if (
+      !hasExplicitCpuMoe &&
       basePlan.estimate.isMoe &&
       caps?.nCpuMoe === true &&
-      !hasExtraCpuMoe &&
       basePlan.estimate.recommendedCpuMoeLayers > 0
     ) {
       const baseCpuMoe = basePlan.estimate.recommendedCpuMoeLayers
@@ -576,7 +589,7 @@ export async function autotuneModelConfig(input: AutotuneInput): Promise<Autotun
         })
       }
     }
-    const partial = basePlan.estimate.recommendedGpuLayers
+    const partial = hasExplicitCpuMoe ? 0 : basePlan.estimate.recommendedGpuLayers
     if (partial > 0 && partial < layersTotal) {
       offloadChoices.push({ nGpuLayers: partial, cpuMoeLayers: 0, strategy: 'partial-gpu' })
       const half = Math.max(1, Math.floor(partial / 2))
@@ -589,7 +602,7 @@ export async function autotuneModelConfig(input: AutotuneInput): Promise<Autotun
   if (
     !isCpu &&
     !hasExplicitLayers &&
-    !hasExtraCpuMoe &&
+    !hasExplicitCpuMoe &&
     caps?.nCpuMoe &&
     basePlan.estimate.isMoe &&
     !basePlan.cpuMoeLayers
@@ -684,6 +697,8 @@ export async function autotuneModelConfig(input: AutotuneInput): Promise<Autotun
             noRepack,
             cacheRam,
             fitOff,
+            specType,
+            specDraftMax,
           },
           {
             hasExtraBatch,
@@ -696,6 +711,8 @@ export async function autotuneModelConfig(input: AutotuneInput): Promise<Autotun
             hasExtraNoRepack,
             hasExtraCacheRam,
             hasExtraFit,
+            hasExtraSpecType,
+            hasExtraSpecDraftMax,
           },
           caps,
         )
@@ -716,6 +733,8 @@ export async function autotuneModelConfig(input: AutotuneInput): Promise<Autotun
           noRepack,
           cacheRam,
           fitOff,
+          specType,
+          specDraftMax,
           strategy: offload.strategy,
           estimate,
           extraArgs,

@@ -430,3 +430,79 @@ test('WorkingConfig persists MoE hybrid fields (cpuMoeLayers, cacheReuse, strate
   assert.equal(loaded?.cacheReuse, 256)
   assert.equal(loaded?.strategy, 'moe-hybrid')
 })
+
+test('buildRecoveryLadder defers degraded LKG behind fresh MoE estimate and promotes healthy LKG', () => {
+  const baseInput = {
+    backends: ['CUDA0', 'cpu'],
+    detectedDevice: 'CUDA0',
+    detectedDevices: [{ id: 'CUDA0', name: 'GeForce RTX 4050', totalMb: 6144, freeMb: 5800 }],
+    detectedTotalVram: 6144,
+    detectedFreeVram: 5800,
+    totalRamMb: 16384,
+    availableRamMb: 12000,
+    logicalCores: 12,
+    modelSizeBytes: 17.3 * 1024 * 1024 * 1024,
+    arch: MOE_30B_A3B_ARCH,
+    targetContext: 16384,
+    capabilities: FULL_CAPS,
+    engine: normalizeEngineConfig({ optimizationMode: 'balanced' }),
+  }
+
+  // Degraded legacy LKG (all 48 MoE layers forced onto CPU, no explicit `degraded` flag).
+  const degradedLadder = buildRecoveryLadder({
+    ...baseInput,
+    lastKnownGood: {
+      modelPath: 'moe.gguf',
+      modelSize: 100,
+      modelMtimeMs: 1,
+      engineKey: '{}',
+      hardwareFingerprint: 'fp',
+      backend: 'CUDA0',
+      nGpuLayers: 48,
+      cpuMoeLayers: 48,
+      context: 16384,
+      cacheTypeK: 'q4_0',
+      cacheTypeV: 'q4_0',
+      strategy: 'moe-hybrid',
+      autoKv: true,
+      verifiedAt: Date.now(),
+    },
+  })
+  assert.notEqual(
+    degradedLadder[0].source,
+    'last-good',
+    'Degraded all-CPU LKG must NOT be promoted ahead of fresh estimate',
+  )
+  assert.ok(
+    degradedLadder[0].cpuMoeLayers !== undefined && degradedLadder[0].cpuMoeLayers < 48,
+    'Fresh primary MoE attempt must place expert layers on GPU when VRAM is available',
+  )
+  assert.ok(
+    degradedLadder.some((step) => step.source === 'last-good' && step.cpuMoeLayers === 48),
+    'Degraded LKG must remain in the ladder as a fallback safety net',
+  )
+
+  // Non-degraded LKG must still fast-boot at slot 0.
+  const healthyLadder = buildRecoveryLadder({
+    ...baseInput,
+    lastKnownGood: {
+      modelPath: 'moe.gguf',
+      modelSize: 100,
+      modelMtimeMs: 1,
+      engineKey: '{}',
+      hardwareFingerprint: 'fp',
+      backend: 'CUDA0',
+      nGpuLayers: 48,
+      cpuMoeLayers: 38,
+      context: 16384,
+      cacheTypeK: 'q8_0',
+      cacheTypeV: 'q8_0',
+      strategy: 'moe-hybrid',
+      autoKv: false,
+      degraded: false,
+      verifiedAt: Date.now(),
+    },
+  })
+  assert.equal(healthyLadder[0].source, 'last-good')
+  assert.equal(healthyLadder[0].cpuMoeLayers, 38)
+})

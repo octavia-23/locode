@@ -309,6 +309,12 @@ let active:
       threads?: number
       flashAttn?: boolean
       cacheReuse?: number
+      lazyMode?: 'on' | 'off'
+      loadMode?: 'mmap' | 'auto'
+      noRepack?: boolean
+      cacheRam?: number
+      fitOff?: boolean
+      serverPath?: string
       strategy?: OffloadStrategy
       optimizationMode?: OptimizationMode
       memoryEstimate?: MemoryEstimate
@@ -832,46 +838,74 @@ export function buildRecoveryLadder(input: BuildRecoveryLadderInput): RecoveryAt
     attempts.push(full)
   }
 
-  // 1. Promote last-known-good config when it still honors the user's backend/context choice.
-  if (input.lastKnownGood) {
+  // 1. Promote non-degraded last-known-good config first for fast boot.
+  // Degraded fallbacks (all-CPU MoE spill, partial GPU, context reduction, CPU fallback,
+  // or auto-downgraded q4_0 KV) are kept as a proven safety net AFTER fresh primary/moe-hybrid
+  // estimates so transient VRAM pressure never permanently locks degraded performance.
+  const isLkgDegraded = (lkg: NonNullable<typeof input.lastKnownGood>): boolean => {
+    if (lkg.degraded === true) return true
+    if (lkg.degraded === false) return false
+    if (lkg.strategy === 'cpu-only' || lkg.strategy === 'partial-gpu') return true
+    if (
+      lkg.strategy === 'moe-hybrid' &&
+      typeof lkg.cpuMoeLayers === 'number' &&
+      layersTotal > 0 &&
+      lkg.cpuMoeLayers >= layersTotal
+    ) {
+      return true
+    }
+    if (
+      lkg.autoKv &&
+      (lkg.cacheTypeK === 'q4_0' || lkg.cacheTypeV === 'q4_0') &&
+      !hasExplicitKv &&
+      !preset.preferQuantizedKv
+    ) {
+      return true
+    }
+    if (input.requestedContext === undefined && lkg.context < input.targetContext) return true
+    return false
+  }
+  const pushLkg = () => {
+    if (!input.lastKnownGood) return
     const lkg = input.lastKnownGood
     const backendAllowed = input.backends.includes(lkg.backend)
     const contextAllowed =
       input.requestedContext === undefined || lkg.context === input.requestedContext
     const layersAllowed = !hasExplicitLayers || lkg.nGpuLayers === engine.nGpuLayers
-    if (backendAllowed && contextAllowed && layersAllowed) {
-      const fa = resolveFlashAttnCompatibility({
-        backend: lkg.backend,
-        cacheTypeK: lkg.cacheTypeK,
-        cacheTypeV: lkg.cacheTypeV,
-        requested: lkg.flashAttnMode ?? (lkg.flashAttn === false ? 'off' : requestedFa),
-        arch: input.arch?.architecture,
-      })
-      pushAttempt({
-        backend: lkg.backend,
-        nGpuLayers: lkg.backend === 'cpu' ? 0 : lkg.nGpuLayers,
-        cpuMoeLayers: lkg.cpuMoeLayers,
-        contextSize: lkg.context,
-        cacheTypeK: lkg.cacheTypeK,
-        cacheTypeV: lkg.cacheTypeV,
-        batchSize: lkg.batchSize ?? baseBatch,
-        ubatchSize: Math.min(lkg.batchSize ?? baseBatch, lkg.ubatchSize ?? baseUbatch),
-        threads: lkg.threads ?? threads,
-        flashAttn: fa.enabled,
-        cacheReuse: lkg.cacheReuse ?? cacheReuse,
-        lazyMode: lkg.lazyMode,
-        loadMode: lkg.loadMode,
-        noRepack: lkg.noRepack,
-        cacheRam: lkg.cacheRam,
-        fitOff: lkg.fitOff,
-        serverPath: lkg.serverPath,
-        strategy: lkg.strategy,
-        autoKv: Boolean(lkg.autoKv),
-        label: `Last working (${lkg.backend}, ${Math.round(lkg.context / 1024)}K, ${lkg.cacheTypeK || 'f16'})`,
-        source: 'last-good',
-      })
-    }
+    if (!backendAllowed || !contextAllowed || !layersAllowed) return
+    const fa = resolveFlashAttnCompatibility({
+      backend: lkg.backend,
+      cacheTypeK: lkg.cacheTypeK,
+      cacheTypeV: lkg.cacheTypeV,
+      requested: lkg.flashAttnMode ?? (lkg.flashAttn === false ? 'off' : requestedFa),
+      arch: input.arch?.architecture,
+    })
+    pushAttempt({
+      backend: lkg.backend,
+      nGpuLayers: lkg.backend === 'cpu' ? 0 : lkg.nGpuLayers,
+      cpuMoeLayers: lkg.cpuMoeLayers,
+      contextSize: lkg.context,
+      cacheTypeK: lkg.cacheTypeK,
+      cacheTypeV: lkg.cacheTypeV,
+      batchSize: lkg.batchSize ?? baseBatch,
+      ubatchSize: Math.min(lkg.batchSize ?? baseBatch, lkg.ubatchSize ?? baseUbatch),
+      threads: lkg.threads ?? threads,
+      flashAttn: fa.enabled,
+      cacheReuse: lkg.cacheReuse ?? cacheReuse,
+      lazyMode: lkg.lazyMode,
+      loadMode: lkg.loadMode,
+      noRepack: lkg.noRepack,
+      cacheRam: lkg.cacheRam,
+      fitOff: lkg.fitOff,
+      serverPath: lkg.serverPath,
+      strategy: lkg.strategy,
+      autoKv: Boolean(lkg.autoKv),
+      label: `Last working (${lkg.backend}, ${Math.round(lkg.context / 1024)}K, ${lkg.cacheTypeK || 'f16'})`,
+      source: 'last-good',
+    })
   }
+  const lkgDeferred = Boolean(input.lastKnownGood && isLkgDegraded(input.lastKnownGood))
+  if (!lkgDeferred) pushLkg()
 
   for (const backend of input.backends) {
     const cpu = backend === 'cpu'
@@ -1209,6 +1243,8 @@ export function buildRecoveryLadder(input: BuildRecoveryLadderInput): RecoveryAt
       }
     }
   }
+
+  if (lkgDeferred) pushLkg()
 
   return attempts
 }
@@ -1816,6 +1852,24 @@ export async function activate(
           : `${kvK || 'f16'}/${kvV || 'f16'}`
       const actualCtx = runtime.getConfig().contextSize
 
+      const hasExplicitKvOverride = Boolean(engine.cacheTypeK || engine.cacheTypeV || hasExtraKvFlag)
+      const totalModelBlocks = modelInfo.arch?.blockCount ?? 0
+      const stepWasDegraded =
+        step.source === 'kv-fallback' ||
+        step.source === 'partial-offload' ||
+        step.source === 'context-fallback' ||
+        step.source === 'cpu-fallback' ||
+        (step.strategy === 'moe-hybrid' &&
+          typeof step.cpuMoeLayers === 'number' &&
+          totalModelBlocks > 0 &&
+          step.cpuMoeLayers >= totalModelBlocks) ||
+        (step.autoKv &&
+          (step.cacheTypeK === 'q4_0' || step.cacheTypeV === 'q4_0') &&
+          !hasExplicitKvOverride &&
+          !resolveOptimizationPreset(engine.optimizationMode).preferQuantizedKv) ||
+        (requestedContext === undefined && actualCtx < targetContext) ||
+        (step.source === 'last-good' && Boolean(lastKnownGood?.degraded))
+
       await saveWorkingConfig(getDataDir(), {
         modelPath: path,
         modelSize: modelStat.size,
@@ -1843,6 +1897,7 @@ export async function activate(
         strategy: step.strategy,
         optimizationMode: engine.optimizationMode ?? 'balanced',
         autoKv: step.autoKv,
+        degraded: stepWasDegraded,
         verifiedAt: Date.now(),
         lastLoadMs: loadMs,
       }).catch(() => {})

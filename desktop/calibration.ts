@@ -55,6 +55,7 @@ export type WorkingConfig = {
   strategy?: 'full-gpu' | 'moe-hybrid' | 'partial-gpu' | 'cpu-only'
   optimizationMode?: OptimizationMode
   autoKv?: boolean
+  degraded?: boolean
   verifiedAt: number
   lastLoadMs?: number
   lastError?: string

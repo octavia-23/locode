@@ -196,7 +196,7 @@ test('Milestone 4 - Provider Switching: switching provider does not carry over f
       cwd: process.cwd(),
       autoApprove: true,
       provider: 'openai',
-      model: 'gpt-4o',
+      model: 'gpt-6.1-sol',
       apiKey: dummyOpenAiKey,
       apiBase: 'https://api.openai.com/v1',
       numCtx: 128000

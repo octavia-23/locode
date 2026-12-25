@@ -6,7 +6,7 @@ import { AgentContext } from '../src/types.js';
 const mockCtx: AgentContext = {
   cwd: process.cwd(),
   autoApprove: true,
-  model: 'qwen2.5-coder:7b',
+  model: 'qwen3.6:35b-a3b',
   ollamaHost: 'http://127.0.0.1:11434'
 };
 

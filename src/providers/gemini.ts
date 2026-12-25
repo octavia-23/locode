@@ -31,7 +31,7 @@ const GEMINI_FALLBACK_CANDIDATES: Record<string, string[]> = {
 
 function normalizeGeminiModel(model: string): string {
   const clean = model.replace(/^models\//, '');
-  if (clean === 'gemini-2.0-flash' || clean === 'gemini-1.5-flash' || clean === 'gemini-flash') {
+  if (clean === 'gemini-flash') {
     return 'gemini-3.6-flash';
   }
   return clean;
@@ -102,12 +102,9 @@ export class GeminiProvider implements ILLMProvider {
   async getAvailableModels(): Promise<string[]> {
     const fallbackModels = Array.from(new Set([
       this.model,
+      'gemini-3.8-flash',
       'gemini-3.6-flash',
-      'gemini-2.5-pro',
-      'gemini-2.5-flash',
-      'gemini-2.0-flash',
-      'gemini-1.5-pro',
-      'gemini-1.5-flash'
+      'gemini-3.5-flash'
     ]));
     if (!this.apiKey) return fallbackModels;
     try {

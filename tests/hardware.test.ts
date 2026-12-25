@@ -4,7 +4,7 @@ import { HardwareDetector, HardwareProfile } from '../src/hardware/detector.js';
 import { resolveProfileForHardware } from '../src/runtime/profiles.js';
 
 test('HardwareDetector - getProfile returns valid hardware profile with truthful distinction', async () => {
-  const profile = await HardwareDetector.getProfile('qwen2.5-coder:7b', 8192);
+  const profile = await HardwareDetector.getProfile('qwen3.5:9b', 8192);
 
   assert.ok(profile, 'Should return a hardware profile');
   assert.ok(['nvidia', 'apple-silicon', 'cpu'].includes(profile.type), 'Should identify compute device type');
@@ -17,7 +17,7 @@ test('HardwareDetector - getProfile returns valid hardware profile with truthful
   assert.equal(typeof profile.measuredGpuOffloadVerified, 'boolean');
   assert.equal(typeof profile.isKvCacheRuntimeEnforced, 'boolean');
   assert.ok(['f16', 'q8_0', 'q4_0'].includes(profile.recommendedKvCache));
-  assert.equal(profile.selectedModel, 'qwen2.5-coder:7b');
+  assert.equal(profile.selectedModel, 'qwen3.5:9b');
   assert.equal(profile.selectedCtx, 8192);
 });
 

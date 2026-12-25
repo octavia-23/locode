@@ -66,7 +66,7 @@ class MockRecoveryProvider implements ILLMProvider {
 // ============================================================================
 
 test('Phase 0 - Preflight Spending Control: blocks expensive turns before request dispatch', () => {
-  // With known pricing for claude-3-5-sonnet: $3.00/M in, $15.00/M out
+  // With known pricing for claude-sonnet-5.5: $3.00/M in, $15.00/M out
   const estPromptTokens = 100_000;
   const projectedOutputTokens = 8_192;
   const currentTurnCost = 0.50; // already spent $0.50
@@ -78,7 +78,7 @@ test('Phase 0 - Preflight Spending Control: blocks expensive turns before reques
     estPromptTokens,
     projectedOutputTokens,
     currentTurnCost,
-    'claude-3-5-sonnet',
+    'claude-sonnet-5.5',
     'anthropic',
     maxCostPerTurn
   );
@@ -94,7 +94,7 @@ test('Phase 0 - Preflight Spending Control: allows turns within configured limit
     1000,
     1000,
     0.0,
-    'claude-3-5-sonnet',
+    'claude-sonnet-5.5',
     'anthropic',
     1.00
   );
@@ -564,7 +564,7 @@ test('Phase 4 - End-to-end crash recovery restores objectives and profile into a
 // ============================================================================
 
 test('Phase 5 - Cost Enforcement: reduces output allowance when turn budget is tight', () => {
-  // Model claude-3-5-sonnet: $3.00/M prompt, $15.00/M completion
+  // Model claude-sonnet-5.5: $3.00/M prompt, $15.00/M completion
   // Prompt: 20,000 tokens (buffered to 23,000) = $0.069 prompt cost
   // Requested output: 4,096 tokens = $0.06144
   // Total projected: $0.13044
@@ -573,7 +573,7 @@ test('Phase 5 - Cost Enforcement: reduces output allowance when turn budget is t
     20_000,
     4_096,
     0.0,
-    'claude-3-5-sonnet',
+    'claude-sonnet-5.5',
     'anthropic',
     0.10
   );
@@ -586,14 +586,14 @@ test('Phase 5 - Cost Enforcement: reduces output allowance when turn budget is t
 });
 
 test('Phase 5 - Cost Enforcement: marks output reduction impossible when prompt cost alone exceeds budget', () => {
-  // Model claude-3-5-sonnet: $3.00/M prompt
+  // Model claude-sonnet-5.5: $3.00/M prompt
   // Prompt: 100,000 tokens (buffered to 115,000) = $0.345 prompt cost
   // Turn budget: $0.20
   const estimate = estimatePreflightCost(
     100_000,
     4_096,
     0.0,
-    'claude-3-5-sonnet',
+    'claude-sonnet-5.5',
     'anthropic',
     0.20
   );
@@ -608,7 +608,7 @@ test('Phase 5 - Cost Enforcement: reconciles estimated cost against actual repor
     10_000,
     2_000,
     0.10,
-    'claude-3-5-sonnet',
+    'claude-sonnet-5.5',
     'anthropic',
     1.00
   );
@@ -624,7 +624,7 @@ test('Phase 5 - Cost Enforcement: reconciles estimated cost against actual repor
     preflight,
     reportedUsage,
     0.10,
-    'claude-3-5-sonnet',
+    'claude-sonnet-5.5',
     'anthropic'
   );
 
@@ -686,7 +686,7 @@ test('Phase 5 - Cloud Privacy: unredactable sensitive files fail closed under cl
     const context: AgentContext = {
       cwd: tmpDir,
       autoApprove: true, // Even with autoApprove=true!
-      model: 'claude-3-5-sonnet',
+      model: 'claude-sonnet-5.5',
       provider: 'anthropic'
     };
 

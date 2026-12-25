@@ -10,7 +10,7 @@ export class OllamaProvider implements ILLMProvider {
   private client: Ollama;
 
   constructor(
-    model: string = 'qwen2.5-coder:7b',
+    model: string = 'qwen3.6:35b-a3b',
     host?: string,
     numCtx: number = 8192
   ) {

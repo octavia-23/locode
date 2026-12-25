@@ -62,7 +62,7 @@ test('OpenAICompatibleProvider - injects OpenRouter headers and handles streamin
 
   try {
     const provider = new OpenAICompatibleProvider(
-      'deepseek/deepseek-r1',
+      'deepseek/deepseek-v4.1-flash',
       `http://127.0.0.1:${port}/openrouter.ai/api/v1`,
       'sk-or-test'
     );

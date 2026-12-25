@@ -40,7 +40,7 @@ test('GeminiProvider - formats system instructions, contents, and tools correctl
   const port = (server.address() as any).port;
 
   try {
-    const provider = new GeminiProvider('gemini-2.0-flash', 'test-key', `http://127.0.0.1:${port}`);
+    const provider = new GeminiProvider('gemini-3.8-flash', 'test-key', `http://127.0.0.1:${port}`);
 
     const messages: ChatMessage[] = [
       { role: 'system', content: 'You are an autonomous AI software engineer.' },
@@ -114,7 +114,7 @@ test('GeminiProvider - handles SSE streaming response and token dispatch', async
   const port = (server.address() as any).port;
 
   try {
-    const provider = new GeminiProvider('gemini-1.5-pro', 'test-key', `http://127.0.0.1:${port}`);
+    const provider = new GeminiProvider('gemini-3.6-flash', 'test-key', `http://127.0.0.1:${port}`);
     const streamedTokens: string[] = [];
 
     const response = await provider.chat(
@@ -138,7 +138,7 @@ test('GeminiProvider - fails fast when API key is missing', async () => {
   delete process.env.GOOGLE_API_KEY;
 
   try {
-    const provider = new GeminiProvider('gemini-2.0-flash', '', 'http://127.0.0.1:9999');
+    const provider = new GeminiProvider('gemini-3.8-flash', '', 'http://127.0.0.1:9999');
     await assert.rejects(
       async () => {
         await provider.chat([{ role: 'user', content: 'hello' }], []);

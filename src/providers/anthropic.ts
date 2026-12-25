@@ -9,7 +9,7 @@ export class AnthropicProvider implements ILLMProvider {
   private numCtx: number;
 
   constructor(
-    model: string = 'claude-3-5-sonnet-20241022',
+    model: string = 'claude-sonnet-5.5',
     apiKey?: string,
     apiBase: string = 'https://api.anthropic.com',
     numCtx: number = 200000
@@ -45,7 +45,7 @@ export class AnthropicProvider implements ILLMProvider {
       supportsToolCalling: true,
       supportsStreaming: true,
       supportsStructuredOutput: true,
-      supportsThinking: this.model.includes('sonnet') || this.model.includes('opus') || this.model.includes('3-7'),
+      supportsThinking: this.model.includes('sonnet') || this.model.includes('opus'),
       supportsUsageReporting: true,
       maxContextTokens: this.numCtx,
       maxOutputTokens: 8192,
@@ -59,10 +59,7 @@ export class AnthropicProvider implements ILLMProvider {
 
   async getAvailableModels(): Promise<string[]> {
     return [
-      'claude-3-5-sonnet-20241022',
-      'claude-3-5-haiku-20241022',
-      'claude-3-7-sonnet-20250219',
-      'claude-3-opus-20240229'
+      'claude-sonnet-5.5'
     ];
   }
 

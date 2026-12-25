@@ -42,7 +42,7 @@ test('AnthropicProvider - formats system prompt, merges tool results into user t
   const port = (server.address() as any).port;
 
   try {
-    const provider = new AnthropicProvider('claude-3-5-sonnet-20241022', 'sk-ant-test', `http://127.0.0.1:${port}`);
+    const provider = new AnthropicProvider('claude-sonnet-5.5', 'sk-ant-test', `http://127.0.0.1:${port}`);
 
     const messages: ChatMessage[] = [
       { role: 'system', content: 'You are Claude Code developer agent.' },
@@ -170,7 +170,7 @@ test('AnthropicProvider - handles SSE streaming events with delta text and tool 
   const port = (server.address() as any).port;
 
   try {
-    const provider = new AnthropicProvider('claude-3-5-sonnet-20241022', 'sk-ant-test', `http://127.0.0.1:${port}`);
+    const provider = new AnthropicProvider('claude-sonnet-5.5', 'sk-ant-test', `http://127.0.0.1:${port}`);
     const streamedTokens: string[] = [];
 
     const response = await provider.chat(

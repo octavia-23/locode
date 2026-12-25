@@ -31,17 +31,17 @@ test('Provider Factory - resolveProvider auto-detects based on model name', () =
   delete process.env.NVAPI_KEY;
 
   try {
-    assert.equal(resolveProvider({ model: 'gemini-2.0-flash' }), 'gemini');
-    assert.equal(resolveProvider({ model: 'gemini-1.5-pro' }), 'gemini');
-    assert.equal(resolveProvider({ model: 'claude-3-5-sonnet-20241022' }), 'anthropic');
-    assert.equal(resolveProvider({ model: 'claude-3-haiku' }), 'anthropic');
-    assert.equal(resolveProvider({ model: 'nvidia/llama-3.1-nemotron-70b-instruct' }), 'nim');
-    assert.equal(resolveProvider({ model: 'nim/deepseek-r1' }), 'nim');
-    assert.equal(resolveProvider({ model: 'gpt-4o' }), 'openai');
-    assert.equal(resolveProvider({ model: 'o3-mini' }), 'openai');
-    assert.equal(resolveProvider({ model: 'anthropic/claude-3.5-sonnet' }), 'openrouter');
-    assert.equal(resolveProvider({ model: 'deepseek/deepseek-r1' }), 'openrouter');
-    assert.equal(resolveProvider({ model: 'qwen2.5-coder:7b' }), 'ollama');
+    assert.equal(resolveProvider({ model: 'gemini-3.8-flash' }), 'gemini');
+    assert.equal(resolveProvider({ model: 'gemini-3.6-flash' }), 'gemini');
+    assert.equal(resolveProvider({ model: 'claude-sonnet-4.6' }), 'anthropic');
+    assert.equal(resolveProvider({ model: 'claude-opus-4.6' }), 'anthropic');
+    assert.equal(resolveProvider({ model: 'nvidia/deepseek-v4.1-flash' }), 'nim');
+    assert.equal(resolveProvider({ model: 'nim/deepseek-v4.1-flash' }), 'nim');
+    assert.equal(resolveProvider({ model: 'gpt-6-luna' }), 'openai');
+    assert.equal(resolveProvider({ model: 'o4-mini' }), 'openai');
+    assert.equal(resolveProvider({ model: 'anthropic/claude-sonnet-5.5' }), 'openrouter');
+    assert.equal(resolveProvider({ model: 'deepseek/deepseek-v4.1-flash' }), 'openrouter');
+    assert.equal(resolveProvider({ model: 'qwen3.6:35b-a3b' }), 'ollama');
   } finally {
     Object.assign(process.env, origEnv);
   }
@@ -49,8 +49,8 @@ test('Provider Factory - resolveProvider auto-detects based on model name', () =
 
 test('Provider Factory - resolveProvider respects explicit provider override', () => {
   assert.equal(resolveProvider({ provider: 'gemini', model: 'custom-model' }), 'gemini');
-  assert.equal(resolveProvider({ provider: 'anthropic', model: 'gemini-2.0-flash' }), 'anthropic');
-  assert.equal(resolveProvider({ provider: 'llamacpp', model: 'gpt-4o' }), 'llamacpp');
+  assert.equal(resolveProvider({ provider: 'anthropic', model: 'gemini-3.8-flash' }), 'anthropic');
+  assert.equal(resolveProvider({ provider: 'llamacpp', model: 'gpt-6.1-sol' }), 'llamacpp');
 });
 
 test('Provider Factory - resolveProvider detects environment variables', () => {
@@ -104,13 +104,13 @@ test('Provider Factory - createLLMProvider instantiates appropriate provider cla
   const anthropic = createLLMProvider({
     cwd: process.cwd(),
     autoApprove: true,
-    model: 'claude-3-5-sonnet-20241022',
+    model: 'claude-sonnet-5.5',
     ollamaHost: 'http://127.0.0.1:11434',
     provider: 'anthropic',
     apiKey: 'dummy-key'
   });
   assert.ok(anthropic instanceof AnthropicProvider);
-  assert.equal(anthropic.getModel(), 'claude-3-5-sonnet-20241022');
+  assert.equal(anthropic.getModel(), 'claude-sonnet-5.5');
 
   const groq = createLLMProvider({
     cwd: process.cwd(),
@@ -125,7 +125,7 @@ test('Provider Factory - createLLMProvider instantiates appropriate provider cla
   const openrouter = createLLMProvider({
     cwd: process.cwd(),
     autoApprove: true,
-    model: 'anthropic/claude-3.5-sonnet',
+    model: 'anthropic/claude-sonnet-5.5',
     ollamaHost: 'http://127.0.0.1:11434',
     provider: 'openrouter',
     apiKey: 'dummy-key'
@@ -140,25 +140,25 @@ test('Provider Factory - createLLMProvider instantiates appropriate provider cla
     apiKey: 'nvapi-dummy-key'
   });
   assert.ok(nim instanceof OpenAICompatibleProvider);
-  assert.equal(nim.getModel(), 'meta/llama-3.3-70b-instruct');
+  assert.equal(nim.getModel(), 'deepseek/deepseek-v4.1-flash');
   assert.equal((nim as any).apiBase, 'https://integrate.api.nvidia.com/v1');
 
   const nvidiaLocal = createLLMProvider({
     cwd: process.cwd(),
     autoApprove: true,
-    model: 'deepseek-ai/deepseek-r1',
+    model: 'deepseek/deepseek-v4.1-flash',
     ollamaHost: 'http://127.0.0.1:11434',
     provider: 'nvidia',
     apiBase: 'http://localhost:8000/v1'
   });
   assert.ok(nvidiaLocal instanceof OpenAICompatibleProvider);
-  assert.equal(nvidiaLocal.getModel(), 'deepseek-ai/deepseek-r1');
+  assert.equal(nvidiaLocal.getModel(), 'deepseek/deepseek-v4.1-flash');
   assert.equal((nvidiaLocal as any).apiBase, 'http://localhost:8000/v1');
 
   const ollama = createLLMProvider({
     cwd: process.cwd(),
     autoApprove: true,
-    model: 'qwen2.5-coder:7b',
+    model: 'qwen3.6:35b-a3b',
     ollamaHost: 'http://127.0.0.1:11434',
     provider: 'ollama'
   });
@@ -263,12 +263,12 @@ test('Provider Factory - getDefaultModelForProvider & getDefaultContextForProvid
   assert.ok(SUPPORTED_PROVIDERS.length >= 8);
 
   assert.equal(getDefaultModelForProvider('gemini'), 'gemini-3.6-flash');
-  assert.equal(getDefaultModelForProvider('anthropic'), 'claude-3-5-sonnet-20241022');
-  assert.equal(getDefaultModelForProvider('openai'), 'gpt-4o');
-  assert.equal(getDefaultModelForProvider('openrouter'), 'anthropic/claude-3.5-sonnet');
+  assert.equal(getDefaultModelForProvider('anthropic'), 'claude-sonnet-5.5');
+  assert.equal(getDefaultModelForProvider('openai'), 'gpt-6.1-sol');
+  assert.equal(getDefaultModelForProvider('openrouter'), 'anthropic/claude-sonnet-5.5');
   assert.equal(getDefaultModelForProvider('groq'), 'qwen/qwen3.8-27b');
-  assert.equal(getDefaultModelForProvider('nim'), 'meta/llama-3.3-70b-instruct');
-  assert.equal(getDefaultModelForProvider('ollama'), 'qwen2.5-coder:7b');
+  assert.equal(getDefaultModelForProvider('nim'), 'deepseek/deepseek-v4.1-flash');
+  assert.equal(getDefaultModelForProvider('ollama'), 'qwen3.6:35b-a3b');
 
   assert.equal(getDefaultContextForProvider('gemini'), 1048576);
   assert.equal(getDefaultContextForProvider('anthropic'), 200000);
@@ -292,14 +292,14 @@ test('Provider Factory - getAvailableModels provides rich model options even wit
   const anthropic = createLLMProvider({
     cwd: process.cwd(),
     autoApprove: true,
-    model: 'claude-3-5-sonnet-20241022',
+    model: 'claude-sonnet-5.5',
     ollamaHost: 'http://127.0.0.1:11434',
     provider: 'anthropic',
     apiKey: ''
   });
   const anthropicModels = await anthropic.getAvailableModels();
-  assert.ok(anthropicModels.length >= 3);
-  assert.ok(anthropicModels.includes('claude-3-5-sonnet-20241022'));
+  assert.ok(anthropicModels.length >= 1);
+  assert.ok(anthropicModels.includes('claude-sonnet-5.5'));
 
   const groq = createLLMProvider({
     cwd: process.cwd(),
@@ -310,6 +310,6 @@ test('Provider Factory - getAvailableModels provides rich model options even wit
     apiKey: ''
   });
   const groqModels = await groq.getAvailableModels();
-  assert.ok(groqModels.length > 1);
+  assert.ok(groqModels.length >= 1);
   assert.ok(groqModels.includes('qwen/qwen3.8-27b'));
 });

@@ -462,7 +462,7 @@ test('Cloud providers honor explicit thinking off/on/budget settings', async t =
     });
   });
 
-  const anthropic = new AnthropicProvider('claude-sonnet-4', 'key', 'https://api.anthropic.com');
+  const anthropic = new AnthropicProvider('claude-sonnet-5.5', 'key', 'https://api.anthropic.com');
   await anthropic.chat([{ role: 'user', content: 'hi' }], [], undefined, {
     thinking: { type: 'disabled', budget_tokens: 0, effort: 'none' }
   });
@@ -475,7 +475,7 @@ test('Cloud providers honor explicit thinking off/on/budget settings', async t =
   assert.deepEqual(captured[1].body.thinking, { type: 'enabled', budget_tokens: 4096 });
   assert.ok(captured[1].body.max_tokens > 4096, 'Anthropic max_tokens must exceed thinking budget_tokens');
 
-  const gemini = new GeminiProvider('gemini-2.5-flash', 'key', 'https://generativelanguage.googleapis.com');
+  const gemini = new GeminiProvider('gemini-3.8-flash', 'key', 'https://generativelanguage.googleapis.com');
   await gemini.chat([{ role: 'user', content: 'hi' }], [], undefined, {
     thinking: { type: 'disabled', budget_tokens: 0, effort: 'none' }
   });

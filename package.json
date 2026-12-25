@@ -1,7 +1,7 @@
 {
   "name": "locode",
   "version": "0.5.0",
-  "description": "Local-first AI developer CLI powered by local LLMs (Qwen 2.5 Coder, Ollama) and Node.js",
+  "description": "Local-first AI coding assistant powered by local GGUF models (llama.cpp), Ollama, and optional cloud providers",
   "type": "module",
   "main": "./dist/index.js",
   "bin": {

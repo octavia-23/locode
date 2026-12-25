@@ -49,7 +49,7 @@ test('Code Search - safely skips binary files and respects gitignore', async () 
     const ctx: AgentContext = {
       cwd: tmpDir,
       autoApprove: true,
-      model: 'qwen2.5-coder:7b',
+      model: 'qwen3.6:35b-a3b',
       ollamaHost: 'http://127.0.0.1:11434'
     };
 
@@ -104,7 +104,7 @@ test('Code Search - single-file path search (matching lines, regex, literal fall
     const ctx: AgentContext = {
       cwd: tmpDir,
       autoApprove: true,
-      model: 'qwen2.5-coder:7b',
+      model: 'qwen3.6:35b-a3b',
       ollamaHost: 'http://127.0.0.1:11434'
     };
 
@@ -159,7 +159,7 @@ test('Code Search - single-file binary skip, gitignore bypass, glob filter, and 
     const ctx: AgentContext = {
       cwd: tmpDir,
       autoApprove: true,
-      model: 'qwen2.5-coder:7b',
+      model: 'qwen3.6:35b-a3b',
       ollamaHost: 'http://127.0.0.1:11434'
     };
 

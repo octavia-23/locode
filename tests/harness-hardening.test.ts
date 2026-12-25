@@ -158,7 +158,7 @@ test('Harness Hardening - Terminal non-zero exit codes do not trip the tool fail
     cwd: tmpDir,
     autoApprove: true,
     provider: 'ollama', // Use local mode where limit is 5
-    model: 'qwen2.5-coder:7b'
+    model: 'qwen3.6:35b-a3b'
   }, renderer, mockProvider);
 
   await loop.run('Investigate 6 failing test commands');

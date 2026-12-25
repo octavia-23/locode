@@ -192,14 +192,14 @@ test('createLLMProvider - preserves Ollama provider compatibility', () => {
   const context: AgentContext = {
     cwd: process.cwd(),
     autoApprove: true,
-    model: 'qwen2.5-coder:7b',
+    model: 'qwen3.6:35b-a3b',
     ollamaHost: 'http://127.0.0.1:11434',
     provider: 'ollama',
     numCtx: 8192
   };
 
   const provider = createLLMProvider(context);
-  assert.equal(provider.getModel(), 'qwen2.5-coder:7b');
+  assert.equal(provider.getModel(), 'qwen3.6:35b-a3b');
   assert.equal(provider.getNumCtx?.(), 8192);
 });
 

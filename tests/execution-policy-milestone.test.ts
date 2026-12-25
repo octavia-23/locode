@@ -170,7 +170,7 @@ test('Execution Policy - Profile changes update effective permission policy', ()
   const agent = new AgentLoop({
     cwd: process.cwd(),
     autoApprove: true,
-    model: 'qwen2.5-coder:7b',
+    model: 'qwen3.6:35b-a3b',
     ollamaHost: 'http://localhost:11434'
   });
 
@@ -256,14 +256,14 @@ test('Execution Policy - Nested tool-call arguments are sanitized before cloud t
 // ============================================================================
 test('Execution Policy - Cost thresholds enforced when pricing is known and reported as unknown otherwise', () => {
   // 1. Known model pricing
-  const gpt4Pricing = getModelPricing('gpt-4o');
+  const gpt4Pricing = getModelPricing('gpt-6.1-sol');
   assert.ok(gpt4Pricing !== null);
   assert.equal(gpt4Pricing!.inputPerMillion, 2.50);
   assert.equal(gpt4Pricing!.outputPerMillion, 10.00);
 
   const knownEstimate = estimateUsageCost(
     { promptTokens: 10000, completionTokens: 2000 },
-    'gpt-4o'
+    'gpt-6.1-sol'
   );
   assert.equal(knownEstimate.isKnown, true);
   // (10000 * 2.5 / 1e6) + (2000 * 10 / 1e6) = 0.025 + 0.020 = 0.045
@@ -272,7 +272,7 @@ test('Execution Policy - Cost thresholds enforced when pricing is known and repo
   // 2. Local free models
   const ollamaEstimate = estimateUsageCost(
     { promptTokens: 50000, completionTokens: 10000 },
-    'qwen2.5-coder:7b',
+    'qwen3.6:35b-a3b',
     'ollama'
   );
   assert.equal(ollamaEstimate.isKnown, true);

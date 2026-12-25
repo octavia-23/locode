@@ -15,14 +15,6 @@ export interface CostEstimate {
  * Sourced directly from official vendor pricing documentation.
  */
 export const TRUSTWORTHY_MODEL_PRICING: Record<string, ModelPricing> = {
-  // OpenAI
-  'gpt-4o': { inputPerMillion: 2.50, outputPerMillion: 10.00 },
-  'gpt-4o-mini': { inputPerMillion: 0.15, outputPerMillion: 0.60 },
-  'gpt-4-turbo': { inputPerMillion: 10.00, outputPerMillion: 30.00 },
-  'o1': { inputPerMillion: 15.00, outputPerMillion: 60.00 },
-  'o1-mini': { inputPerMillion: 3.00, outputPerMillion: 12.00 },
-  'o3-mini': { inputPerMillion: 1.10, outputPerMillion: 4.40 },
-
   // APINex / Frontier Models
   'free/deepseek-v4.1-flash': { inputPerMillion: 0.0, outputPerMillion: 0.0 },
   'free/gemini-3.8-flash': { inputPerMillion: 0.0, outputPerMillion: 0.0 },
@@ -35,28 +27,10 @@ export const TRUSTWORTHY_MODEL_PRICING: Record<string, ModelPricing> = {
   'kimi-k2.8': { inputPerMillion: 0.80, outputPerMillion: 0.80 },
   'jev-1.13': { inputPerMillion: 1.00, outputPerMillion: 1.00 },
 
-  // Anthropic
-  'claude-3-5-sonnet': { inputPerMillion: 3.00, outputPerMillion: 15.00 },
-  'claude-3-5-sonnet-20241022': { inputPerMillion: 3.00, outputPerMillion: 15.00 },
-  'claude-3-5-sonnet-latest': { inputPerMillion: 3.00, outputPerMillion: 15.00 },
-  'claude-3-5-haiku': { inputPerMillion: 0.80, outputPerMillion: 4.00 },
-  'claude-3-5-haiku-20241022': { inputPerMillion: 0.80, outputPerMillion: 4.00 },
-  'claude-3-opus': { inputPerMillion: 15.00, outputPerMillion: 75.00 },
-  'claude-3-opus-20240229': { inputPerMillion: 15.00, outputPerMillion: 75.00 },
-
   // Google Gemini
-  'gemini-1.5-flash': { inputPerMillion: 0.075, outputPerMillion: 0.30 },
-  'gemini-1.5-pro': { inputPerMillion: 1.25, outputPerMillion: 5.00 },
-  'gemini-2.0-flash': { inputPerMillion: 0.10, outputPerMillion: 0.40 },
-  'gemini-2.5-flash': { inputPerMillion: 0.10, outputPerMillion: 0.40 },
   'gemini-3.8-flash': { inputPerMillion: 0.10, outputPerMillion: 0.40 },
   'gemini-flash': { inputPerMillion: 0.075, outputPerMillion: 0.30 },
   'gemini-pro': { inputPerMillion: 1.25, outputPerMillion: 5.00 },
-
-  // Groq
-  'llama-3.3-70b-versatile': { inputPerMillion: 0.59, outputPerMillion: 0.79 },
-  'llama-3.1-8b-instant': { inputPerMillion: 0.05, outputPerMillion: 0.08 },
-  'mixtral-8x7b-32768': { inputPerMillion: 0.24, outputPerMillion: 0.24 },
 
   // Local models (known free)
   'ollama': { inputPerMillion: 0.0, outputPerMillion: 0.0 },

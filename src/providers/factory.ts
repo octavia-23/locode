@@ -13,19 +13,19 @@ let sharedLlamaRuntime: LlamaCppRuntime | null = null;
 
 export const SUPPORTED_PROVIDERS: { name: ProviderType; defaultModel: string; type: 'cloud' | 'local' }[] = [
   { name: 'gemini', defaultModel: 'gemini-3.6-flash', type: 'cloud' },
-  { name: 'anthropic', defaultModel: 'claude-3-5-sonnet-20241022', type: 'cloud' },
+  { name: 'anthropic', defaultModel: 'claude-sonnet-5.5', type: 'cloud' },
   { name: 'apinex', defaultModel: 'free/deepseek-v4.1-flash', type: 'cloud' },
-  { name: 'openai', defaultModel: 'gpt-4o', type: 'cloud' },
-  { name: 'openrouter', defaultModel: 'anthropic/claude-3.5-sonnet', type: 'cloud' },
+  { name: 'openai', defaultModel: 'gpt-6.1-sol', type: 'cloud' },
+  { name: 'openrouter', defaultModel: 'anthropic/claude-sonnet-5.5', type: 'cloud' },
   { name: 'groq', defaultModel: 'qwen/qwen3.8-27b', type: 'cloud' },
-  { name: 'nim', defaultModel: 'meta/llama-3.3-70b-instruct', type: 'cloud' },
+  { name: 'nim', defaultModel: 'deepseek/deepseek-v4.1-flash', type: 'cloud' },
   { name: 'llamacpp', defaultModel: DEFAULT_QWEN_MODEL_ALIAS, type: 'local' },
-  { name: 'ollama', defaultModel: 'qwen2.5-coder:7b', type: 'local' }
+  { name: 'ollama', defaultModel: 'qwen3.6:35b-a3b', type: 'local' }
 ];
 
 export function getDefaultModelForProvider(provider: ProviderType): string {
   const match = SUPPORTED_PROVIDERS.find(p => p.name === provider);
-  return match ? match.defaultModel : 'qwen2.5-coder:7b';
+  return match ? match.defaultModel : 'qwen3.6:35b-a3b';
 }
 
 export function getDefaultContextForProvider(provider: ProviderType): number {
@@ -122,10 +122,7 @@ export function resolveProvider(context?: Partial<AgentContext>): ProviderType {
   if (
     model.includes('groq') ||
     model.includes('qwen3.8') ||
-    model.includes('qwen-3.8') ||
-    model.startsWith('llama-3') ||
-    model.startsWith('mixtral') ||
-    model.startsWith('gemma2')
+    model.includes('qwen-3.8')
   ) {
     if (process.env.GROQ_API_KEY) return 'groq';
   }
@@ -232,7 +229,7 @@ export function createLLMProvider(context: AgentContext): ILLMProvider {
   }
 
   if (provider === 'anthropic') {
-    const model = context.model || 'claude-3-5-sonnet-20241022';
+    const model = context.model || 'claude-sonnet-5.5';
     const validExplicitKey = context.apiKey && !context.apiKey.startsWith('AIza') && !context.apiKey.startsWith('gsk_') && !context.apiKey.startsWith('sk-proj-')
       ? context.apiKey
       : undefined;
@@ -274,7 +271,7 @@ export function createLLMProvider(context: AgentContext): ILLMProvider {
   }
 
   if (provider === 'openrouter') {
-    const model = context.model || 'anthropic/claude-3.5-sonnet';
+    const model = context.model || 'anthropic/claude-sonnet-5.5';
     const validExplicitKey = context.apiKey && !context.apiKey.startsWith('AIza') && !context.apiKey.startsWith('gsk_')
       ? context.apiKey
       : undefined;
@@ -308,7 +305,7 @@ export function createLLMProvider(context: AgentContext): ILLMProvider {
   }
 
   if (provider === 'nim' || provider === 'nvidia') {
-    const model = context.model || 'meta/llama-3.3-70b-instruct';
+    const model = context.model || 'deepseek/deepseek-v4.1-flash';
     const validExplicitKey = context.apiKey && !context.apiKey.startsWith('AIza') && !context.apiKey.startsWith('sk-ant-') && !context.apiKey.startsWith('gsk_')
       ? context.apiKey
       : undefined;
@@ -327,7 +324,7 @@ export function createLLMProvider(context: AgentContext): ILLMProvider {
   }
 
   if (provider === 'openai') {
-    const model = context.model || 'gpt-4o';
+    const model = context.model || 'gpt-6.1-sol';
     const validExplicitKey = context.apiKey && !context.apiKey.startsWith('AIza') && !context.apiKey.startsWith('sk-ant-') && !context.apiKey.startsWith('gsk_')
       ? context.apiKey
       : undefined;
@@ -365,7 +362,7 @@ export function createLLMProvider(context: AgentContext): ILLMProvider {
 
   // Default: Ollama
   return new OllamaProvider(
-    context.model || 'qwen2.5-coder:7b',
+    context.model || 'qwen3.6:35b-a3b',
     context.ollamaHost || process.env.OLLAMA_HOST || 'http://127.0.0.1:11434',
     context.numCtx
   );

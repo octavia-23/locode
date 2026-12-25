@@ -33,7 +33,7 @@ import { AgentContext } from '../src/types.js';
 // ============================================================================
 test('Stabilization DEF-01: OllamaProvider stores, sets, and targets effective configured host', () => {
   const customHost = 'http://192.168.1.150:11434';
-  const provider = new OllamaProvider('qwen2.5-coder:7b', customHost, 16384);
+  const provider = new OllamaProvider('qwen3.6:35b-a3b', customHost, 16384);
 
   assert.equal(provider.getHost(), customHost, 'Host should be retrievable and match constructor configuration');
 
@@ -156,12 +156,12 @@ test('Stabilization DEF-04: All providers explicitly declare capabilities matchi
   assert.equal(geminiCaps.supportsThinking, true);
   assert.equal(geminiCaps.maxContextTokens, 1048576);
 
-  const anthropic = new AnthropicProvider('claude-3-5-sonnet-20241022', 'test-key', 'http://127.0.0.1:9999', 200000);
+  const anthropic = new AnthropicProvider('claude-sonnet-5.5', 'test-key', 'http://127.0.0.1:9999', 200000);
   const anthropicCaps = anthropic.getCapabilities();
   assert.equal(anthropicCaps.supportsToolCalling, true);
   assert.equal(anthropicCaps.maxContextTokens, 200000);
 
-  const openai = new OpenAICompatibleProvider('gpt-4o', 'http://127.0.0.1:9999', 'test-key', 128000);
+  const openai = new OpenAICompatibleProvider('gpt-6.1-sol', 'http://127.0.0.1:9999', 'test-key', 128000);
   const openaiCaps = openai.getCapabilities();
   assert.equal(openaiCaps.supportsToolCalling, true);
   assert.equal(openaiCaps.maxContextTokens, 128000);

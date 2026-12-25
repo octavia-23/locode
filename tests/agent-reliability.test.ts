@@ -38,7 +38,7 @@ test('Agent Loop Reliability - Empty response triggers continuation and recovers
     const context: AgentContext = {
       cwd: tmpDir,
       autoApprove: true,
-      model: 'qwen2.5-coder:7b',
+      model: 'qwen3.6:35b-a3b',
       ollamaHost: 'http://127.0.0.1:11434'
     };
 
@@ -92,7 +92,7 @@ test('Agent Loop Reliability - Repeated empty responses terminate cleanly withou
     const context: AgentContext = {
       cwd: tmpDir,
       autoApprove: true,
-      model: 'qwen2.5-coder:7b',
+      model: 'qwen3.6:35b-a3b',
       ollamaHost: 'http://127.0.0.1:11434'
     };
 
@@ -125,7 +125,7 @@ test('Agent Loop Reliability - Repetitive tool loop is trapped by Progress Guard
     const context: AgentContext = {
       cwd: tmpDir,
       autoApprove: true,
-      model: 'qwen2.5-coder:7b',
+      model: 'qwen3.6:35b-a3b',
       ollamaHost: 'http://127.0.0.1:11434'
     };
 
@@ -179,7 +179,7 @@ test('Context Engine - File modification invalidates cached content', async () =
     const context: AgentContext = {
       cwd: tmpDir,
       autoApprove: true,
-      model: 'qwen2.5-coder:7b',
+      model: 'qwen3.6:35b-a3b',
       ollamaHost: 'http://127.0.0.1:11434',
       contextEngine: engine
     };
@@ -236,7 +236,7 @@ test('Agent Loop - Long task execution allows > 25 steps when making real progre
     const context: AgentContext = {
       cwd: tmpDir,
       autoApprove: true,
-      model: 'qwen2.5-coder:7b',
+      model: 'qwen3.6:35b-a3b',
       ollamaHost: 'http://127.0.0.1:11434'
     };
 
@@ -285,7 +285,7 @@ test('Agent Loop - Autonomous Action Gate blocks passive read tools after 2 read
     const context: AgentContext = {
       cwd: tmpDir,
       autoApprove: true,
-      model: 'qwen2.5-coder:7b',
+      model: 'qwen3.6:35b-a3b',
       ollamaHost: 'http://127.0.0.1:11434'
     };
 
@@ -392,7 +392,7 @@ test('Agent Loop Reliability - Circuit breaker halts execution after 5 consecuti
     const context: AgentContext = {
       cwd: tmpDir,
       autoApprove: true,
-      model: 'qwen2.5-coder:7b',
+      model: 'qwen3.6:35b-a3b',
       ollamaHost: 'http://127.0.0.1:11434'
     };
 

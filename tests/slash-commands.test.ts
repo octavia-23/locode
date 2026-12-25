@@ -31,7 +31,7 @@ test('Slash Commands - /help includes /key, /provider, and /model commands', asy
     const context: AgentContext = {
       cwd: tmpDir,
       autoApprove: true,
-      model: 'qwen2.5-coder:7b',
+      model: 'qwen3.6:35b-a3b',
       ollamaHost: 'http://127.0.0.1:11434',
       provider: 'ollama'
     };
@@ -66,7 +66,7 @@ test('Slash Commands - /key automatically identifies provider and loads models o
     const context: AgentContext = {
       cwd: tmpDir,
       autoApprove: true,
-      model: 'qwen2.5-coder:7b',
+      model: 'qwen3.6:35b-a3b',
       ollamaHost: 'http://127.0.0.1:11434',
       provider: 'ollama'
     };
@@ -98,7 +98,7 @@ test('Slash Commands - /key automatically identifies provider and loads models o
     );
     assert.equal(anthropicHandled, true);
     assert.equal(agent.getContext().provider, 'anthropic');
-    assert.equal(agent.getContext().model, 'claude-3-5-sonnet-20241022');
+    assert.equal(agent.getContext().model, 'claude-sonnet-5.5');
     assert.equal(process.env.ANTHROPIC_API_KEY, 'sk-ant-api03-testAnthropicSecretKey987654321');
     assert.equal(agent.getContext().numCtx, 200000);
 
@@ -129,7 +129,7 @@ test('Slash Commands - /provider switches provider and configures context window
     const context: AgentContext = {
       cwd: tmpDir,
       autoApprove: true,
-      model: 'qwen2.5-coder:7b',
+      model: 'qwen3.6:35b-a3b',
       ollamaHost: 'http://127.0.0.1:11434',
       provider: 'ollama'
     };
@@ -140,7 +140,7 @@ test('Slash Commands - /provider switches provider and configures context window
     const handled = await handleSlashCommand('/provider anthropic', agent, provider, renderer, tmpDir);
     assert.equal(handled, true);
     assert.equal(agent.getContext().provider, 'anthropic');
-    assert.equal(agent.getContext().model, 'claude-3-5-sonnet-20241022');
+    assert.equal(agent.getContext().model, 'claude-sonnet-5.5');
     assert.equal(agent.getContext().numCtx, 200000);
 
     // Unknown provider
@@ -160,7 +160,7 @@ test('Slash Commands - /model switches model on provider and agent context', asy
     const context: AgentContext = {
       cwd: tmpDir,
       autoApprove: true,
-      model: 'qwen2.5-coder:7b',
+      model: 'qwen3.6:35b-a3b',
       ollamaHost: 'http://127.0.0.1:11434',
       provider: 'ollama'
     };

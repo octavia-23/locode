@@ -48,7 +48,7 @@ test('E2E Agent Flow 1 - Successful task (Request -> Tool Call -> Modification -
     const context: AgentContext = {
       cwd: tmpDir,
       autoApprove: true,
-      model: 'qwen2.5-coder:7b',
+      model: 'qwen3.6:35b-a3b',
       ollamaHost: 'http://127.0.0.1:11434'
     };
 
@@ -109,7 +109,7 @@ test('E2E Agent Flow 2 - Failed verification triggers autonomous repair feedback
     const context: AgentContext = {
       cwd: tmpDir,
       autoApprove: true,
-      model: 'qwen2.5-coder:7b',
+      model: 'qwen3.6:35b-a3b',
       ollamaHost: 'http://127.0.0.1:11434'
     };
 
@@ -197,7 +197,7 @@ test('E2E Agent Flow 3 - Architect Escalation when worker fails repeatedly', asy
     const context: AgentContext = {
       cwd: tmpDir,
       autoApprove: true,
-      model: 'qwen2.5-coder:7b',
+      model: 'qwen3.6:35b-a3b',
       ollamaHost: 'http://127.0.0.1:11434'
     };
 

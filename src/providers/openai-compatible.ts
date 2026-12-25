@@ -111,35 +111,26 @@ export class OpenAICompatibleProvider implements ILLMProvider {
     if (base.includes('groq.com')) {
       fallback = Array.from(new Set([
         this.model,
-        'qwen/qwen3.8-27b',
-        'llama-3.3-70b-versatile',
-        'llama-3.1-8b-instant',
-        'deepseek-r1-distill-llama-70b'
+        'qwen/qwen3.8-27b'
       ]));
     } else if (base.includes('nvidia.com')) {
       fallback = Array.from(new Set([
         this.model,
-        'meta/llama-3.3-70b-instruct',
-        'deepseek-ai/deepseek-r1',
-        'nvidia/llama-3.1-nemotron-70b-instruct'
+        'deepseek/deepseek-v4.1-flash'
       ]));
     } else if (base.includes('openrouter.ai')) {
       fallback = Array.from(new Set([
         this.model,
-        'anthropic/claude-3.5-sonnet',
-        'openai/gpt-4o',
-        'deepseek/deepseek-r1',
-        'google/gemini-2.0-flash-001',
-        'meta-llama/llama-3.3-70b-instruct'
+        'anthropic/claude-sonnet-5.5',
+        'openai/gpt-6.1-sol',
+        'google/gemini-3.8-flash',
+        'deepseek/deepseek-v4.1-flash'
       ]));
     } else if (base.includes('openai.com')) {
       fallback = Array.from(new Set([
         this.model,
-        'gpt-4o',
-        'gpt-4o-mini',
-        'o1',
-        'o3-mini',
-        'gpt-4-turbo'
+        'gpt-6.1-sol',
+        'free/gpt-6-luna'
       ]));
     } else if (base.includes('apinex')) {
       fallback = Array.from(new Set([

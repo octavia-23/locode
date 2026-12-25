@@ -39,7 +39,7 @@ export class HardwareDetector {
 
   static async getProfile(activeModel?: string, requestedCtx?: number): Promise<HardwareProfile> {
     const is35bPresent = await RuntimeDetector.isExecutableValid(DEFAULT_QWEN_MODEL_PATH);
-    const modelToEvaluate = activeModel || (is35bPresent ? DEFAULT_QWEN_MODEL_ALIAS : 'qwen2.5-coder:7b');
+    const modelToEvaluate = activeModel || (is35bPresent ? DEFAULT_QWEN_MODEL_ALIAS : 'qwen3.6:35b-a3b');
 
     if (this.cachedProfile && this.cachedProfile.selectedModel === modelToEvaluate) {
       if (requestedCtx) {

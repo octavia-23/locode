@@ -14,7 +14,7 @@ test('File Operations - write_file, view_file, and edit_file', async () => {
   const ctx: AgentContext = {
     cwd: tmpDir,
     autoApprove: true,
-    model: 'qwen2.5-coder:7b',
+    model: 'qwen3.6:35b-a3b',
     ollamaHost: 'http://127.0.0.1:11434'
   };
 
@@ -54,7 +54,7 @@ test('Search Operations - list_dir and search_code', async () => {
   const ctx: AgentContext = {
     cwd: tmpDir,
     autoApprove: true,
-    model: 'qwen2.5-coder:7b',
+    model: 'qwen3.6:35b-a3b',
     ollamaHost: 'http://127.0.0.1:11434'
   };
 
@@ -184,7 +184,7 @@ test('SessionMemory - persists and restores conversation and decisions', async (
   assert.equal(await memory.hasPreviousSession(), false);
 
   await memory.saveSession({
-    model: 'qwen2.5-coder:7b',
+    model: 'qwen3.6:35b-a3b',
     messages: [
       { role: 'user', content: 'Fix the login bug' },
       { role: 'assistant', content: 'Fixed the login bug in auth.ts' }

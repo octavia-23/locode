@@ -105,7 +105,7 @@ test('File Ops - view_file and batch_read expand windows in cloud mode', async (
   try {
     const localContext: AgentContext = {
       cwd: tempDir,
-      model: 'qwen2.5-coder:7b',
+      model: 'qwen3.6:35b-a3b',
       provider: 'ollama'
     };
 
@@ -154,8 +154,8 @@ test('AgentLoop - Configures cloud thresholds automatically when provider is clo
   const localLoop = new AgentLoop({
     cwd: process.cwd(),
     provider: 'ollama',
-    model: 'qwen2.5-coder:7b'
-  }, renderer, new MockLLMProvider('qwen2.5-coder:7b'));
+    model: 'qwen3.6:35b-a3b'
+  }, renderer, new MockLLMProvider('qwen3.6:35b-a3b'));
 
   const cloudThresholds = cloudLoop.getStagnationDetector().getThresholds();
   const localThresholds = localLoop.getStagnationDetector().getThresholds();

@@ -407,7 +407,7 @@ test('PermissionEngine - checks ALL paths in batch_read_files for unredactable s
     cwd: process.cwd(),
     autoApprove: true,
     interactive: false,
-    model: 'claude-3-5-sonnet',
+    model: 'claude-sonnet-5.5',
     provider: 'anthropic'
   };
 

@@ -226,17 +226,17 @@ test('managed runtime caps reasoning budget to prevent empty length-exhausted tu
 
 test('isMmprojFile and findMmprojForModel match valid projectors without guessing ambiguous ties', async t => {
   assert.equal(isMmprojFile('mmproj-model-f16.gguf'), true);
-  assert.equal(isMmprojFile('Qwen2.5-VL-mmproj-f16.gguf'), true);
+  assert.equal(isMmprojFile('Qwen3.5-VL-mmproj-f16.gguf'), true);
   assert.equal(isMmprojFile('LFM3-1.7B-Q4_K_M.gguf'), false);
 
   const dir = await mkdtemp(join(tmpdir(), 'locode-mmproj-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const gguf = Buffer.from('GGUF\x03\0\0\0test');
-  const mainModel = join(dir, 'Qwen2.5-VL-7B-Q4_K_M.gguf');
+  const mainModel = join(dir, 'Qwen3.5-VL-7B-Q4_K_M.gguf');
   await writeFile(mainModel, gguf);
   assert.equal(await findMmprojForModel(mainModel), undefined);
 
-  const qwenProj = join(dir, 'mmproj-Qwen2.5-VL-7B-f16.gguf');
+  const qwenProj = join(dir, 'mmproj-Qwen3.5-VL-7B-f16.gguf');
   await writeFile(qwenProj, gguf);
   assert.equal(await findMmprojForModel(mainModel), qwenProj);
 

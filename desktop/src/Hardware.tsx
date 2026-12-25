@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { type KeyboardEvent, useCallback, useEffect, useRef, useState } from 'react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { Cpu, MemoryStick, Monitor } from 'lucide-react'
 import { diagnosticsApi, inferenceApi, metricsApi } from './bridge'
@@ -59,6 +59,8 @@ export function Hardware({ optimizationMode, onOptimizationModeChange }: Hardwar
   const [tab, setTab] = useState<'live' | 'perf'>('live')
   const [snap, setSnap] = useState<SystemSnapshot>()
   const [error, setError] = useState('')
+  const liveTabRef = useRef<HTMLButtonElement>(null)
+  const perfTabRef = useRef<HTMLButtonElement>(null)
 
   const [history, setHistory] = useState<PerfMetricRun[]>([])
   const [summaries, setSummaries] = useState<PerfModelSummary[]>([])
@@ -80,7 +82,10 @@ export function Hardware({ optimizationMode, onOptimizationModeChange }: Hardwar
       return
     }
     let alive = true
+    let inFlight = false
     const poll = () => {
+      if (inFlight) return
+      inFlight = true
       invoke<SystemSnapshot>('hardware_stats')
         .then((next) => {
           if (alive) {
@@ -90,6 +95,9 @@ export function Hardware({ optimizationMode, onOptimizationModeChange }: Hardwar
         })
         .catch((err) => {
           if (alive) setError(String(err))
+        })
+        .finally(() => {
+          inFlight = false
         })
     }
     poll()
@@ -191,113 +199,180 @@ export function Hardware({ optimizationMode, onOptimizationModeChange }: Hardwar
     onOptimizationModeChange?.(next)
   }
 
+  function handleTabKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
+    if (
+      event.key !== 'ArrowLeft' &&
+      event.key !== 'ArrowRight' &&
+      event.key !== 'Home' &&
+      event.key !== 'End'
+    ) {
+      return
+    }
+    event.preventDefault()
+    const next: 'live' | 'perf' =
+      event.key === 'Home'
+        ? 'live'
+        : event.key === 'End'
+          ? 'perf'
+          : tab === 'live'
+            ? 'perf'
+            : 'live'
+    setTab(next)
+    ;(next === 'live' ? liveTabRef : perfTabRef).current?.focus()
+  }
+
+  const cpuPct = snap ? Math.min(100, Math.max(0, snap.cpu_percent)) : 0
   const ramPct = snap ? pct(snap.ram_used_bytes, snap.ram_total_bytes) : 0
 
   return (
     <div className="hwPanel">
       <div className="hwTabs" role="tablist" aria-label="Hardware views">
         <button
+          ref={liveTabRef}
+          id="hw-tab-live"
           type="button"
           role="tab"
           aria-selected={tab === 'live'}
+          aria-controls="hw-panel-live"
+          tabIndex={tab === 'live' ? 0 : -1}
           className={tab === 'live' ? 'active' : ''}
           onClick={() => setTab('live')}
+          onKeyDown={handleTabKeyDown}
         >
           Live resources
         </button>
         <button
+          ref={perfTabRef}
+          id="hw-tab-perf"
           type="button"
           role="tab"
           aria-selected={tab === 'perf'}
+          aria-controls="hw-panel-perf"
+          tabIndex={tab === 'perf' ? 0 : -1}
           className={tab === 'perf' ? 'active' : ''}
           onClick={() => setTab('perf')}
+          onKeyDown={handleTabKeyDown}
         >
           Performance
         </button>
       </div>
 
       {tab === 'live' ? (
-        error ? (
-          <p className="hwError">{error}</p>
-        ) : !snap ? (
-          <p className="hwNote">Reading hardware metrics…</p>
-        ) : (
-          <>
-            <div className="hwCard">
-              <div className="hwRow">
-                <Cpu />
-                <span>CPU</span>
-                <small>{snap.cpu_cores} threads</small>
-                <b>{snap.cpu_percent.toFixed(1)}%</b>
-              </div>
-              <div className="hwBar">
-                <div style={{ width: snap.cpu_percent.toFixed(1) + '%' }} />
-              </div>
+        <div
+          id="hw-panel-live"
+          className="hwTabPanel"
+          role="tabpanel"
+          aria-labelledby="hw-tab-live"
+        >
+          {error ? (
+            <p className="hwError" role="alert">
+              {error}
+            </p>
+          ) : !snap ? (
+            <div className="hwLoading" role="status" aria-live="polite">
+              <p className="hwNote">Reading hardware metrics…</p>
+              <div className="hwSkeleton" aria-hidden="true" />
+              <div className="hwSkeleton" aria-hidden="true" />
+              <div className="hwSkeleton tall" aria-hidden="true" />
             </div>
-
-            <div className="hwCard">
-              <div className="hwRow">
-                <MemoryStick />
-                <span>Memory</span>
-                <small>
-                  {formatBytes(snap.ram_used_bytes)} / {formatBytes(snap.ram_total_bytes)}
-                </small>
-                <b>{Math.round(ramPct)}%</b>
+          ) : (
+            <>
+              <div className="hwCard">
+                <div className="hwRow">
+                  <Cpu aria-hidden="true" />
+                  <span>CPU</span>
+                  <small>{snap.cpu_cores} threads</small>
+                  <b>{cpuPct.toFixed(1)}%</b>
+                </div>
+                <div className="hwBar">
+                  <div style={{ width: cpuPct.toFixed(1) + '%' }} />
+                </div>
               </div>
-              <div className="hwBar">
-                <div style={{ width: ramPct.toFixed(1) + '%' }} />
-              </div>
-            </div>
 
-            {snap.gpus.map((gpu) => {
-              const denom = gpu.budget_bytes || gpu.dedicated_bytes
-              const gpuPct = pct(gpu.used_bytes, denom)
-              return (
-                <div className="hwCard" key={gpu.name}>
-                  <div className="hwRow">
-                    <Monitor />
-                    <span title={gpu.name}>{gpu.name}</span>
-                    <small>
-                      {gpu.shared
-                        ? 'Shared memory'
-                        : formatBytes(gpu.used_bytes) + ' / ' + formatBytes(denom)}
-                    </small>
-                    {!gpu.shared && <b>{Math.round(gpuPct)}%</b>}
-                  </div>
-                  {!gpu.shared && (
-                    <div className="hwBar gpu">
-                      <div style={{ width: gpuPct.toFixed(1) + '%' }} />
+              <div className="hwCard">
+                <div className="hwRow">
+                  <MemoryStick aria-hidden="true" />
+                  <span>Memory</span>
+                  <small>
+                    {formatBytes(snap.ram_used_bytes)} / {formatBytes(snap.ram_total_bytes)}
+                  </small>
+                  <b>{Math.round(ramPct)}%</b>
+                </div>
+                <div className="hwBar">
+                  <div style={{ width: ramPct.toFixed(1) + '%' }} />
+                </div>
+              </div>
+
+              {snap.gpus.map((gpu) => {
+                const denom = gpu.budget_bytes || gpu.dedicated_bytes
+                const gpuPct = pct(gpu.used_bytes, denom)
+                return (
+                  <div className="hwCard" key={gpu.name}>
+                    <div className="hwRow">
+                      <Monitor aria-hidden="true" />
+                      <span title={gpu.name}>{gpu.name}</span>
+                      <small>
+                        {gpu.shared
+                          ? 'Shared memory'
+                          : formatBytes(gpu.used_bytes) + ' / ' + formatBytes(denom)}
+                      </small>
+                      {!gpu.shared && <b>{Math.round(gpuPct)}%</b>}
                     </div>
-                  )}
-                </div>
-              )
-            })}
+                    {!gpu.shared && (
+                      <div className="hwBar gpu">
+                        <div style={{ width: gpuPct.toFixed(1) + '%' }} />
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
 
-            <div className="hwProcsHeader">
-              <span>Processes</span>
-              <b>
-                {formatBytes(snap.locode_memory_bytes)} RAM
-                {snap.locode_vram_bytes > 0
-                  ? ' · ' + formatBytes(snap.locode_vram_bytes) + ' VRAM'
-                  : ''}
-              </b>
-            </div>
-            <div className="hwProcs">
-              {snap.processes.map((proc) => (
-                <div className="hwProc" key={proc.pid}>
-                  <span title={proc.name}>{displayProcName(proc.name)}</span>
-                  <small>PID {proc.pid}</small>
-                  <small>{proc.cpu_percent.toFixed(1)}%</small>
-                  <small>{proc.vram_bytes > 0 ? formatBytes(proc.vram_bytes) + ' VRAM' : '—'}</small>
-                  <b>{formatBytes(proc.memory_bytes)}</b>
-                </div>
-              ))}
-            </div>
-            <p className="hwNote">Updates every 1.5s while open.</p>
-          </>
-        )
+              <div className="hwProcsHeader">
+                <span>Processes</span>
+                <b>
+                  {formatBytes(snap.locode_memory_bytes)} RAM
+                  {snap.locode_vram_bytes > 0
+                    ? ' · ' + formatBytes(snap.locode_vram_bytes) + ' VRAM'
+                    : ''}
+                </b>
+              </div>
+              <div className="hwProcs">
+                {snap.processes.length === 0 ? (
+                  <p className="hwEmpty">No active Locode processes reported yet.</p>
+                ) : (
+                  <>
+                    <div className="hwProc hwProcHead" aria-hidden="true">
+                      <span>Name</span>
+                      <small>PID</small>
+                      <small>CPU</small>
+                      <small>VRAM</small>
+                      <small>RAM</small>
+                    </div>
+                    {snap.processes.map((proc) => (
+                      <div className="hwProc" key={proc.pid}>
+                        <span title={proc.name}>{displayProcName(proc.name)}</span>
+                        <small>{proc.pid}</small>
+                        <small>{proc.cpu_percent.toFixed(1)}%</small>
+                        <small>
+                          {proc.vram_bytes > 0 ? formatBytes(proc.vram_bytes) : '—'}
+                        </small>
+                        <b>{formatBytes(proc.memory_bytes)}</b>
+                      </div>
+                    ))}
+                  </>
+                )}
+              </div>
+              <p className="hwNote">Updates every 1.5s while open.</p>
+            </>
+          )}
+        </div>
       ) : (
-        <div className="hwPerfWrap">
+        <div
+          id="hw-panel-perf"
+          className="hwTabPanel hwPerfWrap"
+          role="tabpanel"
+          aria-labelledby="hw-tab-perf"
+        >
           {perfNotice && (
             <p className="hwNote" role="status">
               {perfNotice}

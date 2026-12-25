@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { type KeyboardEvent, useMemo, useRef, useState } from 'react'
 import {
   Archive,
   BookOpen,
@@ -354,6 +354,31 @@ export default function ContextInspector({
   const [loadedRaw, setLoadedRaw] = useState<unknown>(undefined)
   const [copiedRaw, setCopiedRaw] = useState(false)
   const [chartMode, setChartMode] = useState<'added' | 'total' | 'cache'>('added')
+  const chartTabRefs = useRef<Partial<Record<'added' | 'total' | 'cache', HTMLButtonElement | null>>>({})
+
+  const handleChartTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    const order: Array<'added' | 'total' | 'cache'> = ['added', 'total', 'cache']
+    const current = order.indexOf(chartMode)
+    if (event.key === 'ArrowRight') {
+      event.preventDefault()
+      const next = order[(current + 1) % order.length]
+      setChartMode(next)
+      chartTabRefs.current[next]?.focus()
+    } else if (event.key === 'ArrowLeft') {
+      event.preventDefault()
+      const next = order[(current - 1 + order.length) % order.length]
+      setChartMode(next)
+      chartTabRefs.current[next]?.focus()
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      setChartMode('added')
+      chartTabRefs.current.added?.focus()
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      setChartMode('cache')
+      chartTabRefs.current.cache?.focus()
+    }
+  }
 
   const session = useMemo(() => deriveSession(data), [data])
   const setup = useMemo(() => deriveSetup(data), [data])
@@ -616,11 +641,16 @@ export default function ContextInspector({
                 {(['added', 'total', 'cache'] as const).map((m) => (
                   <button
                     key={m}
+                    ref={(el) => {
+                      chartTabRefs.current[m] = el
+                    }}
                     type="button"
                     role="tab"
                     aria-selected={chartMode === m}
+                    tabIndex={chartMode === m ? 0 : -1}
                     className={chartMode === m ? 'active' : ''}
                     onClick={() => setChartMode(m)}
+                    onKeyDown={handleChartTabKeyDown}
                   >
                     {m === 'added' ? 'Added' : m === 'total' ? 'Total' : 'Cache'}
                   </button>

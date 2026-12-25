@@ -414,7 +414,7 @@ export default function GitPanel({
         {/* Staged */}
         <section className="gitGroup">
           <div className="gitGroupHead">
-            <button type="button" className="gitGroupToggle" onClick={() => toggleGroup('staged')}>
+            <button type="button" className="gitGroupToggle" aria-expanded={openGroups.staged} onClick={() => toggleGroup('staged')}>
               {openGroups.staged ? <ChevronDown /> : <ChevronRight />}
               <span>Staged</span>
               <b className="gitCount">{status.staged.length}</b>
@@ -445,7 +445,7 @@ export default function GitPanel({
         {/* Unstaged Changes */}
         <section className="gitGroup">
           <div className="gitGroupHead">
-            <button type="button" className="gitGroupToggle" onClick={() => toggleGroup('unstaged')}>
+            <button type="button" className="gitGroupToggle" aria-expanded={openGroups.unstaged} onClick={() => toggleGroup('unstaged')}>
               {openGroups.unstaged ? <ChevronDown /> : <ChevronRight />}
               <span>Changes</span>
               <b className="gitCount">{status.unstaged.length}</b>
@@ -480,6 +480,7 @@ export default function GitPanel({
               <button
                 type="button"
                 className="gitGroupToggle"
+                aria-expanded={openGroups.untracked}
                 onClick={() => toggleGroup('untracked')}
               >
                 {openGroups.untracked ? <ChevronDown /> : <ChevronRight />}
@@ -502,6 +503,7 @@ export default function GitPanel({
               <button
                 type="button"
                 className="gitGroupToggle"
+                aria-expanded={openGroups.stashes}
                 onClick={() => toggleGroup('stashes')}
               >
                 {openGroups.stashes ? <ChevronDown /> : <ChevronRight />}
@@ -574,6 +576,7 @@ export default function GitPanel({
               <button
                 type="button"
                 className="gitGroupToggle"
+                aria-expanded={openGroups.commits}
                 onClick={() => toggleGroup('commits')}
               >
                 {openGroups.commits ? <ChevronDown /> : <ChevronRight />}

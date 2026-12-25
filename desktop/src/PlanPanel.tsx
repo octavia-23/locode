@@ -291,6 +291,13 @@ export default function PlanPanel({
               autoFocus
               value={reviseNote}
               onChange={(e) => setReviseNote(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault()
+                  setReviseOpen(false)
+                  setReviseNote('')
+                }
+              }}
               placeholder="What should change in the plan?"
               aria-label="Revision notes"
             />

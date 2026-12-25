@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, forwardRef } from 'react'
+import {
+  type KeyboardEvent,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+  forwardRef,
+} from 'react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { invoke } from '@tauri-apps/api/core'
@@ -263,6 +272,7 @@ export default function Shell({
   const [selections, setSelections] = useState<Record<string, boolean>>({})
   const [localShell, setLocalShell] = useState<string>(selectedShell || 'powershell')
   const paneRefs = useRef<Map<string, PaneHandle>>(new Map())
+  const tabButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
 
   useEffect(() => {
     if (selectedShell) setLocalShell(selectedShell)
@@ -318,6 +328,31 @@ export default function Shell({
     if (!pane) return
     const text = pane.getSelection().trim() || pane.getTail(40)
     if (text) onSendToAgent(text, 'error')
+  }
+
+  function handleTabKeyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    if (
+      event.key !== 'ArrowLeft' &&
+      event.key !== 'ArrowRight' &&
+      event.key !== 'Home' &&
+      event.key !== 'End'
+    ) {
+      return
+    }
+    event.preventDefault()
+    const last = effectiveTabs.length - 1
+    const nextIdx =
+      event.key === 'Home'
+        ? 0
+        : event.key === 'End'
+          ? last
+          : event.key === 'ArrowRight'
+            ? (index + 1) % effectiveTabs.length
+            : (index - 1 + effectiveTabs.length) % effectiveTabs.length
+    const nextTab = effectiveTabs[nextIdx]
+    if (!nextTab) return
+    onSelectTerminal?.(nextTab.id)
+    tabButtonRefs.current.get(nextTab.id)?.focus()
   }
 
   return (
@@ -415,20 +450,26 @@ export default function Shell({
 
       {showTabBar && (
         <div className="shellTabs" role="tablist" aria-label="Terminal sessions">
-          {effectiveTabs.map((t) => {
+          {effectiveTabs.map((t, index) => {
             const isActive = t.id === activeId
             const tabStatus = statuses[t.id] || t.status
             return (
               <div
                 key={t.id}
                 className={'shellTab' + (isActive ? ' active' : '')}
-                role="tab"
-                aria-selected={isActive}
               >
                 <button
+                  ref={(el) => {
+                    if (el) tabButtonRefs.current.set(t.id, el)
+                    else tabButtonRefs.current.delete(t.id)
+                  }}
                   type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  tabIndex={isActive ? 0 : -1}
                   className="shellTabLabel"
                   onClick={() => onSelectTerminal?.(t.id)}
+                  onKeyDown={(e) => handleTabKeyDown(e, index)}
                   title={tabStatus ? `${t.title} · ${tabStatus}` : t.title}
                 >
                   <SquareTerminal />

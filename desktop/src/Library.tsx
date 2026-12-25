@@ -258,6 +258,7 @@ export function Library({
           <button
             type="button"
             disabled={loading}
+            aria-pressed={contextPref === undefined}
             className={contextPref === undefined ? 'selected' : ''}
             onClick={() => onContextChange(undefined)}
           >
@@ -268,6 +269,7 @@ export function Library({
               type="button"
               key={size}
               disabled={loading}
+              aria-pressed={contextPref === size}
               className={contextPref === size ? 'selected' : ''}
               onClick={() => onContextChange(size)}
             >
@@ -286,6 +288,7 @@ export function Library({
                 key={opt.id ?? 'auto'}
                 title={opt.title}
                 disabled={loading}
+                aria-pressed={kvPref === opt.id}
                 className={kvPref === opt.id ? 'selected' : ''}
                 onClick={() => onKvChange(opt.id)}
               >

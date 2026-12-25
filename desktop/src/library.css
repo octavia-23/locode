@@ -1,6 +1,11 @@
-.dialog.library {
-  width: min(710px, 95vw);
-  padding: 24px 26px;
+.dialog.library .catalog {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll) transparent;
+  scrollbar-gutter: stable;
 }
 .catalog .device {
   background: var(--surface-soft);
@@ -125,12 +130,6 @@
   margin: 4px 2px 2px;
   font-size: 11.5px;
   color: var(--muted);
-}
-.modelList {
-  max-height: min(410px, 48vh);
-  overflow-y: auto;
-  padding-right: 4px;
-  margin-right: -4px;
 }
 .catalog .entry {
   border: 1px solid var(--line);

@@ -12,6 +12,7 @@
     "build": "tsup",
     "typecheck": "tsc --noEmit",
     "typecheck:sidecar": "tsc -p tsconfig.sidecar.json --noEmit",
+    "verify": "npm run typecheck && npm run build && npm test && npm run typecheck:sidecar && npm --prefix desktop run build && cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml",
     "test": "tsx --test tests/**/*.test.ts",
     "benchmark": "tsx scripts/benchmark.ts"
   },

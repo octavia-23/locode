@@ -32,15 +32,15 @@ export async function resolveSandboxWrapper(
       await execa('bwrap', ['--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--', 'true'], { timeout: 2000 });
       const args = [
         '--ro-bind', '/', '/',
+        '--tmpfs', '/tmp',
         '--bind', cwd, cwd,
         '--dev', '/dev',
         '--proc', '/proc',
-        '--tmpfs', '/tmp',
         '--',
         'sh', '-c', command
       ];
       return {
-        command: `bwrap --ro-bind / / --bind ${JSON.stringify(cwd)} ${JSON.stringify(cwd)} --dev /dev --proc /proc --tmpfs /tmp -- sh -c ${JSON.stringify(command)}`,
+        command: `bwrap --ro-bind / / --tmpfs /tmp --bind ${JSON.stringify(cwd)} ${JSON.stringify(cwd)} --dev /dev --proc /proc -- sh -c ${JSON.stringify(command)}`,
         file: 'bwrap',
         args,
         isSandboxed: true,

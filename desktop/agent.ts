@@ -321,7 +321,7 @@ class DesktopRenderer extends TerminalRenderer {
     send('success', { text })
   }
   printToolCall(name: string, args: Record<string, unknown>) {
-    send('status', { text: name + ' ' + (args.path || '') })
+    send('status', { text: [name.replaceAll('_', ' '), args.path].filter(Boolean).join(' '), transient: true })
   }
   printToolResult(name: string, result: string, failed = false) {
     send('tool', { name, text: result.slice(0, 8000), failed })

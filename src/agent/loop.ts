@@ -19,6 +19,7 @@ import {
   ToolCallRecord,
   collectKnownPaths,
   compactModel,
+  explicitlyDisablesTools,
   inferTaskMode,
   inspectSmallModelToolCall,
   requestTools
@@ -83,6 +84,14 @@ export interface CycleInfo {
  */
 export function detectToolExecutionCycle(signatures: string[]): CycleInfo {
   return RecoveryController.detectToolCycle(signatures);
+}
+
+function isToolActionPreamble(text: string): boolean {
+  const preamble = text.replace(/^\s*<think>[\s\S]*?<\/think>/i, '').trim();
+  // Recover only from a brief promise of workspace work. Completed answers can contain the same wording.
+  if (preamble.length > 240 || /[\r\n]|[.!?:]\s+\S/.test(preamble)) return false;
+  return /^(?:let me|let's|i will|i['’]ll|i(?:['’]m| am) going to|next i need to|proceeding to)\s+(?:now\s+)?(?:read|check|run|inspect|look|see|fix|examine|edit|write|test|verify|update|modify|create)\b/i.test(preamble) &&
+    /\b(?:files?|repo(?:sitory)?|workspace|code(?:base)?|project|tests?|commands?|logs?|diff|build|lint)\b|\b[\w-]+\.[\w-]+\b/i.test(preamble);
 }
 
 export class AgentLoop {
@@ -838,8 +847,9 @@ export class AgentLoop {
 
     this.contextEngine.setObjective(userInput);
     const effectiveMode = this.pinnedMode ?? inferTaskMode(userInput);
+    const toolsDisabled = explicitlyDisablesTools(userInput);
     this.activeMode = effectiveMode;
-    const review = effectiveMode === "review" ? new ReviewSession(this.context.cwd) : undefined;
+    const review = !toolsDisabled && effectiveMode === "review" ? new ReviewSession(this.context.cwd) : undefined;
     const isReadOnlyMode = effectiveMode === 'ask' || effectiveMode === 'plan' || effectiveMode === 'review' || effectiveMode === 'research';
     this.smallModelHistory = [];
 
@@ -865,7 +875,7 @@ export class AgentLoop {
     // Transform colloquial nudges into an explicit action directive while preserving conversational history.
     const colloquialNudgeRegex = /^(continue|continu3|proceed|go on|work|work man|more|next|do it|keep going|carry on)[\s.!]*/i;
     let finalUserPrompt = processedPrompt;
-    if (this.messages.length > 2 && colloquialNudgeRegex.test(userInput.trim())) {
+    if (!toolsDisabled && this.messages.length > 2 && colloquialNudgeRegex.test(userInput.trim())) {
       finalUserPrompt = `[USER DIRECTIVE] ${userInput.trim()}. Resume pending milestones immediately. You MUST call the required tool now rather than outputting conversational status updates.`;
     }
 
@@ -951,7 +961,7 @@ export class AgentLoop {
       actionNudgeGiven: false
     };
 
-    const taskRequestsModification = !isReadOnlyMode && /\b(add|fix|edit|modify|update|change|create|implement|style|improve|refactor|remove|delete|write|build|setup|redesign)\b/i.test(userInput);
+    const taskRequestsModification = !toolsDisabled && !isReadOnlyMode && /\b(add|fix|edit|modify|update|change|create|implement|style|improve|refactor|remove|delete|write|build|setup|redesign)\b/i.test(userInput);
 
     while (stepCount < safetyCeiling) {
       if (effectiveSignal.aborted) {
@@ -1088,7 +1098,7 @@ export class AgentLoop {
       }
       if (review) chatOpts.maxTokens = Math.min(chatOpts.maxTokens ?? 256, assessingReview ? 128 : 256);
       if (assessingReview) chatOpts.toolChoice = 'none';
-      if (lastVerifPassed) chatOpts.toolChoice = 'none';
+      if (lastVerifPassed || toolsDisabled) chatOpts.toolChoice = 'none';
 
       // Explicit thinkingLevel always overrides the profile default (including 'off' and 'max').
       const explicitLevel = this.context.thinkingLevel;
@@ -1136,7 +1146,7 @@ export class AgentLoop {
       // Post-Compaction Handshake:
       // If compaction occurred in this turn, inject an imperative resumption directive
       // to keep open-weights models strictly in tool-calling mode.
-      if (justCompacted) {
+      if (justCompacted && !toolsDisabled) {
         outgoingMessages.push({
           role: 'user',
           content: `[RESUMPTION DIRECTIVE] Context was just compacted to preserve budget. You have pending milestones in the checkpoint above. You MUST immediately invoke the next tool call to proceed with execution. Do NOT output conversational status updates or explanations without a tool call.`
@@ -1235,6 +1245,13 @@ export class AgentLoop {
 
       // Normalize generation outcome
       const outcome = this.normalizeResponse(rawResponse, rawError);
+      const proposedToolCallsCount = outcome.toolCalls?.length || 0;
+      if (toolsDisabled && outcome.type === 'TOOL_CALLS') {
+        // A provider may propose a tool even with tool_choice set to none.
+        outcome.toolCalls = undefined;
+        outcome.rawContent = outcome.cleanedText;
+        outcome.type = outcome.cleanedText ? 'TEXT_FINAL' : 'EMPTY_RESPONSE';
+      }
 
       // Reconcile estimates against actual reported usage after each request (Requirement B.6)
       const reconciled = reconcileUsageCost(
@@ -1255,7 +1272,7 @@ export class AgentLoop {
         } : undefined,
         reconciledCost: reconciled.actualCost,
         costVariance: reconciled.variance,
-        proposedToolCallsCount: outcome.toolCalls?.length || 0,
+        proposedToolCallsCount,
         hasTextContent: Boolean(outcome.cleanedText),
         ...(outcome.reasoningContent ? { hasReasoningContent: true } : {})
       });
@@ -1316,7 +1333,9 @@ export class AgentLoop {
         retriedArguments = true;
         this.stats.retries++;
         this.renderer.printWarning('Invalid tool call. Retrying once without executing it.');
-        argumentCorrection = rawError.message + ' No tool ran. Retry using the available tools or answer directly.';
+        argumentCorrection = toolsDisabled
+          ? 'Answer directly in text without making a tool call.'
+          : rawError.message + ' No tool ran. Retry using the available tools or answer directly.';
         continue;
       }
       if (outcome.type === 'PROVIDER_ERROR_RETRYABLE' || outcome.type === 'PROVIDER_ERROR_FATAL') {
@@ -1369,7 +1388,9 @@ export class AgentLoop {
                 `[OUTPUT LIMIT REACHED]\n` +
                 `Your previous turn consumed ${outcome.usage?.completionTokens || 'all'} output tokens` +
                 `${outcome.reasoningContent ? ' on internal reasoning' : ''} without returning a final answer or tool call. ` +
-                `Respond concisely right now with your answer or next tool call—do not restart extended reasoning.`
+                (toolsDisabled
+                  ? 'Respond concisely in text without tools or extended reasoning.'
+                  : 'Respond concisely right now with your answer or next tool call—do not restart extended reasoning.')
             });
           } else {
             this.renderer.printWarning(
@@ -1377,7 +1398,9 @@ export class AgentLoop {
             );
             this.messages.push({
               role: 'user',
-              content: action.directive || `[CONTINUATION INSTRUCTION]\nPlease proceed with the next tool call.`
+              content: toolsDisabled
+                ? 'Answer directly in text without making a tool call.'
+                : action.directive || `[CONTINUATION INSTRUCTION]\nPlease proceed with the next tool call.`
             });
           }
           continue;
@@ -1405,16 +1428,12 @@ export class AgentLoop {
 
       // Outcome C: Text Only (No Tool Calls Requested)
       if (outcome.type === 'TEXT_FINAL' || !outcome.toolCalls || outcome.toolCalls.length === 0) {
-        // Intent-Action Gap Interceptor (Anti-Stall Guardian for open-weights models):
-        // Detects when the model outputs conversational statements promising actions
-        // (e.g. "Let me check...", "I will now edit...", "I need to read...") but emitted zero tool calls.
-        const statedIntentRegex = /\b(let me|i will|going to|next i need to|proceeding to|let's|i'll)\s+(read|check|run|inspect|look|see|fix|examine|edit|write|test|verify|update|modify|create)\b/i;
         const cleanedText = outcome.cleanedText || outcome.rawContent || '';
+        const canNudgeTools = activeTools.length > 0 && outcome.stopReason !== 'length';
 
         if (
-          !review && !lastVerifPassed &&
-          statedIntentRegex.test(cleanedText) &&
-          (!outcome.toolCalls || outcome.toolCalls.length === 0) &&
+          !review && canNudgeTools &&
+          isToolActionPreamble(cleanedText) &&
           (progress.consecutiveFluffCount || 0) < 2
         ) {
           progress.consecutiveFluffCount = (progress.consecutiveFluffCount || 0) + 1;
@@ -1425,27 +1444,24 @@ export class AgentLoop {
           });
           this.messages.push({
             role: 'user',
-            content: `[ACTION REQUIRED] You stated an intention to act, but did not call any tool. Do NOT output conversational promises or explanations. You MUST invoke the corresponding tool (e.g. view_file, batch_read_files, edit_file, write_file, run_command) now.`
+            content: '[ACTION REQUIRED] You stated an intention to act without calling a tool. If the user’s task requires that workspace action, invoke an available tool now. Otherwise give the requested answer directly.'
           });
           continue;
         }
 
         // Anti-Procrastination Nudge: If user requested code modification on a local model, but model only returned text without edits
-        if (!isCloud && !isReadOnlyMode && !hasModifiedCode && readStepCount >= 1 && !progress.actionNudgeGiven) {
-          const isModificationRequest = /\b(add|fix|edit|modify|update|change|create|implement|style|improve|refactor|remove|delete|write|build|setup|redesign)\b/i.test(userInput);
-          if (isModificationRequest) {
-            progress.actionNudgeGiven = true;
-            this.renderer.printWarning('Model described modifications without invoking edit tools. Nudging to apply changes...');
-            this.messages.push({
-              role: 'assistant',
-              content: outcome.rawContent || ''
-            });
-            this.messages.push({
-              role: 'user',
-              content: `[ACTION DIRECTIVE] Do not just describe the plan or findings. Please execute 'edit_file' or 'write_file' now to apply these concrete changes to the codebase.`
-            });
-            continue;
-          }
+        if (canNudgeTools && !isCloud && taskRequestsModification && !hasModifiedCode && readStepCount >= 1 && !progress.actionNudgeGiven) {
+          progress.actionNudgeGiven = true;
+          this.renderer.printWarning('Model described modifications without invoking edit tools. Nudging to apply changes...');
+          this.messages.push({
+            role: 'assistant',
+            content: outcome.rawContent || ''
+          });
+          this.messages.push({
+            role: 'user',
+            content: `[ACTION DIRECTIVE] Do not just describe the plan or findings. Please execute 'edit_file' or 'write_file' now to apply these concrete changes to the codebase.`
+          });
+          continue;
         }
 
         if (review) this.renderer.printAssistantMessage(review.report());

@@ -13,11 +13,13 @@ class MockLLMProvider implements ILLMProvider {
   private callCount = 0;
   public responses: any[] = [];
   public lastReceivedMessages: any[] = [];
+  public lastReceivedTools: any[] = [];
 
   constructor(private modelName: string = 'qwen3.6-35b') {}
 
   async chat(messages: any[], tools: any[], onToken?: any, options?: any) {
     this.lastReceivedMessages = messages;
+    this.lastReceivedTools = tools;
     const resp = this.responses[this.callCount] || {
       content: 'Task completed cleanly.',
       usage: { promptTokens: 50, completionTokens: 10, totalTokens: 60 }
@@ -71,6 +73,64 @@ test('Anti-Stall: Intent-Action Gap Interceptor prevents conversational amnesia'
     const actionRequiredMsg = history.find(m => m.role === 'user' && typeof m.content === 'string' && m.content.includes('[ACTION REQUIRED]'));
     assert.ok(actionRequiredMsg, 'Expected [ACTION REQUIRED] directive to be injected when model outputted conversational promise');
     assert.match(actionRequiredMsg.content, /stated an intention to act/);
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('Anti-Stall: a completed text reply does not start a tool follow-up', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'locode-text-reply-'));
+  try {
+    const mockProvider = new MockLLMProvider('lfm');
+    const reply = 'Let me write the diary directly.\n\nAt dawn, I followed the shore past a fishing village.\n\nAt dusk, the tide carried the last of the light away.';
+    mockProvider.responses = [
+      { content: reply, stopReason: 'stop' },
+      {
+        content: '',
+        tool_calls: [{ id: 'unwanted', function: { name: 'list_dir', arguments: { path: '.' } } }]
+      },
+    ];
+    const agent = new AgentLoop(
+      { cwd: tempDir, provider: 'llamacpp', model: 'lfm', mode: 'ask' },
+      new TerminalRenderer(),
+      mockProvider,
+    );
+
+    await agent.run('Describe a walk across a fictional island as a long travel diary.');
+
+    assert.equal(agent.getStats().modelCalls, 1);
+    assert.equal(agent.getStats().toolCalls, 0);
+    assert.deepEqual(agent.getMessages().at(-1), { role: 'assistant', content: reply });
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('A request that forbids tools preserves the reply and discards an unsolicited tool call', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'locode-no-tool-reply-'));
+  try {
+    const provider = new MockLLMProvider('lfm');
+    const reply = 'At dusk, I watched the bottle drift away on the tide.';
+    provider.responses = [{
+      content: reply,
+      tool_calls: [{
+        id: 'unwanted-write',
+        function: { name: 'write_file', arguments: { path: 'diary.txt', content: reply } },
+      }],
+    }];
+    const agent = new AgentLoop(
+      { cwd: tempDir, provider: 'llamacpp', model: 'lfm', interactive: false },
+      new TerminalRenderer(),
+      provider,
+    );
+
+    await agent.run('Write a fictional diary entry in the chat. Do not call tools.');
+
+    assert.deepEqual(provider.lastReceivedTools, []);
+    assert.equal(agent.getStats().modelCalls, 1);
+    assert.equal(agent.getStats().toolCalls, 0);
+    assert.deepEqual(agent.getMessages().at(-1), { role: 'assistant', content: reply });
+    await assert.rejects(fs.access(path.join(tempDir, 'diary.txt')), { code: 'ENOENT' });
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true });
   }

@@ -97,6 +97,10 @@ const shortDescriptions: Record<string, string> = {
   delegate_task: 'Delegate an isolated subtask.',
 };
 
+export function explicitlyDisablesTools(request: string): boolean {
+  return /\b(?:(?:do not|don't|never)\s+(?:use|call|invoke)(?:\s+any)?\s+tools?|without\s+(?:using|calling|invoking)(?:\s+any)?\s+tools?|no tool calls?)\b/i.test(request);
+}
+
 export function requestTools(
   context: AgentContext,
   tools: ToolDefinition[],
@@ -104,6 +108,7 @@ export function requestTools(
   request: string,
   mode?: AgentTaskMode
 ): ToolDefinition[] {
+  if (explicitlyDisablesTools(request)) return [];
   const selected = selectTools(tools, compactModel(context), web, request, mode);
   const allowed = context.demoFile ? selected.filter(t => ['view_file', 'edit_file'].includes(t.name)) : selected;
   if (!context.fastLocal) return allowed;

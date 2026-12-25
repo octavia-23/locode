@@ -1,0 +1,582 @@
+/* Editor Tabs */
+.editorTabs {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  padding: 5px 8px 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-soft);
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex: none;
+}
+.editorTabs::-webkit-scrollbar {
+  display: none;
+}
+.editorTab {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  max-width: 190px;
+  min-width: 0;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 7px 7px 0 0;
+  background: transparent;
+  color: var(--muted);
+  transition:
+    background 0.12s,
+    color 0.12s,
+    border-color 0.12s;
+}
+.editorTab:hover {
+  background: var(--hover-soft);
+  color: var(--text);
+}
+.editorTab.active {
+  background: var(--surface);
+  color: var(--text-strong);
+  border-color: var(--line);
+  margin-bottom: -1px;
+  padding-bottom: 1px;
+}
+.editorTabLabel {
+  flex: 1;
+  min-width: 0;
+  justify-content: flex-start;
+  gap: 6px;
+  padding: 6px 8px 6px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 6px 0 0 0;
+}
+.editorTabLabel:hover:enabled {
+  background: transparent;
+}
+.editorTabName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.editorTabClose {
+  flex: none;
+  padding: 4px;
+  margin-right: 4px;
+  border-radius: 5px;
+  color: var(--muted);
+  opacity: 0.65;
+}
+.editorTabClose svg {
+  width: 13px;
+  height: 13px;
+}
+.editorTabClose:hover:enabled {
+  opacity: 1;
+  color: var(--text-strong);
+  background: var(--hover);
+}
+.unsavedDot {
+  display: inline-block;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+/* Reader Bar Extensions */
+.readerBar span .unsavedDot {
+  margin-right: 6px;
+  vertical-align: middle;
+}
+.readerBar .askBtn {
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+  padding: 5px 8px;
+  font-size: 11.5px;
+  gap: 5px;
+}
+.readerBar .askBtn:hover:enabled {
+  background: color-mix(in srgb, var(--accent) 18%, var(--accent-soft));
+}
+.readerBar .saveBtn.dirty {
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+  padding: 5px 8px;
+  gap: 5px;
+}
+.readerBar .saveBtn:disabled {
+  opacity: 0.4;
+}
+.codeFoot .dirtyLabel {
+  color: var(--accent-ink);
+  font-weight: 550;
+}
+
+/* Large File & Conflict Notices */
+.codeNotice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  font-size: 12px;
+  color: var(--text-soft);
+  background: var(--surface-soft);
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+.codeNotice svg {
+  width: 14px;
+  height: 14px;
+  color: var(--warn-dot);
+  flex: none;
+}
+.codeNotice span {
+  flex: 1;
+  min-width: 0;
+}
+.codeNotice button {
+  flex: none;
+  font-size: 11.5px;
+  font-weight: 550;
+  padding: 4px 9px;
+  border: 1px solid var(--line-card);
+  background: var(--surface);
+  color: var(--text-strong);
+  gap: 5px;
+}
+.codeNotice button svg {
+  width: 12px;
+  height: 12px;
+  color: currentColor;
+}
+
+/* CodeMirror Fold Gutter, Bracket Match & Search Panel Polish */
+.codeMount .cm-foldGutter .cm-gutterElement {
+  padding: 0 3px;
+  color: var(--muted-dim);
+  cursor: pointer;
+}
+.codeMount .cm-foldGutter .cm-gutterElement:hover {
+  color: var(--text);
+}
+.codeMount .cm-foldPlaceholder {
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  border-radius: 4px;
+  padding: 0 4px;
+  margin: 0 2px;
+}
+.codeMount .cm-matchingBracket {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  outline: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  border-radius: 2px;
+}
+.codeMount .cm-selectionMatch {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border-radius: 2px;
+}
+.codeMount .cm-panel.cm-search {
+  padding: 7px 10px;
+  font-size: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+.codeMount .cm-panel.cm-search input {
+  border-radius: 5px;
+  padding: 3px 7px;
+  font-size: 12px;
+}
+.codeMount .cm-panel.cm-search button {
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text-soft);
+  font-size: 11.5px;
+  padding: 3px 7px;
+}
+.codeMount .cm-panel.cm-search button:hover {
+  background: var(--hover);
+  color: var(--text-strong);
+}
+
+/* Markdown Preview */
+.mdPreview {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 20px 26px 32px;
+  user-select: text;
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.65;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll) transparent;
+}
+.mdPreview > :first-child {
+  margin-top: 0;
+}
+.mdPreview h1,
+.mdPreview h2,
+.mdPreview h3,
+.mdPreview h4 {
+  font-family: 'Inter Variable', sans-serif;
+  letter-spacing: -0.02em;
+  color: var(--text-strong);
+  font-weight: 620;
+  line-height: 1.3;
+  margin: 1.35em 0 0.5em;
+}
+.mdPreview h1 {
+  font-size: 1.55em;
+  padding-bottom: 0.3em;
+  border-bottom: 1px solid var(--line);
+}
+.mdPreview h2 {
+  font-size: 1.25em;
+}
+.mdPreview h3 {
+  font-size: 1.05em;
+  padding-left: 0;
+  display: block;
+}
+.mdPreview p,
+.mdPreview ul,
+.mdPreview ol,
+.mdPreview blockquote {
+  margin: 0 0 0.9em;
+}
+.mdPreview ul,
+.mdPreview ol {
+  padding-left: 1.5em;
+}
+.mdPreview li {
+  margin: 0.25em 0;
+}
+.mdPreview code {
+  font-family: 'Cascadia Mono', Consolas, monospace;
+  font-size: 0.9em;
+  background: var(--surface-code);
+  padding: 2px 5px;
+  border-radius: 5px;
+}
+.mdPreview pre {
+  background: var(--surface-code);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 12px 14px;
+  overflow: auto;
+  max-height: none;
+  margin: 0 0 1em;
+}
+.mdPreview pre code {
+  background: none;
+  padding: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.mdPreview blockquote {
+  border-left: 3px solid var(--line-strong);
+  padding: 2px 0 2px 14px;
+  color: var(--text-soft);
+}
+.mdPreview hr {
+  border: none;
+  border-top: 1px solid var(--line);
+  margin: 1.4em 0;
+}
+.mdPreview a {
+  color: var(--accent-ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.mdPreview table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 0 0 1em;
+  font-size: 13px;
+}
+.mdPreview th,
+.mdPreview td {
+  border: 1px solid var(--line);
+  padding: 6px 10px;
+  text-align: left;
+}
+.mdPreview th {
+  background: var(--surface-soft);
+  font-weight: 600;
+}
+.mdPreview img {
+  max-width: 100%;
+  border-radius: 8px;
+}
+
+/* Image Preview */
+.imgPreview {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+}
+.imgStage {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+.imgFrame {
+  display: inline-flex;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background:
+    repeating-conic-gradient(var(--surface-soft) 0% 25%, var(--surface) 0% 50%) 50% / 16px 16px;
+}
+.imgStage:not(.actual) .imgFrame img {
+  max-width: min(100%, 760px);
+  max-height: 60vh;
+  object-fit: contain;
+  display: block;
+}
+.imgStage.actual .imgFrame img {
+  max-width: none;
+  max-height: none;
+  display: block;
+}
+.imgMeta {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 8px 14px;
+  font-size: 11.5px;
+  color: var(--muted);
+  border-top: 1px solid var(--line);
+  background: var(--surface-soft);
+}
+
+/* Diff / Patch Controls & Side-by-Side View */
+.patchBar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 5px 10px;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 11.5px;
+}
+.patchBar button {
+  padding: 3px 7px;
+  font-size: 11.5px;
+  font-weight: 500;
+  gap: 4px;
+  border-radius: 6px;
+  color: var(--text-control);
+}
+.patchBar svg {
+  width: 13px;
+  height: 13px;
+}
+.patchSeg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface-soft);
+  gap: 2px;
+}
+.patchSeg button {
+  padding: 2px 7px;
+  border-radius: 5px;
+}
+.patchSeg button[aria-pressed='true'] {
+  background: var(--surface);
+  color: var(--text-strong);
+  box-shadow: 0 1px 2px #00000012;
+}
+.patchNav {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--muted);
+}
+.patchNav button {
+  padding: 3px;
+}
+.patchNavCount {
+  font-variant-numeric: tabular-nums;
+  padding: 0 4px;
+  font-size: 11px;
+}
+.patchBulk {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+.patchAcceptBtn {
+  color: var(--green);
+  border: 1px solid color-mix(in srgb, var(--green) 32%, transparent);
+  background: color-mix(in srgb, var(--green) 8%, transparent);
+}
+.patchAcceptBtn:hover:enabled {
+  background: color-mix(in srgb, var(--green) 16%, transparent);
+}
+.patchRejectBtn {
+  color: var(--red);
+  border: 1px solid color-mix(in srgb, var(--red) 32%, transparent);
+  background: color-mix(in srgb, var(--red) 8%, transparent);
+}
+.patchRejectBtn:hover:enabled {
+  background: color-mix(in srgb, var(--red) 16%, transparent);
+}
+.patchAcceptBtn:disabled,
+.patchRejectBtn:disabled {
+  opacity: 0.45;
+}
+.patchScroll:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: -2px;
+}
+.patchHunk {
+  border-left: 2px solid transparent;
+}
+.patchHunk.active {
+  border-left-color: var(--accent);
+}
+.patchHunk.accepted .patchHunkHead {
+  background: color-mix(in srgb, var(--green) 8%, var(--surface-soft));
+}
+.patchHunk.rejected .patchHunkHead {
+  background: color-mix(in srgb, var(--red) 7%, var(--surface-soft));
+  opacity: 0.72;
+}
+.patchHunkHead {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 10px;
+  background: var(--surface-soft);
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--muted);
+}
+.patchHunk:first-child .patchHunkHead {
+  border-top: none;
+}
+.patchHunkRange {
+  font-family: 'Cascadia Mono', Consolas, monospace;
+  color: var(--text-soft);
+}
+.patchHunkStat {
+  display: inline-flex;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+.patchHunkBadge {
+  font-style: normal;
+  font-weight: 550;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+}
+.patchHunkBadge.accepted {
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+}
+.patchHunkBadge.rejected {
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+}
+.patchHunkActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+.patchHunkActions button {
+  padding: 2px 6px;
+  font-size: 11px;
+  gap: 3px;
+  border-radius: 5px;
+}
+.patchHunkActions svg {
+  width: 12px;
+  height: 12px;
+}
+.patchSplitLabels,
+.patchSplitRow {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.patchSplitLabels {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text-soft);
+  font-size: 10px;
+}
+.patchSplitLabels span {
+  padding: 4px 8px;
+}
+.patchSplitRow {
+  font:
+    12px/1.85 Consolas,
+    monospace;
+}
+.patchSplitCell {
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr);
+  min-width: 0;
+  padding-right: 10px;
+}
+.patchSplitCell:first-child {
+  border-right: 1px solid var(--line);
+}
+.patchSplitCell .patchLineNo {
+  user-select: none;
+  text-align: right;
+  padding-right: 8px;
+  color: var(--muted);
+  border-right: 1px solid var(--line);
+}
+.patchSplitCell code {
+  white-space: pre;
+  tab-size: 2;
+  padding-left: 8px;
+  font: inherit;
+  background: none;
+}
+.patchSplitCell.added {
+  background: color-mix(in srgb, var(--green) 12%, transparent);
+}
+.patchSplitCell.removed {
+  background: color-mix(in srgb, var(--red) 11%, transparent);
+}
+.patchSplitCell.empty {
+  background: var(--surface-soft);
+}
+.patchSplitCell mark {
+  color: inherit;
+  border-radius: 3px;
+}
+.patchSplitCell.added mark {
+  background: color-mix(in srgb, var(--green) 33%, transparent);
+}
+.patchSplitCell.removed mark {
+  background: color-mix(in srgb, var(--red) 30%, transparent);
+}
+

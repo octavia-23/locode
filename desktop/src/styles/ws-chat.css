@@ -1,0 +1,679 @@
+/* Activity Timeline */
+.actWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.actStats .actCount {
+  margin-left: auto;
+}
+.actPhase {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface-soft);
+  font-size: 12px;
+  color: var(--text-soft);
+}
+.actPhaseLabel {
+  font-weight: 550;
+  color: var(--text-strong);
+}
+.actStuck {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--warn-dot) 40%, var(--line));
+  background: color-mix(in srgb, var(--warn-dot) 10%, var(--surface));
+  font-size: 12px;
+  color: var(--text);
+}
+.actStuckHead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-strong);
+  margin-bottom: 4px;
+}
+.actStuckHead svg {
+  width: 14px;
+  height: 14px;
+  color: var(--warn-dot);
+}
+.actStuck p {
+  margin: 0;
+  color: var(--text-soft);
+  line-height: 1.5;
+}
+.actStuckActions {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+.actStuckActions button {
+  padding: 4px 9px;
+  font-size: 11.5px;
+  gap: 5px;
+  border: 1px solid var(--line-card);
+  background: var(--surface);
+  color: var(--text-strong);
+}
+.actStuckActions .actRetryBtn {
+  color: var(--accent-ink);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  background: var(--accent-soft);
+}
+.actStuckActions svg {
+  width: 12px;
+  height: 12px;
+}
+.actSectionTitle {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted-heading);
+  margin-bottom: 5px;
+}
+.actChecklist {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 8px 10px;
+  background: var(--surface-soft);
+}
+.actCheckItem {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 0;
+  font-size: 12px;
+  color: var(--text-soft);
+}
+.actCheckItem svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: var(--muted-dim);
+}
+.actCheckItem.done svg {
+  color: var(--live);
+}
+.actCheckItem.failed svg {
+  color: var(--error);
+}
+.actCheckItem.in_progress {
+  color: var(--text-strong);
+  font-weight: 550;
+}
+.actCheckItem.in_progress svg {
+  color: var(--accent);
+}
+.actFiles {
+  display: flex;
+  flex-direction: column;
+}
+.actFileChips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.actChip {
+  padding: 3px 8px;
+  font-size: 11.5px;
+  gap: 5px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface-soft);
+  color: var(--text-soft);
+  max-width: 100%;
+}
+.actChip.modified {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-color: color-mix(in srgb, var(--accent) 25%, transparent);
+}
+.actChip svg {
+  width: 12px;
+  height: 12px;
+}
+.actTimeline {
+  padding: 4px 5px;
+  font-size: 12px;
+}
+.actItem {
+  position: relative;
+  border-left: 1px solid var(--line-strong);
+  padding: 0 0 16px 18px;
+  color: var(--text-soft);
+}
+.actItem:last-child {
+  border-left-color: transparent;
+  padding-bottom: 4px;
+}
+.actItem.nested {
+  border-left: none;
+  padding: 5px 0 5px 8px;
+  border-top: 1px solid var(--line);
+}
+.actItem.nested:first-child {
+  border-top: none;
+}
+.actDot {
+  position: absolute;
+  top: 5px;
+  left: -5px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--line-strong);
+  box-shadow: 0 0 0 3px var(--surface);
+}
+.actItem.ok .actDot,
+.actItem.success .actDot,
+.actItem.end .actDot {
+  background: var(--live);
+}
+.actItem.error .actDot,
+.actItem.warning .actDot,
+.actItem.approval .actDot,
+.actItem.patch .actDot {
+  background: var(--accent);
+}
+.actMain {
+  min-width: 0;
+}
+.actHeadRow {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.actToggle,
+.actGroupToggle {
+  padding: 0;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-strong);
+  text-align: left;
+  justify-content: flex-start;
+  border-radius: 5px;
+  min-width: 0;
+  white-space: normal;
+}
+.actToggle:hover:enabled,
+.actGroupToggle:hover:enabled {
+  background: transparent;
+  color: var(--accent-ink);
+}
+.actToggle svg,
+.actGroupToggle svg {
+  width: 13px;
+  height: 13px;
+  color: var(--muted);
+  margin-top: 2px;
+  align-self: flex-start;
+}
+.actText {
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+  color: var(--text-strong);
+}
+.actGroupToggle {
+  width: 100%;
+  padding: 4px 7px;
+  border: 1px solid var(--line);
+  background: var(--surface-soft);
+  border-radius: 7px;
+}
+.actGroupBody {
+  margin-top: 6px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface);
+  padding: 2px 6px;
+}
+.actBadges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.actBadge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.actBadge.warn {
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+}
+.actBadge.ok {
+  color: var(--live-ink);
+  background: var(--live-ring);
+}
+.actMetric {
+  font-size: 10.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.actMeta {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.actDetail {
+  margin-top: 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-soft);
+  overflow: hidden;
+}
+.actDetailBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px;
+  font-size: 11px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--line);
+}
+.actDetailBar button {
+  padding: 2px 6px;
+  font-size: 11px;
+  gap: 4px;
+  color: var(--text-control);
+}
+.actDetailBar svg {
+  width: 12px;
+  height: 12px;
+}
+.actBlock {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.actBlock:last-child {
+  border-bottom: none;
+}
+.actBlock em {
+  display: block;
+  font-style: normal;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted-heading);
+  margin-bottom: 3px;
+}
+.actBlock.error em {
+  color: var(--error);
+}
+.actBlock pre {
+  margin: 0;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  max-height: 220px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.actExpandOut {
+  margin-top: 4px;
+  padding: 2px 6px;
+  font-size: 11px;
+  color: var(--accent-ink);
+}
+.actFileLink {
+  margin: 6px 8px;
+  padding: 4px 7px;
+  font-size: 11.5px;
+  gap: 5px;
+  color: var(--accent-ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.actFileLink svg {
+  width: 12px;
+  height: 12px;
+}
+
+/* Context Meter */
+.ctxMeter {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.ctxMeterBtn {
+  gap: 6px;
+  padding: 5px 8px;
+  font-size: 11.5px;
+  color: var(--text-control);
+  border-radius: 7px;
+}
+.ctxMeterBtn.warn .ctxPct {
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.ctxBar,
+.ctxPopBar {
+  display: flex;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--active);
+}
+.ctxBar {
+  width: 44px;
+  height: 6px;
+}
+.ctxPopBar {
+  width: 100%;
+  height: 7px;
+  margin: 8px 0 10px;
+}
+.ctxBar i,
+.ctxPopBar i {
+  display: block;
+  width: auto;
+  height: 100%;
+  border-radius: 0;
+  background: transparent;
+}
+.segSystem {
+  background: var(--sug-3) !important;
+}
+.segTools {
+  background: var(--sug-2) !important;
+}
+.segHistory {
+  background: var(--accent) !important;
+}
+.segWorking {
+  background: var(--live) !important;
+}
+.ctxPct {
+  font-variant-numeric: tabular-nums;
+}
+.ctxPopover {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 40;
+  width: 248px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line-card);
+  background: var(--surface-dialog);
+  box-shadow: var(--shadow-dialog);
+  font-size: 12px;
+}
+.ctxPopHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--text-strong);
+}
+.ctxPopHead span {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.ctxRows {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.ctxRow {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-soft);
+}
+.ctxRow em {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex: none;
+  background: var(--active);
+}
+.ctxRow b {
+  margin-left: auto;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-strong);
+}
+.ctxRow.free {
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+}
+.ctxWarn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 9px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  font-size: 11px;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.ctxWarn button {
+  padding: 3px 7px;
+  font-size: 11px;
+  gap: 4px;
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  background: var(--surface);
+  color: var(--accent-ink);
+}
+.ctxWarn svg {
+  width: 11px;
+  height: 11px;
+}
+.ctxFiles {
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.ctxFilesTitle {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted-heading);
+  margin-bottom: 5px;
+}
+.ctxFileList {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-height: 90px;
+  overflow-y: auto;
+}
+.ctxFileList button {
+  padding: 2px 6px;
+  font-size: 11px;
+  gap: 4px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  color: var(--text-soft);
+  border-radius: 5px;
+}
+.ctxFileList svg {
+  width: 11px;
+  height: 11px;
+}
+
+/* Mention Popover */
+.mentionPop {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 5px;
+  border-radius: 11px;
+  border: 1px solid var(--line-card);
+  background: var(--surface-dialog);
+  box-shadow: var(--shadow-composer);
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll) transparent;
+}
+.mentionRow {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  color: var(--text);
+  text-align: left;
+}
+.mentionRow svg {
+  width: 14px;
+  height: 14px;
+  color: var(--muted-icon);
+}
+.mentionRow.active {
+  background: var(--active);
+  color: var(--text-strong);
+}
+.mentionLabel {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mentionLabel mark {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-radius: 2px;
+}
+.mentionDetail {
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mentionTag {
+  margin-left: auto;
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 550;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--muted);
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+.mentionEmpty {
+  padding: 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* Prompt Queue Bar */
+.queueBar {
+  border: 1px solid var(--line-card);
+  border-radius: 12px;
+  background: var(--surface-soft);
+  padding: 6px 8px;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+.queueHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted-heading);
+  padding: 0 2px 4px;
+}
+.queueHead button {
+  padding: 2px 6px;
+  font-size: 11px;
+  color: var(--accent-ink);
+}
+.queueList {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.queueItem {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 6px;
+  border-radius: 7px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.queueIdx {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--active);
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+}
+.queueText {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+.queueActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.queueActions button {
+  padding: 3px;
+  color: var(--text-control);
+  border-radius: 5px;
+}
+.queueActions svg {
+  width: 13px;
+  height: 13px;
+}
+
+/* Message Action Bar */
+.msgActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.msgActions button {
+  padding: 4px;
+  border-radius: 5px;
+  color: var(--muted);
+}
+.msgActions button:hover:enabled {
+  color: var(--text-strong);
+  background: var(--hover);
+}
+.msgActions button:disabled {
+  opacity: 0.4;
+}
+.msgActions svg {
+  width: 13px;
+  height: 13px;
+}
+

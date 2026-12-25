@@ -1,0 +1,508 @@
+/* Plan & Verification Panel */
+.planPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--text);
+}
+.planCard {
+  border: 1px solid var(--line-card);
+  border-radius: 12px;
+  background: var(--surface);
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.planHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.planHead > svg {
+  width: 15px;
+  height: 15px;
+  color: var(--accent-ink);
+  flex: none;
+}
+.planTitle {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.planTitleInput {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 7px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-soft);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+.planProgressText {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+.planBar {
+  height: 5px;
+  border-radius: 99px;
+  background: var(--active);
+  overflow: hidden;
+}
+.planBarFill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--live);
+  transition: width 0.25s ease;
+}
+.planSteps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.planEmpty {
+  padding: 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--surface-soft);
+  border-radius: 8px;
+}
+.planStep {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 7px;
+  border-radius: 8px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+}
+.planStepIcon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  color: var(--muted-dim);
+}
+.planStepIcon svg {
+  width: 14px;
+  height: 14px;
+}
+.planStep.done .planStepIcon {
+  color: var(--live);
+}
+.planStep.failed .planStepIcon {
+  color: var(--error);
+}
+.planStep.in_progress .planStepIcon {
+  color: var(--accent);
+}
+.planStep.skipped {
+  opacity: 0.65;
+}
+.planStepMain {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.planStepTitle {
+  font-size: 12.5px;
+  color: var(--text-strong);
+  overflow-wrap: anywhere;
+}
+.planStepInput {
+  width: 100%;
+  padding: 2px 5px;
+  font-size: 12.5px;
+  border-radius: 5px;
+  color: var(--text-strong);
+  background: transparent;
+}
+.planStepInput:focus {
+  background: var(--surface);
+  outline: 1px solid var(--accent-ring);
+}
+.planStepDetail {
+  font-size: 11px;
+  color: var(--muted);
+}
+.planStepActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex: none;
+}
+.planStepActions button {
+  padding: 3px;
+  color: var(--muted);
+  border-radius: 5px;
+}
+.planStepActions button:disabled {
+  opacity: 0.3;
+}
+.planStepActions svg {
+  width: 12px;
+  height: 12px;
+}
+.planAddForm,
+.planReviseForm {
+  display: flex;
+  gap: 6px;
+}
+.planAddForm input,
+.planReviseForm input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 9px;
+  font-size: 12px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface-soft);
+  color: var(--text);
+}
+.planAddForm button,
+.planReviseForm button {
+  padding: 5px 10px;
+  font-size: 11.5px;
+  font-weight: 550;
+  gap: 4px;
+  border: 1px solid var(--line-card);
+  background: var(--surface);
+  color: var(--text-strong);
+}
+.planAddForm svg {
+  width: 13px;
+  height: 13px;
+}
+.planActions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.planActions button {
+  padding: 6px 11px;
+  font-size: 12px;
+  font-weight: 550;
+  gap: 5px;
+  border: 1px solid var(--line-card);
+  background: var(--surface-soft);
+  color: var(--text-strong);
+}
+.planActions .planApproveBtn {
+  border: none;
+  background: var(--accent);
+  color: #fff;
+}
+.planActions .planApproveBtn:hover:enabled {
+  background: var(--accent-hover);
+}
+.planActions svg {
+  width: 13px;
+  height: 13px;
+}
+.planFailMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+.newFail {
+  color: var(--error);
+  font-weight: 600;
+}
+.preFail {
+  color: var(--muted);
+  font-weight: 500;
+}
+.planVerifyBtn {
+  padding: 4px 8px;
+  font-size: 11px;
+  gap: 4px;
+  border: 1px solid var(--line);
+  background: var(--surface-soft);
+  color: var(--text-soft);
+}
+.planVerifyBtn svg {
+  width: 12px;
+  height: 12px;
+}
+.verList,
+.probList {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.verRow {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-soft);
+}
+.verBadge {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 5px;
+  min-width: 52px;
+  text-align: center;
+  background: var(--active);
+  color: var(--muted);
+}
+.verBadge.pass {
+  background: var(--live-ring);
+  color: var(--live-ink);
+}
+.verBadge.fail {
+  background: color-mix(in srgb, var(--error) 13%, transparent);
+  color: var(--error);
+}
+.verBadge.running {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.verMain {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.verMain strong {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text-strong);
+}
+.verMain small {
+  font-size: 11px;
+  color: var(--muted);
+}
+.verMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  flex: none;
+}
+.probRow {
+  width: 100%;
+  justify-content: flex-start;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-soft);
+  font-size: 12px;
+  text-align: left;
+}
+.probSev {
+  flex: none;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--active);
+  color: var(--muted);
+}
+.probSev.error {
+  background: color-mix(in srgb, var(--error) 13%, transparent);
+  color: var(--error);
+}
+.probSev.warning {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.probMsg {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-strong);
+}
+.probLoc {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  color: var(--muted);
+  font-size: 11px;
+}
+.probLoc svg {
+  width: 12px;
+  height: 12px;
+}
+.probLoc code {
+  font-family: 'Cascadia Mono', Consolas, monospace;
+}
+.probPre {
+  font-style: normal;
+  font-size: 10px;
+  color: var(--muted);
+  background: var(--active);
+  padding: 1px 5px;
+  border-radius: 4px;
+  flex: none;
+}
+
+/* Zero-VRAM Semantic Search Controls & Hits */
+.srchModeRow {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 4px 6px;
+}
+.srchModeRow button {
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 550;
+  border-radius: 6px;
+  color: var(--muted);
+  border: 1px solid transparent;
+}
+.srchModeRow button.active {
+  background: var(--surface);
+  border-color: var(--line);
+  color: var(--text-strong);
+}
+.vecVramPill {
+  margin-left: auto;
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 5px;
+  color: var(--live-ink);
+  background: var(--live-ring);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.vecStatusBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.vecCounts {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.vecBtns {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+.vecBtns button {
+  padding: 3px 7px;
+  font-size: 11px;
+  font-weight: 550;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--text-soft);
+}
+.vecBtns button:disabled {
+  opacity: 0.5;
+}
+.vecResults {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 4px 12px;
+}
+.vecHit {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  text-align: left;
+  gap: 3px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  white-space: normal;
+}
+.vecHit:hover:enabled {
+  background: var(--hover-soft);
+  border-color: var(--line-strong);
+}
+.vecHitHead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.vecHitFile {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vecHitRange {
+  font-size: 10px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+.vecHitScore {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--accent-ink);
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+.vecHitSymbol {
+  font-family: 'Cascadia Mono', Consolas, monospace;
+  font-size: 10px;
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+  padding: 1px 5px;
+  border-radius: 4px;
+  width: fit-content;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vecHitSnippet {
+  font-family: 'Cascadia Mono', Consolas, monospace;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--text-soft);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+

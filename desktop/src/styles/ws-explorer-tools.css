@@ -1,0 +1,466 @@
+/* Explorer Sub-tabs, CRUD Actions, Pinned & Search */
+.expSubTabs {
+  display: flex;
+  gap: 3px;
+  margin: 6px 4px 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+}
+.expSubTabs button {
+  flex: 1;
+  padding: 4px 6px;
+  font-size: 11.5px;
+  font-weight: 550;
+  border-radius: 6px;
+  color: var(--muted);
+}
+.expSubTabs button.active {
+  background: var(--surface);
+  color: var(--text-strong);
+  box-shadow: 0 1px 2px #00000010;
+}
+.expError {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 5px 4px 0;
+  padding: 6px 8px;
+  border-radius: 7px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+}
+.expError span {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.expError button {
+  padding: 2px;
+  color: currentColor;
+}
+.expError svg {
+  width: 12px;
+  height: 12px;
+}
+.expToolbar {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  margin: 6px 4px 0;
+}
+.expToolbar .fileSearch {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 6px 8px;
+}
+.expToolbar > button {
+  padding: 6px;
+  color: var(--text-control);
+}
+.expToolbar > button svg {
+  width: 14px;
+  height: 14px;
+}
+.expCreateForm,
+.treeInlineForm {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  margin: 5px 4px 0;
+  padding: 3px 5px;
+  border: 1px solid var(--accent-ring);
+  border-radius: 7px;
+  background: var(--surface);
+}
+.expCreateForm input,
+.treeInlineForm input {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  padding: 2px 3px;
+}
+.expCreateForm button,
+.treeInlineForm button {
+  padding: 3px;
+  color: var(--text-control);
+}
+.expCreateForm svg,
+.treeInlineForm svg {
+  width: 13px;
+  height: 13px;
+}
+.expPinned {
+  margin: 8px 4px 0;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+.expPinnedHead {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted-heading);
+  padding: 0 6px 3px;
+}
+.expPinnedRow {
+  display: flex;
+  align-items: center;
+}
+.expPinnedRow .treeRow {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 6px;
+}
+.expUnpin {
+  padding: 3px;
+  color: var(--muted);
+  opacity: 0;
+}
+.expPinnedRow:hover .expUnpin,
+.expPinnedRow:focus-within .expUnpin {
+  opacity: 1;
+}
+.expUnpin svg {
+  width: 12px;
+  height: 12px;
+}
+.treeItem {
+  display: flex;
+  align-items: center;
+  border-radius: 7px;
+  min-width: 0;
+}
+.treeItem:hover {
+  background: var(--hover-soft);
+}
+.treeItem.current {
+  background: var(--active);
+}
+.treeItem.ignored .treeRow {
+  opacity: 0.6;
+}
+.treeItem .treeRow {
+  flex: 1;
+  min-width: 0;
+  padding-left: 2px;
+}
+.treeItem .treeRow:hover:enabled {
+  background: transparent;
+}
+.treeItem .treeRow.current {
+  background: transparent;
+}
+.treeInlineForm {
+  flex: 1;
+  margin: 2px 2px 2px 0;
+}
+.treeActions {
+  display: none;
+  align-items: center;
+  gap: 1px;
+  padding-right: 3px;
+  flex: none;
+}
+.treeItem:hover .treeActions,
+.treeItem:focus-within .treeActions {
+  display: inline-flex;
+}
+.treeActions button {
+  padding: 3px;
+  border-radius: 5px;
+  color: var(--muted);
+}
+.treeActions button:hover:enabled {
+  color: var(--text-strong);
+  background: var(--hover);
+}
+.treeActions svg {
+  width: 12px;
+  height: 12px;
+}
+.treeConfirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-right: 3px;
+}
+.treeConfirm button {
+  padding: 2px 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border-radius: 4px;
+}
+.treeConfirm button.danger {
+  color: #fff;
+  background: var(--error);
+}
+.treeConfirm svg {
+  width: 11px;
+  height: 11px;
+}
+
+/* Global Search & Replace */
+.srchPane {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  margin-top: 6px;
+}
+.srchInputs {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 0 4px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.srchInputs .fileSearch {
+  margin: 0;
+  padding: 6px 8px;
+}
+.srchOpts {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.srchOpts button {
+  padding: 3px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  color: var(--muted);
+  background: var(--surface);
+}
+.srchOpts button[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-color: var(--accent-ring);
+}
+.srchOpts .srchPreviewBtn {
+  margin-left: auto;
+  font-weight: 500;
+  color: var(--text-soft);
+}
+.srchConfirm {
+  margin: 6px 4px 0;
+  padding: 7px 8px;
+  border-radius: 7px;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-size: 11.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.srchConfirmBtns {
+  display: flex;
+  justify-content: flex-end;
+  gap: 5px;
+}
+.srchConfirmBtns button {
+  padding: 3px 8px;
+  font-size: 11px;
+  border: 1px solid var(--line-card);
+  background: var(--surface);
+  color: var(--text-strong);
+}
+.srchConfirmBtns button.apply {
+  border: none;
+  background: var(--accent);
+  color: #fff;
+}
+.srchResults {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 2px 12px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll) transparent;
+}
+.srchGroup {
+  margin-top: 6px;
+}
+.srchFileHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-soft);
+}
+.srchFileHead b {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--active);
+  color: var(--muted);
+}
+.srchMatch {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 6px;
+  padding: 3px 8px;
+  font-size: 11.5px;
+  border-radius: 5px;
+  color: var(--text);
+}
+.srchMatch code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: 'Cascadia Mono', Consolas, monospace;
+  font-size: 11px;
+}
+.srchLineNo {
+  flex: none;
+  width: 28px;
+  text-align: right;
+  color: var(--muted-dim);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Git View Wrapper & Diff Drawer */
+.gitViewWrap {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+.gitDiffDrawer {
+  flex: none;
+  max-height: 48%;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--line-strong);
+  background: var(--surface);
+  overflow: auto;
+}
+.gitDiffHead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  background: var(--surface-soft);
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  flex: none;
+}
+.gitDiffHead strong {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-right: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-strong);
+}
+.gitDiffHead small {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--muted);
+  background: var(--active);
+  padding: 1px 6px;
+  border-radius: 5px;
+}
+.gitDiffHead button {
+  padding: 4px 7px;
+  font-size: 11.5px;
+  gap: 4px;
+  color: var(--text-control);
+}
+.gitDiffHead svg {
+  width: 13px;
+  height: 13px;
+}
+
+/* Shell Wrapper & Listening Ports Strip */
+.shellWrap {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  background: #171619;
+  color: #eee9e6;
+  border-top: 1px solid var(--line-strong);
+}
+.shellWrap[hidden] {
+  display: none;
+}
+.shellWrap .shellDock {
+  border-top: none;
+}
+.shellLoading {
+  justify-content: center;
+  align-items: center;
+  color: var(--muted-on-dark, #aca4ae);
+  font-size: 12px;
+}
+.shellPortStrip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 14px;
+  min-height: 26px;
+  border-bottom: 1px solid #262329;
+  background: #141317;
+  font-size: 11px;
+  color: #b7b2ae;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.shellPortStrip::-webkit-scrollbar {
+  display: none;
+}
+.shellPortTitle {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #8f8984;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  flex: none;
+}
+.shellPortChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: #242128;
+  border: 1px solid #34303a;
+  color: #e8e5df;
+  font-family: 'Cascadia Mono', Consolas, monospace;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+.shellPortChip small {
+  font-family: 'Inter Variable', sans-serif;
+  color: #a9a29d;
+  font-size: 10px;
+}
+.shellPortEmpty {
+  color: #7d7772;
+  font-size: 10.5px;
+}
+.shellPortRefresh {
+  margin-left: auto;
+  padding: 3px;
+  color: #b7b2ae;
+  border-radius: 5px;
+  flex: none;
+}
+.shellPortRefresh:hover:enabled {
+  background: #2d2a30;
+  color: #fff;
+}
+.shellPortRefresh svg {
+  width: 12px;
+  height: 12px;
+}
+

@@ -1,0 +1,366 @@
+/* Performance Dashboard */
+.perfDash {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  font-size: 12.5px;
+  color: var(--text);
+}
+.perfHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.perfTitle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  color: var(--text-strong);
+}
+.perfTitle svg {
+  width: 16px;
+  height: 16px;
+  color: var(--accent-ink);
+}
+.perfHeadActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.perfHeadActions button {
+  padding: 5px 9px;
+  font-size: 11.5px;
+  font-weight: 500;
+  gap: 5px;
+  border: 1px solid var(--line-card);
+  background: var(--surface);
+  color: var(--text-control);
+}
+.perfHeadActions button.perfDanger {
+  color: var(--error);
+  border-color: color-mix(in srgb, var(--error) 35%, transparent);
+  background: color-mix(in srgb, var(--error) 10%, transparent);
+}
+.perfHeadActions svg {
+  width: 13px;
+  height: 13px;
+}
+.perfCard {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.perfSectionHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted-heading);
+}
+.perfRunModel {
+  font-weight: 450;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.perfModes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.perfMode {
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  text-align: left;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface-soft);
+  color: var(--text);
+  white-space: normal;
+}
+.perfMode strong {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+.perfMode small {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--muted);
+  font-weight: 400;
+}
+.perfMode.active {
+  border-color: var(--accent-ring);
+  background: var(--accent-soft);
+}
+.perfMode.active strong {
+  color: var(--accent-ink);
+}
+.perfRisk {
+  font-style: normal;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 6px;
+}
+.perfRisk.comfortable {
+  color: var(--live-ink);
+  background: var(--live-ring);
+}
+.perfRisk.tight {
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+}
+.perfRisk.high,
+.perfRisk.oom {
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+}
+.perfMemBar {
+  display: flex;
+  height: 8px;
+  border-radius: 5px;
+  overflow: hidden;
+  background: var(--active);
+}
+.perfMemBar i {
+  display: block;
+  width: auto;
+  height: 100%;
+  border-radius: 0;
+  background: transparent;
+}
+.memWeights {
+  background: var(--accent) !important;
+}
+.memMmproj {
+  background: var(--sug-3) !important;
+}
+.memKv {
+  background: var(--sug-2) !important;
+}
+.memCompute {
+  background: var(--live) !important;
+}
+.memOs {
+  background: var(--line-strong) !important;
+}
+.perfMemLegend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  font-size: 11px;
+  color: var(--text-soft);
+  font-variant-numeric: tabular-nums;
+}
+.perfMemLegend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.perfMemLegend em {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  display: inline-block;
+}
+.perfGpuRec {
+  margin-left: auto;
+  color: var(--muted);
+}
+.perfGpuRec b {
+  color: var(--text-strong);
+}
+.perfWarnings {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 2px;
+}
+.perfWarnRow {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--accent-ink);
+  line-height: 1.4;
+}
+.perfWarnRow svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  margin-top: 2px;
+}
+.perfKpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 7px;
+}
+.perfKpi {
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.perfKpi span {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.perfKpi strong {
+  font-size: 14px;
+  font-weight: 620;
+  color: var(--text-strong);
+  font-variant-numeric: tabular-nums;
+}
+.perfKpi small {
+  font-size: 10.5px;
+  font-weight: 450;
+  color: var(--muted);
+}
+.perfChartWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.perfLegend {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 11px;
+  color: var(--text-soft);
+}
+.perfLegend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.perfLegend i {
+  width: 10px;
+  height: 3px;
+  border-radius: 2px;
+  display: inline-block;
+}
+.perfLegend i.gen {
+  background: var(--accent);
+}
+.perfLegend i.prompt {
+  background: var(--live);
+}
+.perfLegend small {
+  margin-left: auto;
+  color: var(--muted);
+}
+.perfChart {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+.perfGridLine {
+  stroke: var(--line);
+  stroke-width: 1;
+}
+.perfAxisText {
+  fill: var(--muted);
+  font-size: 10px;
+  font-family: 'Inter Variable', sans-serif;
+}
+.perfLineGen {
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.perfLinePrompt {
+  stroke: var(--live);
+  stroke-width: 1.75;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.perfDotGen {
+  fill: var(--accent);
+}
+.perfDotPrompt {
+  fill: var(--live);
+}
+.perfChartEmpty {
+  padding: 20px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--surface-soft);
+  border-radius: 8px;
+}
+.perfTableWrap {
+  overflow-x: auto;
+}
+.perfTable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+.perfTable th,
+.perfTable td {
+  padding: 6px 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+.perfTable th {
+  font-weight: 600;
+  color: var(--muted-heading);
+  font-size: 10.5px;
+}
+.perfTable tr:last-child td {
+  border-bottom: none;
+}
+.perfTable td.num,
+.perfTable th.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.perfTable td.strong {
+  font-weight: 600;
+  color: var(--text-strong);
+}
+.perfModelCell {
+  display: flex;
+  flex-direction: column;
+  max-width: 180px;
+}
+.perfModelCell span {
+  font-weight: 550;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.perfModelCell small {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+@media (max-width: 560px) {
+  .perfModes {
+    grid-template-columns: 1fr;
+  }
+  .perfKpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+

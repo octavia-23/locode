@@ -1,0 +1,505 @@
+.workTabs,
+.dockHead,
+.fileSearch,
+.readerBar,
+.codeFoot,
+.shellBar,
+.dockStats,
+.changeActions,
+.calValues,
+.calMode {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.workTabs {
+  margin-left: auto;
+  gap: 3px;
+  color: var(--text-control);
+}
+.workTabs button,
+.readerBar button,
+.dockHead button,
+.changeActions button,
+.calMode button {
+  font-size: 12px;
+  font-weight: 500;
+  gap: 6px;
+  padding: 7px 9px;
+}
+.workTabs b {
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--surface-code);
+  border-radius: 6px;
+  padding: 2px 5px;
+}
+.workTabs button[aria-pressed='true'],
+.readerBar button[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.workTabs svg,
+.dockHead svg,
+.readerBar svg,
+.treeRow svg,
+.changeActions svg,
+.shellBar svg {
+  width: 15px;
+  height: 15px;
+}
+.workTabs + .window {
+  margin-left: 9px;
+}
+header .project {
+  min-width: 0;
+  max-width: 26%;
+}
+.workBody,
+.chatPane,
+.sideDock,
+.reader {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+.chatPane,
+.sideDock,
+.reader {
+  flex-direction: column;
+}
+.chatPane {
+  container-type: inline-size;
+  overflow: hidden;
+}
+.sideDock {
+  flex: 0 0 48%;
+  border-left: 1px solid var(--line);
+  background: var(--surface);
+  overflow: hidden;
+  border-radius: 12px 0 0;
+  border-top: 1px solid var(--line);
+}
+.dockEditor,
+.editorFile {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.dockEditor {
+  flex-direction: column;
+}
+.dockEditor[hidden],
+.editorFile[hidden],
+.splitPaneSlot[hidden] {
+  display: none;
+}
+.wide .chatPane {
+  display: none;
+}
+.wide .sideDock {
+  flex: 1;
+}
+.dockHead {
+  height: 45px;
+  padding: 0 10px 0 16px;
+  font-size: 13px;
+  font-weight: 600;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+.dockHead button:first-of-type,
+.explorer .dockHead button:last-child {
+  margin-left: auto;
+}
+.explorer .dockHead button:first-child {
+  margin: 0;
+}
+.dockHead button,
+.readerBar button,
+.changeActions button,
+.calMode button {
+  color: var(--text-control);
+  padding: 6px;
+}
+.explorer {
+  padding: 0 9px;
+  width: 224px;
+}
+.explorer .dockHead {
+  margin: 0 -8px;
+  height: 58px;
+  padding-left: 10px;
+}
+.fileSearch {
+  padding: 8px 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  margin: 9px 4px 0;
+}
+.fileSearch input {
+  width: 100%;
+  font-size: 12px;
+  outline: none;
+}
+.fileSearch:focus-within {
+  border-color: var(--accent-ring);
+}
+.explorer h3 {
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+  display: block;
+  margin: 15px 8px 6px;
+}
+.tree,
+.dockScroll {
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll) transparent;
+  flex: 1;
+}
+.treeRow {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 6px;
+  font-size: 12px;
+  padding: 7px 5px;
+  border-radius: 7px;
+}
+.treeRow b,
+.treeRow svg:first-child {
+  width: 11px;
+  color: var(--muted);
+  flex: none;
+}
+.treeRow .folderIcon {
+  color: var(--accent-ink);
+}
+.treeRow .fileIcon {
+  color: var(--sug-3);
+}
+.treeRow.current {
+  background: var(--active);
+  color: var(--text-strong);
+  font-weight: 550;
+}
+.dockNote {
+  color: var(--muted);
+  padding: 16px;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.readerBar,
+.codeFoot {
+  flex: none;
+  font-size: 12px;
+  padding: 6px 12px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--line);
+  gap: 3px;
+}
+.readerBar span,
+.shellBar span {
+  margin-right: auto;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.readerBar span {
+  direction: rtl;
+  text-align: left;
+  unicode-bidi: plaintext;
+  color: var(--text);
+}
+.codeFoot {
+  border-top: 1px solid var(--line);
+  padding: 9px 14px;
+  gap: 13px;
+  font-size: 11px;
+}
+.codeFoot span:last-child,
+.dockStats span,
+.calMode button {
+  margin-left: auto;
+}
+.codeMount {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  user-select: text;
+}
+.codeMount .cm-editor {
+  height: 100%;
+  outline: none;
+  font-size: 13px;
+}
+.codeMount .cm-gutters,
+.codeMount .cm-panels {
+  color: var(--muted);
+  background: var(--surface-soft);
+  border-color: var(--line);
+}
+.codeMount .cm-scroller {
+  line-height: 1.7;
+  font-family: 'Cascadia Mono', Consolas, monospace;
+}
+.codeMount .cm-content {
+  padding: 10px 0;
+}
+.codeMount .cm-line {
+  padding: 0 12px;
+}
+.codeMount .cm-activeLine,
+.codeMount .cm-activeLineGutter {
+  background: var(--hover-soft);
+}
+.codeMount .cm-button {
+  display: inline-block;
+  padding: 3px 6px;
+}
+.codeMount .cm-search input {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--line);
+}
+.dockScroll {
+  padding: 14px 16px 24px;
+  user-select: text;
+}
+.dockStats,
+.calMode {
+  font-size: 12px;
+  color: var(--muted);
+  padding: 5px 0 14px;
+  gap: 8px;
+}
+.trace {
+  padding: 4px 5px;
+  font-size: 12px;
+}
+.trace > div {
+  position: relative;
+  border-left: 1px solid var(--line-strong);
+  padding: 0 0 22px 19px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  color: var(--text-soft);
+}
+.trace > div:last-child {
+  border: 0;
+}
+.trace b {
+  position: absolute;
+  top: 4px;
+  left: -5px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--line-strong);
+  box-shadow: 0 0 0 4px var(--surface);
+}
+.trace .ok b,
+.trace .success b,
+.trace .end b {
+  background: var(--live);
+}
+.trace .error b,
+.trace .warning b,
+.trace .approval b,
+.trace .patch b {
+  background: var(--accent);
+}
+.trace > div:first-child {
+  font-weight: 600;
+  color: var(--text-strong);
+}
+.trace small {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+  margin-top: 3px;
+  font-weight: 400;
+}
+.changeItem {
+  margin-bottom: 15px;
+  border: 1px solid var(--line-card);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--surface);
+}
+.changeActions {
+  justify-content: flex-start;
+  gap: 6px;
+  padding: 4px 8px;
+  border-top: 1px solid var(--line);
+}
+.changeActions button:last-child {
+  color: var(--accent-ink);
+}
+.dockScroll [role='alert'] {
+  padding: 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+}
+.shellDock {
+  flex: none;
+  height: clamp(170px, 30vh, 360px);
+  background: #171619;
+  color: #eee9e6;
+  border-top: 1px solid var(--line-strong);
+  padding: 0 14px 8px;
+  user-select: text;
+}
+.shellDock.large {
+  height: 65vh;
+}
+.shellBar {
+  height: 37px;
+  font-size: 12px;
+  gap: 9px;
+}
+.shellBar button {
+  padding: 4px;
+  color: #d1c9c1;
+}
+.shellBar button:hover:enabled {
+  background: #363336;
+}
+.shellBar span,
+.shellBar small {
+  font-size: 11px;
+  color: #b7b2ae;
+}
+.shellBody,
+.shellBody .xterm {
+  height: calc(100% - 37px);
+}
+.shellBody .xterm {
+  height: 100%;
+}
+.shellBody .xterm textarea {
+  padding: 0;
+  min-height: 0;
+}
+.cal {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  margin: 0 0 13px;
+  padding: 0 15px;
+}
+.cal .dockHead {
+  padding: 0;
+}
+.cal .dockHead button {
+  color: var(--accent-ink);
+}
+.cal .calValues {
+  gap: 20px;
+  margin-top: 14px;
+  font-size: 16px;
+}
+.calValues small {
+  color: var(--muted);
+  font-weight: 400;
+  font-size: 11px;
+}
+.cal p {
+  font-size: 12px;
+  line-height: 1.55;
+  margin: 10px 0;
+}
+.calMode {
+  padding: 4px 0 12px;
+  color: var(--text-soft);
+}
+.calMode svg {
+  color: var(--live);
+}
+.hasShell .welcome {
+  padding-bottom: 0;
+  justify-content: safe center;
+  overflow-y: auto;
+}
+.hasShell .landscape {
+  max-width: 240px;
+}
+.hasShell h1 {
+  font-size: 32px;
+  margin: 12px 0 18px;
+}
+.hasShell .suggestions {
+  margin: 8px 0;
+}
+.hasShell .conversation {
+  gap: 5px;
+  padding-bottom: 8px;
+}
+@container (max-width:620px) {
+  .controls {
+    flex-wrap: wrap;
+    gap: 1px;
+  }
+  .controls button {
+    padding: 6px;
+    gap: 5px;
+  }
+  .controls .model {
+    max-width: 42%;
+  }
+  .controls .mode {
+    font-size: 0;
+    gap: 1px;
+  }
+  .column {
+    width: 94%;
+  }
+  .welcome {
+    padding-bottom: 3vh;
+  }
+  .workspace h1 {
+    font-size: 32px;
+  }
+  .suggestions {
+    gap: 4px;
+  }
+  .suggestions button {
+    font-size: 11px;
+  }
+  .feed .patch summary {
+    gap: 4px;
+  }
+  .composer {
+    padding: 10px;
+  }
+}
+@media (max-width: 1150px) {
+  .workTabs button span {
+    display: none;
+  }
+  .split aside:not(.explorer) {
+    display: none;
+  }
+  .workTabs button {
+    padding: 8px;
+  }
+  .split .explorer {
+    width: 186px;
+  }
+}
+@media (max-width: 980px) {
+  .split:has(.explorer) .chatPane {
+    display: none;
+  }
+  .split:has(.explorer) .sideDock {
+    flex: 1;
+  }
+}
+

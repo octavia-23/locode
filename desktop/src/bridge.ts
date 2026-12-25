@@ -388,6 +388,45 @@ export const inferenceApi = {
       profilePath: string
       ready: boolean
     }>('inference', { op: 'prepareStrataPack', path }),
+  cudaRuntimeStatus: () =>
+    call<{
+      supported: boolean
+      installed: boolean
+      version: string
+      cudaVersion: string
+      installDir: string
+      serverPath?: string
+      missingFiles: string[]
+      installedBytes: number
+      downloadBytes: number
+      nvidiaDetected: boolean
+    }>('inference', { op: 'cudaRuntimeStatus' }),
+  installCudaRuntime: () =>
+    call<{
+      supported: boolean
+      installed: boolean
+      version: string
+      cudaVersion: string
+      installDir: string
+      serverPath?: string
+      missingFiles: string[]
+      installedBytes: number
+      downloadBytes: number
+      nvidiaDetected: boolean
+    }>('inference', { op: 'installCudaRuntime' }),
+  removeCudaRuntime: () =>
+    call<{
+      supported: boolean
+      installed: boolean
+      version: string
+      cudaVersion: string
+      installDir: string
+      serverPath?: string
+      missingFiles: string[]
+      installedBytes: number
+      downloadBytes: number
+      nvidiaDetected: boolean
+    }>('inference', { op: 'removeCudaRuntime' }),
 }
 
 export const chatsApi = {

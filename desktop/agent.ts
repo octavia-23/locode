@@ -152,6 +152,7 @@ const MAX_IMAGE_BYTES = 8 * 1024 * 1024
 const MAX_CHATS_BYTES = 32 * 1024 * 1024
 const MAX_WORKER_LOGS = 200
 const recentWorkerLogs: string[] = []
+let cudaInstallInFlight: Promise<unknown> | null = null
 
 function recordWorkerLog(level: string, text: string) {
   const line = `[${new Date().toISOString()}] [${level}] ${text}`.slice(0, 400)
@@ -1028,13 +1029,31 @@ async function handleInference(request: Record<string, any>) {
     }
     case 'cudaRuntimeStatus':
       return getCudaRuntimeStatus(dataDir)
-    case 'installCudaRuntime':
-      return installCudaRuntime(dataDir, {
+    case 'installCudaRuntime': {
+      if (cudaInstallInFlight) {
+        throw Error('CUDA runtime installation is already in progress.')
+      }
+      const run = installCudaRuntime(dataDir, {
         onProgress: (progress) => send('status', { text: progress.message, cudaRuntime: progress }),
       })
-    case 'removeCudaRuntime':
+      cudaInstallInFlight = run
+      try {
+        return await run
+      } finally {
+        cudaInstallInFlight = null
+      }
+    }
+    case 'removeCudaRuntime': {
+      if (cudaInstallInFlight) {
+        throw Error('Cannot remove CUDA runtime while an installation is in progress.')
+      }
+      const currentActive = activeModel()
+      if (currentActive && /cuda/i.test(currentActive.backend || '')) {
+        throw Error('Unload the active CUDA model before removing the managed CUDA runtime.')
+      }
       await removeCudaRuntime(dataDir)
       return getCudaRuntimeStatus(dataDir)
+    }
     default:
       throw Error(`Unknown inference operation: ${op}`)
   }

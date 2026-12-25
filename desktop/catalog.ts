@@ -2,7 +2,7 @@ import { OPTIMIZATION_PRESETS, type OptimizationMode, type FlashAttnMode } from 
 export * from './memory.js'
 import { createHash } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
-import { mkdir, readdir, rename, rm, stat, statfs } from 'node:fs/promises'
+import { copyFile, link, mkdir, readdir, rename, rm, stat, statfs } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -12,6 +12,8 @@ export type ModelFile = {
   file: string
   size: number
   digest: string
+  /** Optional local filename created as a hard link (or copy on cross-volume EXDEV) to this shared shard. */
+  linkAs?: string
 }
 
 export type ModelQuant = {
@@ -241,6 +243,56 @@ export const catalog: CatalogModel[] = [
         parts: [
           { file: 'Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf', size: 38232743776, digest: '6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04' },
           { file: 'Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf', size: 21760487616, digest: '537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e' },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'qwen4-35b-a3b-gsq-rco',
+    name: 'Qwen4 35B A3B GSQ-RCO',
+    publisher: 'ISTA-DASLab',
+    repo: 'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF',
+    revision: '5b8788d17dd22efd7ba0b78c05ac2d02ce35a121',
+    tag: 'MoE · shared n-gram',
+    file: 'Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf',
+    size: 37298401760,
+    digest: '6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033',
+    defaultQuant: 'IQ3_XXS',
+    quants: [
+      {
+        id: 'IQ3_XXS',
+        label: 'IQ3_XXS',
+        size: 37298401760,
+        parts: [
+          {
+            file: 'Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf',
+            size: 15537914144,
+            digest: '6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033',
+          },
+          {
+            file: 'ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf',
+            size: 21760487616,
+            digest: '537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e',
+            linkAs: 'Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf',
+          },
+        ],
+      },
+      {
+        id: 'IQ2_S',
+        label: 'IQ2_S',
+        size: 35146879456,
+        parts: [
+          {
+            file: 'Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf',
+            size: 13386391840,
+            digest: 'd7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11',
+          },
+          {
+            file: 'ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf',
+            size: 21760487616,
+            digest: '537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e',
+            linkAs: 'Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf',
+          },
         ],
       },
     ],
@@ -958,6 +1010,34 @@ async function downloadPart(
   return target
 }
 
+/**
+ * Links a split-GGUF shard filename (`targetPath`) to a shared canonical shard (`sourcePath`).
+ * Prefers a zero-copy NTFS/POSIX hard link; falls back to copying on cross-volume EXDEV.
+ */
+export async function ensureSharedShardLink(
+  sourcePath: string,
+  targetPath: string,
+  expectedSize: number,
+): Promise<'reused' | 'hardlinked' | 'copied'> {
+  if (sourcePath === targetPath) return 'reused'
+  const existing = await stat(targetPath).catch(() => null)
+  if (existing?.isFile() && existing.size === expectedSize) {
+    return 'reused'
+  }
+  await rm(targetPath, { force: true }).catch(() => {})
+  try {
+    await link(sourcePath, targetPath)
+    return 'hardlinked'
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code
+    if (code === 'EXDEV' || code === 'EPERM' || code === 'ENOTSUP') {
+      await copyFile(sourcePath, targetPath)
+      return 'copied'
+    }
+    throw err
+  }
+}
+
 export async function download(
   dir: string,
   model: { repo: string; revision: string; file: string; size: number; digest: string },
@@ -1035,6 +1115,9 @@ export async function download(
       },
       options,
     )
+    if (part.linkAs) {
+      await ensureSharedShardLink(saved, join(dir, basename(part.linkAs)), part.size)
+    }
     if (i === 0) primaryPath = saved
     completedBefore += part.size
   }

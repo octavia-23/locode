@@ -89,6 +89,11 @@ import {
 } from './local.js'
 import { checkDemo, createDemo } from './demos.js'
 import {
+  getCudaRuntimeStatus,
+  installCudaRuntime,
+  removeCudaRuntime,
+} from './cuda-runtime.js'
+import {
   resolveContext,
   resolveThinking,
   type EngineConfig,
@@ -1021,6 +1026,15 @@ async function handleInference(request: Record<string, any>) {
         onProgress: (text) => send('status', { text }),
       })
     }
+    case 'cudaRuntimeStatus':
+      return getCudaRuntimeStatus(dataDir)
+    case 'installCudaRuntime':
+      return installCudaRuntime(dataDir, {
+        onProgress: (progress) => send('status', { text: progress.message, cudaRuntime: progress }),
+      })
+    case 'removeCudaRuntime':
+      await removeCudaRuntime(dataDir)
+      return getCudaRuntimeStatus(dataDir)
     default:
       throw Error(`Unknown inference operation: ${op}`)
   }

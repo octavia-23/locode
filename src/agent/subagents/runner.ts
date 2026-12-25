@@ -4,7 +4,7 @@ import { createLLMProvider, isCloudProvider } from '../../providers/factory.js';
 import { ContextEngine } from '../context.js';
 import { toolRegistry, allTools } from '../../tools/index.js';
 import { extractToolCalls } from '../../utils/tool-parser.js';
-import { ToolDispatcher } from '../../engine/tool-dispatcher.js';
+import { ToolDispatcher, type PromptHandler } from '../../engine/tool-dispatcher.js';
 import { PermissionEngine } from '../../engine/permission-engine.js';
 import { redactSecrets } from '../../utils/secret-redactor.js';
 import {
@@ -33,16 +33,32 @@ export class SubagentRunner {
     const ephemeralContext = new ContextEngine(32768, config.context.cwd);
     ephemeralContext.setObjective(config.objective);
 
-    // Enforce readOnly: true for explorer and architect roles in PermissionEngine
+    // Enforce readOnly: true for explorer and architect roles in PermissionEngine.
+    // Strictly inherit parent approval policy (fail-closed: defaults to false, never hardcoded true).
     const isReadOnlyRole = role === 'explorer' || role === 'architect';
+    const effectiveAutoApprove = config.autoApprove ?? config.context.autoApprove ?? false;
+    const effectivePromptHandler: PromptHandler | undefined =
+      config.promptHandler ??
+      config.context.promptHandler ??
+      (config.context.confirmTool
+        ? {
+            confirmApproval: (toolName, args, reason) =>
+              config.context.confirmTool!(toolName, args, reason)
+          }
+        : undefined);
+    const effectiveContext = {
+      ...config.context,
+      autoApprove: effectiveAutoApprove,
+      promptHandler: effectivePromptHandler
+    };
     const permissionEngine = new PermissionEngine({
-      autoApprove: true,
+      autoApprove: effectiveAutoApprove,
       readOnly: isReadOnlyRole,
       allowNetwork: config.context.provider ? !isCloudProvider(config.context.provider) : true
     });
 
     const journal = config.journal || config.context.journal;
-    const dispatcher = new ToolDispatcher(permissionEngine, undefined, journal);
+    const dispatcher = new ToolDispatcher(permissionEngine, effectivePromptHandler, journal);
 
     if (journal) {
       await journal.recordEvent('subagent_spawned', {
@@ -186,10 +202,11 @@ export class SubagentRunner {
         const durableResult = await dispatcher.dispatch(
           toolDef,
           args,
-          config.context,
+          effectiveContext,
           callId,
           {
-            autoApprove: true,
+            autoApprove: effectiveAutoApprove,
+            approvalAvailable: Boolean(effectivePromptHandler?.confirmApproval),
             allowNetwork: config.context.provider ? !isCloudProvider(config.context.provider) : true
           }
         );

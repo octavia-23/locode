@@ -288,9 +288,13 @@ export class ToolDispatcher {
         throw new Error('Tool execution was cancelled before start');
       }
 
-      const effectiveContext: AgentContext = options?.signal
+      const baseContext: AgentContext = options?.signal
         ? { ...context, signal: options.signal }
         : context;
+      const effectiveContext: AgentContext =
+        toolName === 'delegate_task' && this.promptHandler && !baseContext.promptHandler
+          ? { ...baseContext, promptHandler: this.promptHandler }
+          : baseContext;
 
       const execResult = await tool.execute(cleanArgs, effectiveContext);
       resultText = execResult.result || '';

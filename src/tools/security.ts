@@ -21,7 +21,9 @@ const DEFAULT_BLOCKED_COMMANDS: RegExp[] = [
   // Windows equivalents of destructive operations
   /\b(format\s+[a-zA-Z]:|rd\s+\/s\s+\/q\s+(?:["']?[\\\/]["']?|[a-zA-Z]:[\\\/])|del\s+\/f\s+\/s\s+\/q\s+(?:["']?[\\\/]["']?|[a-zA-Z]:[\\\/]))/i,
   // Destructive git commands that wipe everything without rollback
-  /\bgit\s+clean\s+-[a-zA-Z]*x/i
+  /\bgit\s+clean\s+-[a-zA-Z]*x/i,
+  // Raw block-device writes via dd (e.g. dd if=/dev/zero of=/dev/sda)
+  /\bdd\b[^\r\n]*\bof\s*=\s*\/dev\/(?!null\b|zero\b|full\b|urandom\b|random\b|stdout\b|stderr\b)/i
 ];
 
 function stripSurroundingQuotes(token: string): string {
@@ -113,6 +115,12 @@ function isDangerousDeletionTarget(rawTarget: string): boolean {
  * Unwraps common command prefix wrappers (env, sudo, command, exec, nohup, nice, env assignments)
  * and detects destructive recursive/forced deletion targeting root, home, drive roots, or wildcards.
  */
+function normalizeEscapedCommandName(rawToken: string): string {
+  // Collapse shell backslash escapes inside command names (e.g. `r\m` -> `rm`, `\rm` -> `rm`)
+  const unescaped = rawToken.replace(/\\(.)/g, '$1');
+  return path.basename(unescaped).toLowerCase().replace(/\.(exe|cmd|bat)$/i, '');
+}
+
 function isDestructiveRmOrRemoveItem(command: string): boolean {
   const tokens = tokenizeSimpleShell(command);
   let i = 0;
@@ -145,7 +153,7 @@ function isDestructiveRmOrRemoveItem(command: string): boolean {
   }
 
   if (i >= tokens.length) return false;
-  const cmdName = path.basename(tokens[i]).toLowerCase().replace(/\.(exe|cmd|bat)$/i, '');
+  const cmdName = normalizeEscapedCommandName(tokens[i]);
 
   // POSIX rm (including flag-separated `-r -f`, combined `-fr`/`-rf`, `--recursive --force`, quoted targets)
   if (cmdName === 'rm') {
@@ -207,6 +215,17 @@ function isDestructiveRmOrRemoveItem(command: string): boolean {
     }
     if (recursive && force && targets.some(isDangerousDeletionTarget)) {
       return true;
+    }
+  }
+
+  // POSIX `find <target> ... -delete`
+  if (cmdName === 'find') {
+    const hasDelete = tokens.slice(i + 1).some(tok => tok === '-delete');
+    if (hasDelete) {
+      const targetTokens = tokens.slice(i + 1).filter(tok => !tok.startsWith('-'));
+      if (targetTokens.some(isDangerousDeletionTarget)) {
+        return true;
+      }
     }
   }
 
@@ -664,7 +683,9 @@ export function classifyCommandSecurity(command: string, depth: number = 0): Com
   // 6. ASK list: High-risk command patterns that require explicit user approval
   const dangerousPatterns = [
     { pattern: /\b(rm|del|rd|rmdir|remove-item|ri|erase)\b/i, reason: 'File deletion command' },
-    { pattern: /\bgit\s+(reset\s+--hard|clean\s+-fd|push\s+--force)/i, reason: 'Destructive Git operation' },
+    { pattern: /\bfind\b[^\r\n]*\s-delete\b/i, reason: 'Recursive find -delete command' },
+    { pattern: /\bgit\s+(reset\s+--hard|clean\s+-fd|push\s+(?:[^\r\n]*\s)?(?:-f|--force)(?:\s|$))/i, reason: 'Destructive Git operation' },
+    { pattern: /\bdd\b[^\r\n]*\bof=/i, reason: 'Low-level dd write operation' },
     { pattern: /\b(chmod|chown|attrib)\b/i, reason: 'Permission/Attribute modification' },
     { pattern: /\b(curl|wget)\b.*\|\s*(sh|bash|powershell|pwsh|cmd)/i, reason: 'Piped remote script execution' },
     { pattern: /\b(npm\s+publish|pnpm\s+publish|yarn\s+publish)\b/i, reason: 'Package publish operation' },

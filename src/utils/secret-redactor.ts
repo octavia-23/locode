@@ -201,6 +201,7 @@ export function redactSecrets(text: string): string {
   );
 
   // 2. Specific API key patterns
+  redacted = redacted.replace(/\b(?:sk|rk)_(?:live|test)_[0-9a-zA-Z]{16,}\b/g, '[REDACTED_SECRET]');
   redacted = redacted.replace(/\bsk-ant-[a-zA-Z0-9_\-]{20,}\b/g, '[REDACTED_SECRET]');
   redacted = redacted.replace(/\bsk-or-v1-[a-zA-Z0-9]{20,}\b/g, '[REDACTED_SECRET]');
   redacted = redacted.replace(/\bsk-(?:proj-)?[a-zA-Z0-9_\-]{20,}\b/g, '[REDACTED_SECRET]');
@@ -216,7 +217,13 @@ export function redactSecrets(text: string): string {
   redacted = redacted.replace(/\bxox[baprs]-[0-9a-zA-Z]{10,48}\b/g, '[REDACTED_SECRET]');
   redacted = redacted.replace(/\b(?:AKIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}\b/g, '[REDACTED_SECRET]');
 
-  // 3. Authorization Bearer tokens
+  // 3. Credentialed URLs (postgres://user:pass@host/db, redis://, mongodb+srv://, mysql://, etc.)
+  redacted = redacted.replace(
+    /\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|mssql|https?):\/\/[^\s:@\/'"]+:)[^\s@\/'"]+(@)/gi,
+    '$1[REDACTED_SECRET]$2'
+  );
+
+  // 4. Authorization Bearer tokens
   redacted = redacted.replace(/\bBearer\s+[a-zA-Z0-9_\-\.]{15,}\b/gi, 'Bearer [REDACTED_SECRET]');
 
   // 4. Generic key/token/password assignments (e.g. password = "...", api_key: "...", Password: password = "...")

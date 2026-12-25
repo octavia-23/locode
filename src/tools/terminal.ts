@@ -5,6 +5,7 @@ import { resolveSafePath, classifyCommandSecurity, isDangerousCommand } from './
 import { isCloudProvider } from '../providers/factory.js';
 import { CodeVerifier } from '../agent/verifier.js';
 import { HarnessExecutionProfile } from '../runtime/profiles.js';
+import { redactSecrets } from '../utils/secret-redactor.js';
 
 export interface SandboxResolution {
   command: string;
@@ -301,7 +302,7 @@ export const runCommandTool: ToolDefinition = {
       const rawOutput = (allChunks.join('') || result?.all || `${result?.stdout || ''}\n${result?.stderr || ''}`).trim();
       const exitCode = result?.exitCode ?? (timedOut || cancelled ? 1 : 0);
 
-      let trimmedOutput = rawOutput;
+      let trimmedOutput = redactSecrets(rawOutput);
       const isCloud = isCloudProvider(context?.provider);
       const MAX_CMD_CHARS = isCloud || (context?.numCtx && context.numCtx >= 65536) ? 35000 : 4000;
       if (trimmedOutput.length > MAX_CMD_CHARS) {

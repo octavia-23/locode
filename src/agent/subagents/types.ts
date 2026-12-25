@@ -1,5 +1,6 @@
 import { AgentContext } from '../../types.js';
 import { ExecutionJournal } from '../../journal/journal.js';
+import type { PromptHandler } from '../../engine/tool-dispatcher.js';
 
 export type SubagentRole = 'explorer' | 'architect' | 'verifier';
 
@@ -7,6 +8,8 @@ export interface SubagentSessionConfig {
   role: SubagentRole;
   objective: string;
   context: AgentContext;
+  autoApprove?: boolean;
+  promptHandler?: PromptHandler;
   maxSteps?: number;
   allowedTools?: string[];
   initialContext?: string;

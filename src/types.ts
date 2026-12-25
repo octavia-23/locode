@@ -52,6 +52,7 @@ import { HardwareProfile } from './hardware/detector.js';
 import { LlamaRuntimeConfig } from './runtime/profiles.js';
 import type { StagnationThresholds } from './agent/stagnation.js';
 import type { ChatProviderResponse } from './providers/types.js';
+import type { PromptHandler } from './engine/tool-dispatcher.js';
 
 export type ProviderType =
   | 'ollama'
@@ -79,6 +80,7 @@ export interface AgentContext {
   onReasoning?: (token: string) => void;
   onUsage?: (usage: NonNullable<ChatProviderResponse['usage']>) => void;
   confirmTool?: (name: string, args: Record<string, unknown>, reason?: string) => Promise<boolean>;
+  promptHandler?: PromptHandler;
   thinkingLevel?: ThinkingLevel;
   cwd: string;
   autoApprove: boolean;

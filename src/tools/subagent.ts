@@ -29,6 +29,8 @@ export const delegateTaskTool: ToolDefinition = {
       role: args.role,
       objective: args.prompt,
       maxSteps: args.maxSteps,
+      autoApprove: context.autoApprove,
+      promptHandler: context.promptHandler,
       context
     });
 

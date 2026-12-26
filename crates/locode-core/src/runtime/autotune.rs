@@ -19,9 +19,6 @@ use std::collections::BTreeSet;
 
 pub const DEFAULT_AGENT_CACHE_REUSE: usize = 256;
 
-const DENSE_FFN_DEFAULT_RATIO: f64 = 0.62;
-const BYTES_PER_MIB: f64 = 1_048_576.0;
-
 /// Narrow runtime-capabilities snapshot matching `desktop/local.ts::ServerCapabilities`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,177 +104,67 @@ pub struct TensorOverridePlan {
     pub source: TensorOverrideSource,
 }
 
-fn format_decade_range(lo: usize, hi: usize) -> String {
-    if lo == hi {
-        return lo.to_string();
-    }
-    let prefix = if lo >= 10 {
-        (lo / 10).to_string()
-    } else {
-        String::new()
-    };
-    let d_lo = lo % 10;
-    let d_hi = hi % 10;
-    if d_hi == d_lo + 1 {
-        format!("{prefix}[{d_lo}{d_hi}]")
-    } else {
-        format!("{prefix}[{d_lo}-{d_hi}]")
-    }
-}
-
+/// Delegates to `runtime::tensors::format_layer_alternation`.
 pub fn format_layer_alternation(layers: &[usize]) -> String {
-    let mut unique: Vec<usize> = layers.to_vec();
-    unique.sort_unstable();
-    unique.dedup();
-    if unique.is_empty() {
-        return String::new();
-    }
-    if unique.len() == 1 {
-        return unique[0].to_string();
-    }
-    let mut alts = Vec::new();
-    let mut i = 0;
-    while i < unique.len() {
-        let start = unique[i];
-        let mut end = start;
-        while i + 1 < unique.len() && unique[i + 1] == end + 1 {
-            i += 1;
-            end = unique[i];
-        }
-        let mut cur = start;
-        while cur <= end {
-            let decade_end = end.min((cur / 10) * 10 + 9);
-            alts.push(format_decade_range(cur, decade_end));
-            cur = decade_end + 1;
-        }
-        i += 1;
-    }
-    if alts.len() == 1 {
-        alts.remove(0)
-    } else {
-        format!("({})", alts.join("|"))
-    }
+    crate::runtime::tensors::format_layer_alternation(layers)
 }
 
-fn estimate_dense_ffn_ratio(input: &TensorOverridePlanInput) -> f64 {
-    let (Some(emb), Some(ffn_len)) = (input.embedding_length, input.feed_forward_length) else {
-        return DENSE_FFN_DEFAULT_RATIO;
-    };
-    if emb == 0 || ffn_len == 0 {
-        return DENSE_FFN_DEFAULT_RATIO;
-    }
-    let emb_f = emb as f64;
-    let n_head = input.attention_head_count.filter(|&n| n > 0).unwrap_or(32) as f64;
-    let n_head_kv = input
-        .attention_head_count_kv
-        .filter(|&n| n > 0)
-        .map(|n| n as f64)
-        .unwrap_or(n_head);
-    let default_head_dim = (emb_f / n_head).round().max(16.0);
-    let key_dim = input
-        .key_length
-        .filter(|&n| n > 0)
-        .map(|n| n as f64)
-        .unwrap_or(default_head_dim);
-    let val_dim = input
-        .value_length
-        .filter(|&n| n > 0)
-        .map(|n| n as f64)
-        .unwrap_or(key_dim);
-    let attn_per_layer = emb_f
-        * (n_head * key_dim + n_head_kv * key_dim + n_head_kv * val_dim + n_head * key_dim)
-        + 2.0 * emb_f;
-    let ffn_per_layer = 3.0 * emb_f * ffn_len as f64;
-    let embed_and_head = emb_f * (emb_f * 16.0).max(32_000.0) * 2.0;
-    let total_ffn = input.total_layers as f64 * ffn_per_layer;
-    let total_attn_and_embed = input.total_layers as f64 * attn_per_layer + embed_and_head;
-    let raw = total_ffn / (total_attn_and_embed + total_ffn).max(1.0);
-    raw.clamp(0.35, 0.75)
-}
-
+/// Delegates dense FFN `-ot` tensor-spill planning to `runtime::tensors::plan_tensor_overrides`.
 pub fn plan_tensor_overrides(input: &TensorOverridePlanInput) -> Option<TensorOverridePlan> {
-    if input.is_moe == Some(true) {
-        return None;
-    }
-    if input.layout.as_ref().is_some_and(|l| l.experts > 0.0) {
-        return None;
-    }
-    if input.total_layers == 0
-        || !input.weights_mb.is_finite()
-        || input.weights_mb <= 0.0
-        || !input.vram_budget_mb.is_finite()
-        || input.vram_budget_mb <= 0.0
-        || !input.fixed_gpu_mb.is_finite()
-        || input.fixed_gpu_mb < 0.0
-    {
-        return None;
-    }
-
-    let overflow_mb = input.weights_mb + input.fixed_gpu_mb - input.vram_budget_mb;
-    if overflow_mb <= 0.0 || input.fixed_gpu_mb >= input.vram_budget_mb {
-        return None;
-    }
-
-    let mut source = TensorOverrideSource::Estimated;
-    let mut layer_entries: Vec<(usize, f64)> = Vec::new();
-    if let Some(ffn) = input.layout.as_ref().and_then(|l| l.ffn.as_ref()) {
-        for layer in 0..input.total_layers {
-            let bytes = ffn.get(layer).copied().unwrap_or(0.0);
-            if bytes > 0.0 {
-                layer_entries.push((layer, bytes / BYTES_PER_MIB));
-            }
-        }
-        if !layer_entries.is_empty() {
-            source = TensorOverrideSource::Layout;
-        }
-    }
-    if layer_entries.is_empty() {
-        let ratio = estimate_dense_ffn_ratio(input);
-        let per_layer_mb = (input.weights_mb * ratio) / input.total_layers as f64;
-        if !per_layer_mb.is_finite() || per_layer_mb <= 0.0 {
-            return None;
-        }
-        layer_entries = (0..input.total_layers)
-            .map(|layer| (layer, per_layer_mb))
-            .collect();
-    }
-
-    layer_entries.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let mut chosen = Vec::new();
-    let mut spilled_mb = 0.0;
-    for (layer, mb) in layer_entries {
-        chosen.push(layer);
-        spilled_mb += mb;
-        if spilled_mb >= overflow_mb {
-            break;
-        }
-    }
-    if chosen.is_empty() {
-        return None;
-    }
-    let kept_gpu_weights_mb = ((input.weights_mb - spilled_mb).max(0.0) * 10.0).round() / 10.0;
-    let rounded_spilled_mb = (input.weights_mb.min(spilled_mb) * 10.0).round() / 10.0;
-    let estimated_gpu_mb = ((kept_gpu_weights_mb + input.fixed_gpu_mb) * 10.0).round() / 10.0;
-    let fits_vram = estimated_gpu_mb <= input.vram_budget_mb;
-    if !fits_vram {
-        return None;
-    }
-
-    chosen.sort_unstable();
-    let layer_pattern = format_layer_alternation(&chosen);
-    if layer_pattern.is_empty() {
-        return None;
-    }
-    let pattern = format!(r"^blk\.{layer_pattern}\.ffn_(gate|up|down|gate_up)\.");
+    let layout = input
+        .layout
+        .as_ref()
+        .map(|l| crate::runtime::tensors::TensorLayout {
+            count: l.count as u64,
+            bytes: l.bytes.max(0.0) as u64,
+            experts: l.experts.max(0.0) as u64,
+            layers: l.layers.iter().map(|&v| v.max(0.0) as u64).collect(),
+            routed: l.routed.iter().map(|&v| v.max(0.0) as u64).collect(),
+            ffn: l
+                .ffn
+                .as_ref()
+                .map(|vec| vec.iter().map(|&v| v.max(0.0) as u64).collect()),
+            groups: l
+                .groups
+                .iter()
+                .map(|(k, &v)| (k.clone(), v.max(0.0) as u64))
+                .collect(),
+            types: l
+                .types
+                .iter()
+                .map(|(k, &v)| (k.clone(), v.max(0.0) as u64))
+                .collect(),
+        });
+    let plan = crate::runtime::tensors::plan_tensor_overrides(
+        &crate::runtime::tensors::TensorOverridePlanInput {
+            weights_mb: input.weights_mb,
+            total_layers: input.total_layers,
+            vram_budget_mb: input.vram_budget_mb,
+            fixed_gpu_mb: input.fixed_gpu_mb,
+            layout,
+            embedding_length: input.embedding_length.map(|v| v as u64),
+            feed_forward_length: input.feed_forward_length.map(|v| v as u64),
+            attention_head_count: input.attention_head_count.map(|v| v as u64),
+            attention_head_count_kv: input.attention_head_count_kv.map(|v| v as u64),
+            key_length: input.key_length.map(|v| v as u64),
+            value_length: input.value_length.map(|v| v as u64),
+            is_moe: input.is_moe,
+        },
+    )?;
     Some(TensorOverridePlan {
-        args: vec!["-ot".to_string(), format!("{pattern}=CPU")],
-        patterns: vec![pattern],
-        spilled_layers: chosen,
-        spilled_mb: rounded_spilled_mb,
-        estimated_gpu_mb,
-        kept_gpu_weights_mb,
-        fits_vram,
-        source,
+        args: plan.args,
+        patterns: plan.patterns,
+        spilled_layers: plan.spilled_layers,
+        spilled_mb: plan.spilled_mb,
+        estimated_gpu_mb: plan.estimated_gpu_mb,
+        kept_gpu_weights_mb: plan.kept_gpu_weights_mb,
+        fits_vram: plan.fits_vram,
+        source: match plan.source {
+            crate::runtime::tensors::TensorOverrideSource::Layout => TensorOverrideSource::Layout,
+            crate::runtime::tensors::TensorOverrideSource::Estimated => {
+                TensorOverrideSource::Estimated
+            }
+        },
     })
 }
 

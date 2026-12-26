@@ -20,10 +20,6 @@ pub const CONTEXT_PRESETS: [usize; 7] = [4096, 8192, 16384, 32768, 65536, 131072
 pub const MIN_CONTEXT: usize = 2048;
 pub const MAX_CONTEXT: usize = 262144;
 
-const GGUF_MAGIC: &[u8; 4] = b"GGUF";
-const MIN_SUPPORTED_GGUF_VERSION: u32 = 2;
-const MAX_TOLERATED_GGUF_VERSION: u32 = 10;
-
 #[derive(Debug, Error)]
 pub enum CatalogError {
     #[error("Context size must be an integer between 2048 and 262144 tokens.")]
@@ -1422,36 +1418,17 @@ fn model_tokens(file_name: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Narrow GGUF magic/version check mirroring `desktop/gguf.ts::validateGGUFHeader`.
-/// Coordinator can delegate to `runtime::gguf::validate_gguf_header` after merge.
+/// GGUF magic/version check delegating to `runtime::gguf::validate_gguf_header`.
 pub fn check_gguf_header(path: &Path, skip_extension_check: bool) -> Result<(), CatalogError> {
-    if !skip_extension_check {
-        let is_gguf = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-        if !is_gguf {
-            return Err(CatalogError::NotGgufFile);
-        }
-    }
-    let mut file = File::open(path)?;
-    let mut header = [0u8; 8];
-    let mut read = 0usize;
-    while read < header.len() {
-        let n = file.read(&mut header[read..])?;
-        if n == 0 {
-            break;
-        }
-        read += n;
-    }
-    if read < 8 || &header[0..4] != GGUF_MAGIC {
-        return Err(CatalogError::InvalidGgufHeader);
-    }
-    let version = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-    if !(MIN_SUPPORTED_GGUF_VERSION..=MAX_TOLERATED_GGUF_VERSION).contains(&version) {
-        return Err(CatalogError::InvalidGgufHeader);
-    }
-    Ok(())
+    crate::runtime::gguf::validate_gguf_header(path, skip_extension_check).map_err(
+        |err| match err {
+            crate::runtime::gguf::GgufError::Io(io_err) => CatalogError::Io(io_err),
+            crate::runtime::gguf::GgufError::Corrupt(msg) if msg.contains("Choose a GGUF file") => {
+                CatalogError::NotGgufFile
+            }
+            _ => CatalogError::InvalidGgufHeader,
+        },
+    )
 }
 
 pub fn find_mmproj_for_model(model_path: &Path) -> Option<PathBuf> {
@@ -1550,7 +1527,7 @@ pub struct Sha256Check {
 }
 
 /// Streaming FIPS 180-4 SHA-256 hasher so multi-GB GGUF files verify with bounded memory.
-struct StreamingSha256 {
+pub(crate) struct StreamingSha256 {
     state: [u32; 8],
     buffer: [u8; 64],
     buf_len: usize,
@@ -1569,7 +1546,7 @@ const SHA256_K: [u32; 64] = [
 ];
 
 impl StreamingSha256 {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: [
                 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
@@ -1626,7 +1603,7 @@ impl StreamingSha256 {
         state[7] = state[7].wrapping_add(hh);
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
         self.total_len = self.total_len.wrapping_add(data.len() as u64);
         if self.buf_len > 0 {
             let take = (64 - self.buf_len).min(data.len());
@@ -1650,7 +1627,7 @@ impl StreamingSha256 {
         }
     }
 
-    fn finish_hex(mut self) -> String {
+    pub(crate) fn finish_hex(mut self) -> String {
         let bit_len = self.total_len.wrapping_mul(8);
         self.buffer[self.buf_len] = 0x80;
         self.buf_len += 1;
@@ -1775,7 +1752,7 @@ pub fn ensure_shared_shard_link(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::journal::sha256_hex;
+    use crate::util::sha256_hex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);

@@ -5,6 +5,7 @@ pub mod desktop_store;
 pub mod git_checkpoint;
 pub mod journal;
 pub mod memory;
+pub mod runtime;
 pub mod secret_redactor;
 pub mod security;
 pub mod types;

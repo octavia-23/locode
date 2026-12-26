@@ -52,3 +52,45 @@ npx tsx scripts/coding-bench.ts \
   --ctx 65536 \
   --json coding-bench-results.json
 ```
+
+---
+
+## Lossless Decode Speed Sweep (Qwen4 35B A3B GSQ-RCO `IQ3_XXS`, RTX 4050 6 GB)
+
+Two controlled single-variable sweeps (16 configs, `-c 65536`, `CUDA0`, `--lazy-mode on --no-repack --load-mode mmap`, `thinking: off`) followed by full 5-task `scripts/coding-bench.ts` validation of the top speculative candidates.
+
+### Real 5-Task Agentic Coding Validation (`scripts/coding-bench.ts`)
+
+| Config | Pass@1 | Hidden Grader | Tools (Fail) | Gen Tok | Wall Time | Prompt tok/s | Agg Decode tok/s | Draft Acceptance (Wasted) | Peak VRAM (Free) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Baseline (no spec)** | **5 / 5** | 5 / 5 | 30 (4) | 13,431 | **1,032.8s** | — | ~20.8 (micro) | n/a | ~4,593 MiB (1,328) |
+| **`ngram-mod` (`n-match=24`)** | 4 / 5 | 5 / 5 | 52 (14) | 15,065 | 1,282.2s | 107.47 | **20.11** | 4,327 / 9,887 (43.8%, 5,560 wasted) | 4,824 MiB (1,097) |
+| **`ngram-simple` (`n=12, m=48`)** | **5 / 5** | 5 / 5 | 37 (5) | 15,401 | 1,405.4s | 106.04 | **15.43** | 3,370 / 16,500 (20.4%, 13,130 wasted) | 4,894 MiB (1,027) |
+
+> **Key takeaway:** Single-file verbatim copy microbenchmarks overstated n-gram speculation (`43.26–44.21 tok/s`, 2.1× baseline). On real multi-turn agentic coding with 34/41 MoE layers on CPU, verifying false-positive draft batches erased the gain: `ngram-simple` dropped aggregate decode by **-26%** (`15.43 tok/s`), while `ngram-mod` (`n-match=24`) broke even (`20.11 tok/s`, with acceptance inflated by a test-edit flip loop on `retry-queue-scheduler` that subsequently drove the real `CLOSED → OPEN → HALF-OPEN → LOCKED` edit circuit breaker in `src/engine/recovery-controller.ts` and `src/engine/turn-executor.ts`).
+
+### Controlled Microbenchmark Highlights (`novel_code` / `repo_edit`, 384 gen tokens)
+
+| Config | `novel_code` tok/s | `repo_edit` tok/s | Edit Draft Acc | Min VRAM Free |
+| :--- | :---: | :---: | :---: | :---: |
+| `draft-mtp,ngram-mod` (`n-max=2, n-match=24`) | 19.46 | **46.19** | 343 / 354 (96.9%) | 618 MiB |
+| `ngram-simple` (`n=12, m=48`) | 20.44 | 44.21 | 326 / 326 (100%) | 1,294 MiB |
+| `ngram-mod` (`n-match=12`) | 19.28 | 43.54 | 300 / 320 (93.8%) | 1,263 MiB |
+| `ngram-mod` (`n-match=24`) | 20.46 | 43.26 | 284 / 284 (100%) | 1,294 MiB |
+| `nc33` + `ngram-mod 24` | 20.22 | 42.05 | 284 / 284 (100%) | 994 MiB |
+| `nc32` + `ngram-mod 24` | 17.90 | 41.17 | 284 / 284 (100%) | 640 MiB |
+| `-t 10` / `-t 12` + `ngram-mod 24` | 18.37 / 13.81 | 43.00 / 37.35 | 284 / 284 (100%) | 1,294 / 1,268 MiB |
+| `--poll 100` + `ngram-mod 24` | 18.42 | 39.18 | 284 / 284 (100%) | 1,284 MiB |
+| `draft-mtp` (`n-max=2`) | 19.68 | 24.35 | 251 / 263 (95.4%) | 658 MiB |
+| `draft-mtp` (`n-max=1`) | 20.06 | 23.23 | 189 / 193 (97.9%) | 658 MiB |
+| **Baseline (`-t 8 --n-cpu-moe 34 q4_0` KV)** | **20.95** | 20.85 | n/a | **1,328 MiB** |
+| `q8_0` KV (`-t 8 --n-cpu-moe 34`) | 19.51 | 20.58 | n/a | 928 MiB |
+| `-t 6` / `-t 4` (`--cpu-strict 1 --prio 2`) | 18.72 / 17.57 | 18.66 / 16.94 | n/a | 1,328 MiB |
+| `--moe-cache-fit` (forced `-cmoe`, `cpu-share=0`) | 10.56 | 7.48 | n/a | 1,758 MiB |
+
+### Locked Defaults for RTX 4050 (6 GB VRAM) + i5-13420H
+- `--n-cpu-moe 34` (strictly beats `32`, `33`, `35`, and `37`)
+- `-t 8` (strictly beats `4`, `6`, `10`, and `12`)
+- `--cache-type-k q4_0 --cache-type-v q4_0` (beats `q8_0` on both speed and +400 MiB VRAM)
+- Default `--poll 50` (beats `100`), speculative decoding **off** by default (optional `ngram-mod` for heavy verbatim-copy sessions; avoid `--moe-cache-fit` on 6 GB + 16 GB RAM).
+- Hybrid Qwen4 context note: `llama-server b13598` disables `--cache-reuse 256` automatically on this architecture (`srv load_model: cache_reuse is not supported by this context`).

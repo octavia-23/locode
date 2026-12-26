@@ -1,7 +1,7 @@
 //! Locode command-line interface (`locode`).
 //!
 //! Preserves all CLI flags from `src/cli.ts`, keeps `--version`/`--help` ultra-fast,
-//! and exposes a clean `CliRuntime` seam ready to plug into `locode_core::agent::loop_runner::AgentLoop`.
+//! and wires the native Rust CLI directly to `locode_core::agent::loop_runner::AgentLoop`.
 
 mod commands;
 mod diff_viewer;
@@ -9,18 +9,24 @@ mod prompt;
 mod renderer;
 mod theme;
 
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use clap::Parser;
+use locode_core::agent::loop_runner::{AgentEvent, AgentEventSink, AgentLoop};
 use locode_core::agent::verifier::CodeVerifier;
 use locode_core::config::{
     default_global_env_path, get_api_key_for_provider, get_env_key_name_for_provider,
     identify_provider_from_api_key, load_environment_variables, mask_api_key,
     save_api_key_to_global_env,
 };
+use locode_core::engine::tool_dispatcher::{DispatchFuture, PromptHandler};
 use locode_core::git_checkpoint::CheckpointManager;
 use locode_core::hardware::{HardwareDetector, HardwareProfile};
+use locode_core::mcp::McpConfigFile;
 use locode_core::memory::SessionMemory;
 use locode_core::providers::factory::{
     get_default_context_for_provider, get_default_model_for_provider, is_cloud_provider,
@@ -32,8 +38,9 @@ use locode_core::runtime::profiles::{
     InferenceProfileName,
 };
 use locode_core::tools::index::canonical_tool_schemas;
-use locode_core::types::{AgentContext, AgentMode, ProviderType};
+use locode_core::types::{AgentContext, AgentMode, CommandProgress, ProviderType};
 use locode_core::LOCODE_VERSION;
+use serde_json::{Map, Value};
 
 use crate::commands::{
     dispatch_slash_line, format_help, parse_context_option, CommandExecutor, CommandOutcome,
@@ -150,13 +157,253 @@ pub struct SessionStats {
     pub total_duration_ms: u64,
 }
 
-/// Seam ready to connect directly to `locode_core::agent::loop_runner::AgentLoop`
-/// once Milestone 5C merges. No fake/mock execution exists in production paths.
+/// Optional override seam for custom/test prompt runners.
+/// When unset (the default), [`CliRuntime`] executes directly via [`AgentLoop`].
 pub trait AgentRunner {
     fn run_prompt(&mut self, prompt: &str, context: &AgentContext) -> Result<String, String>;
 }
 
-/// CLI runtime state tying `locode-core` modules to slash commands and the REPL loop.
+/// Shared streaming state updated by the [`AgentEventSink`] attached to [`AgentLoop`].
+#[derive(Default)]
+struct CliEventState {
+    streamed_tokens: AtomicUsize,
+    mid_stream_line: AtomicBool,
+    in_reasoning: AtomicBool,
+    emit_to_terminal: AtomicBool,
+}
+
+impl CliEventState {
+    fn new(emit_to_terminal: bool) -> Arc<Self> {
+        Arc::new(Self {
+            streamed_tokens: AtomicUsize::new(0),
+            mid_stream_line: AtomicBool::new(false),
+            in_reasoning: AtomicBool::new(false),
+            emit_to_terminal: AtomicBool::new(emit_to_terminal),
+        })
+    }
+
+    fn reset_turn(&self) {
+        self.streamed_tokens.store(0, Ordering::SeqCst);
+        self.mid_stream_line.store(false, Ordering::SeqCst);
+        self.in_reasoning.store(false, Ordering::SeqCst);
+    }
+
+    fn flush_line_if_needed(&self) {
+        if self.mid_stream_line.swap(false, Ordering::SeqCst)
+            || self.in_reasoning.swap(false, Ordering::SeqCst)
+        {
+            println!();
+            let _ = io::stdout().flush();
+        }
+    }
+}
+
+/// Interactive terminal approval & progress handler wired into [`AgentLoop`].
+struct CliPromptHandler {
+    event_state: Arc<CliEventState>,
+}
+
+impl PromptHandler for CliPromptHandler {
+    fn confirm_approval<'a>(
+        &'a self,
+        tool_name: &'a str,
+        args: &'a Map<String, Value>,
+        reason: Option<&'a str>,
+    ) -> DispatchFuture<'a, bool> {
+        let tool_name = tool_name.to_string();
+        let args = args.clone();
+        let reason = reason.map(ToString::to_string);
+        let event_state = Arc::clone(&self.event_state);
+        Box::pin(async move {
+            event_state.flush_line_if_needed();
+            let renderer = TerminalRenderer::new();
+            let theme = renderer.theme();
+            println!(
+                "\n  {} {}",
+                theme.warning("!"),
+                theme.strong(&format!("Approval required for tool: {tool_name}"))
+            );
+            if let Some(ref why) = reason {
+                if !why.trim().is_empty() {
+                    println!("    {}", theme.muted(why));
+                }
+            }
+            if !args.is_empty() {
+                if let Ok(pretty) = serde_json::to_string_pretty(&Value::Object(args)) {
+                    for line in pretty.lines().take(20) {
+                        println!("    {}", theme.secondary(line));
+                    }
+                }
+            }
+            print!("  {} ", theme.accent("Allow execution? [y/N]:"));
+            let _ = io::stdout().flush();
+            let mut input = String::new();
+            match io::stdin().read_line(&mut input) {
+                Ok(_) => matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
+                Err(_) => false,
+            }
+        })
+    }
+
+    fn on_before_approval(&self) {
+        self.event_state.flush_line_if_needed();
+    }
+
+    fn on_execution_started(&self, tool_name: &str, args: &Map<String, Value>) {
+        if !self.event_state.emit_to_terminal.load(Ordering::SeqCst) {
+            return;
+        }
+        self.event_state.flush_line_if_needed();
+        let renderer = TerminalRenderer::new();
+        print!(
+            "{}",
+            renderer.format_tool_call(tool_name, &Value::Object(args.clone()))
+        );
+        let _ = io::stdout().flush();
+    }
+
+    fn on_progress(&self, progress: CommandProgress) {
+        if !self.event_state.emit_to_terminal.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(last) = progress.last_output.filter(|s| !s.trim().is_empty()) {
+            let renderer = TerminalRenderer::new();
+            println!(
+                "    {}",
+                renderer.theme().dim(&format!(
+                    "[{:.1}s] {}",
+                    progress.elapsed_ms as f64 / 1000.0,
+                    last.trim()
+                ))
+            );
+        }
+    }
+}
+
+fn build_cli_event_sink(event_state: Arc<CliEventState>) -> AgentEventSink {
+    Arc::new(move |event: AgentEvent| {
+        if !event_state.emit_to_terminal.load(Ordering::SeqCst) {
+            if matches!(event, AgentEvent::Token { .. }) {
+                event_state.streamed_tokens.fetch_add(1, Ordering::SeqCst);
+            }
+            return;
+        }
+        let renderer = TerminalRenderer::new();
+        match event {
+            AgentEvent::Reasoning { text } => {
+                if !text.is_empty() {
+                    if !event_state.in_reasoning.swap(true, Ordering::SeqCst) {
+                        event_state.flush_line_if_needed();
+                        event_state.in_reasoning.store(true, Ordering::SeqCst);
+                    }
+                    print!("{}", renderer.format_thought_chunk(&text));
+                    let _ = io::stdout().flush();
+                }
+            }
+            AgentEvent::Token { text } => {
+                if !text.is_empty() {
+                    if event_state.in_reasoning.swap(false, Ordering::SeqCst) {
+                        println!();
+                    }
+                    if event_state.streamed_tokens.fetch_add(1, Ordering::SeqCst) == 0 {
+                        print!("  ");
+                    }
+                    event_state.mid_stream_line.store(true, Ordering::SeqCst);
+                    print!("{text}");
+                    let _ = io::stdout().flush();
+                }
+            }
+            AgentEvent::ToolCallStarted {
+                tool_name,
+                arguments,
+                ..
+            } => {
+                event_state.flush_line_if_needed();
+                print!(
+                    "{}",
+                    renderer.format_tool_call(&tool_name, &Value::Object(arguments))
+                );
+                let _ = io::stdout().flush();
+            }
+            AgentEvent::ToolCallResult { result } => {
+                event_state.flush_line_if_needed();
+                print!(
+                    "{}",
+                    renderer.format_tool_result(&result.tool_name, &result.output, result.is_error)
+                );
+                let _ = io::stdout().flush();
+            }
+            AgentEvent::MentionedFiles { files } => {
+                event_state.flush_line_if_needed();
+                print!("{}", renderer.format_mentioned_files(&files));
+                let _ = io::stdout().flush();
+            }
+            AgentEvent::Warning { message } => {
+                event_state.flush_line_if_needed();
+                println!("{}", renderer.format_warning(&message));
+            }
+            AgentEvent::Error { message } => {
+                event_state.flush_line_if_needed();
+                println!("{}", renderer.format_error(&message));
+            }
+            AgentEvent::Info { message } => {
+                event_state.flush_line_if_needed();
+                println!("  {}", renderer.theme().muted(&message));
+            }
+            AgentEvent::Verification { result } => {
+                event_state.flush_line_if_needed();
+                let label = result.command.as_deref().unwrap_or("verification");
+                if result.passed {
+                    println!("{}", renderer.format_success(&format!("{label}: passed")));
+                } else {
+                    println!("{}", renderer.format_warning(&format!("{label}: failed")));
+                }
+            }
+            AgentEvent::Compacted { event } => {
+                event_state.flush_line_if_needed();
+                println!(
+                    "  {}",
+                    renderer.theme().muted(&format!(
+                        "context compacted: {} -> {} tokens",
+                        event.before_tokens, event.after_tokens
+                    ))
+                );
+            }
+            AgentEvent::CommandProgress { progress } => {
+                if let Some(last) = progress.last_output.filter(|s| !s.trim().is_empty()) {
+                    println!(
+                        "    {}",
+                        renderer.theme().dim(&format!(
+                            "[{:.1}s] {}",
+                            progress.elapsed_ms as f64 / 1000.0,
+                            last.trim()
+                        ))
+                    );
+                }
+            }
+            AgentEvent::StateChanged { .. }
+            | AgentEvent::AssistantMessage { .. }
+            | AgentEvent::Usage { .. }
+            | AgentEvent::TurnCompleted { .. } => {}
+        }
+    })
+}
+
+fn ensure_tokio_rt(
+    slot: &mut Option<tokio::runtime::Runtime>,
+) -> Result<&tokio::runtime::Runtime, String> {
+    if slot.is_none() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("failed to initialize async runtime: {e}"))?;
+        *slot = Some(rt);
+    }
+    slot.as_ref()
+        .ok_or_else(|| "async runtime unavailable".to_string())
+}
+
+/// CLI runtime state tying `locode-core` modules, `AgentLoop`, slash commands, and the REPL loop.
 pub struct CliRuntime {
     pub context: AgentContext,
     pub hardware: HardwareProfile,
@@ -165,6 +412,9 @@ pub struct CliRuntime {
     pub checkpoint: CheckpointManager,
     pub stats: SessionStats,
     pub agent_runner: Option<Box<dyn AgentRunner>>,
+    agent_loop: Option<AgentLoop>,
+    event_state: Arc<CliEventState>,
+    last_streamed_tokens: usize,
     tokio_rt: Option<tokio::runtime::Runtime>,
 }
 
@@ -321,6 +571,9 @@ impl CliRuntime {
             checkpoint,
             stats: SessionStats::default(),
             agent_runner: None,
+            agent_loop: None,
+            event_state: CliEventState::new(true),
+            last_streamed_tokens: 0,
             tokio_rt: None,
         })
     }
@@ -334,31 +587,123 @@ impl CliRuntime {
     }
 
     fn block_on<F: std::future::Future>(&mut self, fut: F) -> Result<F::Output, String> {
-        if self.tokio_rt.is_none() {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| format!("failed to initialize async runtime: {e}"))?;
-            self.tokio_rt = Some(rt);
-        }
-        let Some(rt) = self.tokio_rt.as_ref() else {
-            return Err("async runtime unavailable".to_string());
-        };
+        let rt = ensure_tokio_rt(&mut self.tokio_rt)?;
         Ok(rt.block_on(fut))
     }
 
-    /// Executes a user prompt through the linked `AgentRunner` seam.
-    ///
-    /// Never returns fake/mock responses: if `AgentLoop` is not yet linked,
-    /// returns an explicit error explaining how to proceed.
+    fn sync_stats_from_loop(&mut self) {
+        if let Some(ref agent) = self.agent_loop {
+            let s = agent.stats();
+            self.stats = SessionStats {
+                turns: s.turns,
+                model_calls: s.model_calls,
+                tool_calls: s.tool_calls,
+                successful_tool_calls: s.successful_tool_calls,
+                failed_tool_calls: s.failed_tool_calls,
+                total_tokens: s.total_tokens,
+                prompt_tokens: s.prompt_tokens,
+                completion_tokens: s.completion_tokens,
+                total_duration_ms: s.total_duration_ms.max(0.0).round() as u64,
+            };
+        }
+    }
+
+    fn reset_agent_loop(&mut self) {
+        if let Some(mut agent) = self.agent_loop.take() {
+            if let Ok(rt) = ensure_tokio_rt(&mut self.tokio_rt) {
+                rt.block_on(agent.close());
+            }
+        }
+    }
+
+    fn ensure_agent_loop(&mut self) -> Result<(), String> {
+        if self.agent_loop.is_some() {
+            return Ok(());
+        }
+        let sink = build_cli_event_sink(Arc::clone(&self.event_state));
+        let prompt_handler: Arc<dyn PromptHandler> = Arc::new(CliPromptHandler {
+            event_state: Arc::clone(&self.event_state),
+        });
+        let mut agent =
+            AgentLoop::new(self.context.clone(), None, Some(sink), Some(prompt_handler));
+        let rt = ensure_tokio_rt(&mut self.tokio_rt)?;
+        rt.block_on(agent.init())
+            .map_err(|e| format!("failed to initialize agent loop: {e}"))?;
+        self.agent_loop = Some(agent);
+        Ok(())
+    }
+
+    /// Executes a user prompt through [`AgentLoop`] (or a custom [`AgentRunner`] override).
     pub fn run_prompt(&mut self, prompt: &str) -> Result<String, String> {
+        self.last_streamed_tokens = 0;
         if let Some(runner) = self.agent_runner.as_mut() {
             return runner.run_prompt(prompt, &self.context);
         }
-        Err(
-            "Agent execution loop (locode_core::agent::loop_runner::AgentLoop) is not yet linked in this build. Use slash commands (/help, /hardware, /provider, /model, /diff, /verify, /tools, /memory) or link AgentLoop after Milestone 5C merges."
-                .to_string(),
-        )
+        self.ensure_agent_loop()?;
+        self.event_state.reset_turn();
+        let res = {
+            let rt = ensure_tokio_rt(&mut self.tokio_rt)?;
+            let agent = self
+                .agent_loop
+                .as_mut()
+                .ok_or_else(|| "agent loop unavailable".to_string())?;
+            rt.block_on(agent.run(prompt, None))
+                .map_err(|e| format!("agent execution error: {e}"))?
+        };
+        self.event_state.flush_line_if_needed();
+        self.last_streamed_tokens = self.event_state.streamed_tokens.load(Ordering::SeqCst);
+        self.sync_stats_from_loop();
+        Ok(res.final_message)
+    }
+
+    /// Inspects the durable execution journal via [`AgentLoop::resume_task`] and resumes
+    /// eligible interrupted tasks. Returns `Ok(None)` when no journal exists.
+    pub fn resume_from_journal(&mut self) -> Result<Option<String>, String> {
+        self.last_streamed_tokens = 0;
+        self.ensure_agent_loop()?;
+        let report = {
+            let agent = self
+                .agent_loop
+                .as_mut()
+                .ok_or_else(|| "agent loop unavailable".to_string())?;
+            agent
+                .resume_task()
+                .map_err(|e| format!("failed to inspect execution journal: {e}"))?
+        };
+        if !report.has_journal {
+            return Ok(None);
+        }
+        if !report.can_safely_resume {
+            let reason = report
+                .reason
+                .unwrap_or_else(|| "uncertain state detected in journal".to_string());
+            return Err(format!("cannot safely resume task: {reason}"));
+        }
+        let objective = report
+            .snapshot
+            .as_ref()
+            .map(|s| s.objective.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("the interrupted task");
+        let resume_prompt =
+            format!("Resume and finish the previously interrupted task: {objective}");
+        let reply = self.run_prompt(&resume_prompt)?;
+        Ok(Some(reply))
+    }
+
+    fn print_prompt_reply(&mut self, reply: &str) {
+        if self.last_streamed_tokens > 0 {
+            if !reply.is_empty() {
+                println!();
+            }
+        } else {
+            self.renderer.print_assistant_message(reply);
+        }
+    }
+
+    /// Closes any active MCP server subprocesses managed by [`AgentLoop`].
+    pub fn shutdown(&mut self) {
+        self.reset_agent_loop();
     }
 
     /// Prints the startup banner card using live `LOCODE_VERSION` and runtime state.
@@ -423,6 +768,7 @@ impl CommandExecutor for CliRuntime {
         self.context.api_key = Some(raw.to_string());
         self.context.api_base = None;
         self.context.num_ctx = Some(default_ctx);
+        self.reset_agent_loop();
 
         let badge = if detected.is_cloud() {
             "Cloud Frontier"
@@ -531,6 +877,7 @@ impl CommandExecutor for CliRuntime {
         self.context.api_key = api_key;
         self.context.api_base = None;
         self.context.num_ctx = Some(new_ctx);
+        self.reset_agent_loop();
 
         let badge = if target.is_cloud() {
             "Cloud Frontier"
@@ -559,6 +906,7 @@ impl CommandExecutor for CliRuntime {
             };
         };
         self.context.model = new_model.to_string();
+        self.reset_agent_loop();
         CommandOutcome::Handled {
             output: self
                 .renderer
@@ -569,6 +917,7 @@ impl CommandExecutor for CliRuntime {
     fn cmd_auto(&mut self, enabled: Option<bool>) -> CommandOutcome {
         let new_auto = enabled.unwrap_or(!self.context.auto_approve);
         self.context.auto_approve = new_auto;
+        self.reset_agent_loop();
         let msg = if new_auto {
             "autonomous mode active (permissionless tool execution)"
         } else {
@@ -638,7 +987,11 @@ impl CommandExecutor for CliRuntime {
     }
 
     fn cmd_undo(&mut self) -> CommandOutcome {
-        let res = self.checkpoint.undo();
+        let res = if let Some(ref agent) = self.agent_loop {
+            agent.undo()
+        } else {
+            self.checkpoint.undo()
+        };
         if res.success {
             CommandOutcome::Handled {
                 output: self.renderer.format_success(&res.message),
@@ -689,11 +1042,51 @@ impl CommandExecutor for CliRuntime {
             };
         }
 
-        let Some(commit_msg) = message.map(str::trim).filter(|s| !s.is_empty()) else {
-            return CommandOutcome::Error {
-                message: "usage: /commit <message> (automatic message generation requires AgentLoop link)".to_string(),
-            };
+        let commit_msg = match message.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(msg) => msg.to_string(),
+            None => {
+                let diff_out = Command::new("git")
+                    .args(["diff", "HEAD"])
+                    .current_dir(&cwd)
+                    .stdin(Stdio::null())
+                    .output();
+                let diff_text = match diff_out {
+                    Ok(o) if o.status.success() && !o.stdout.is_empty() => {
+                        String::from_utf8_lossy(&o.stdout).to_string()
+                    }
+                    _ => Command::new("git")
+                        .args(["diff"])
+                        .current_dir(&cwd)
+                        .stdin(Stdio::null())
+                        .output()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                        .unwrap_or_default(),
+                };
+                if let Err(err) = self.ensure_agent_loop() {
+                    return CommandOutcome::Error {
+                        message: format!("failed to generate commit message: {err}"),
+                    };
+                }
+                let generated = {
+                    let rt = match ensure_tokio_rt(&mut self.tokio_rt) {
+                        Ok(rt) => rt,
+                        Err(err) => return CommandOutcome::Error { message: err },
+                    };
+                    let Some(ref agent) = self.agent_loop else {
+                        return CommandOutcome::Error {
+                            message: "agent loop unavailable".to_string(),
+                        };
+                    };
+                    rt.block_on(agent.generate_commit_message(&diff_text))
+                };
+                generated.trim().to_string()
+            }
         };
+        if commit_msg.is_empty() {
+            return CommandOutcome::Error {
+                message: "generated commit message was empty. Use /commit <message>.".to_string(),
+            };
+        }
 
         let add = Command::new("git")
             .args(["add", "."])
@@ -717,7 +1110,7 @@ impl CommandExecutor for CliRuntime {
         }
 
         let commit = Command::new("git")
-            .args(["commit", "-m", commit_msg])
+            .args(["commit", "-m", &commit_msg])
             .current_dir(&cwd)
             .output();
         match commit {
@@ -812,6 +1205,7 @@ impl CommandExecutor for CliRuntime {
         match parse_context_option(raw) {
             Some(parsed) if parsed >= 1_024 => {
                 self.context.num_ctx = Some(parsed);
+                self.reset_agent_loop();
                 CommandOutcome::Handled {
                     output: self.renderer.format_success(&format!(
                         "context window switched to {} tokens.",
@@ -854,6 +1248,7 @@ impl CommandExecutor for CliRuntime {
             "contextSize": cfg.context_size,
             "nCpuMoe": cfg.n_cpu_moe,
         }));
+        self.reset_agent_loop();
         CommandOutcome::Handled {
             output: self.renderer.format_success(&format!(
                 "switched to {} profile ({} tokens)",
@@ -935,15 +1330,75 @@ impl CommandExecutor for CliRuntime {
     }
 
     fn cmd_mcp(&self) -> CommandOutcome {
+        let cwd = self.cwd_path();
+        let config_path = [cwd.join(".mcp.json"), cwd.join("mcp.json")]
+            .into_iter()
+            .find(|p| p.exists());
+        let Some(path) = config_path else {
+            return CommandOutcome::Handled {
+                output: format!(
+                    "\n  {}\n  {}\n  {}\n",
+                    self.theme().strong("mcp servers"),
+                    self.theme().muted("no active mcp servers connected"),
+                    self.theme().faint(
+                        "create a .mcp.json file to connect servers (e.g. sqlite, github, fetch)"
+                    )
+                ),
+            };
+        };
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(err) => {
+                return CommandOutcome::Error {
+                    message: format!("failed to read {}: {err}", path.display()),
+                }
+            }
+        };
+        let cfg = match serde_json::from_str::<McpConfigFile>(&raw) {
+            Ok(c) => c,
+            Err(err) => {
+                return CommandOutcome::Error {
+                    message: format!("invalid MCP config {}: {err}", path.display()),
+                }
+            }
+        };
+        if cfg.mcp_servers.is_empty() {
+            return CommandOutcome::Handled {
+                output: format!(
+                    "\n  {}\n  {}\n",
+                    self.theme().strong("mcp servers"),
+                    self.theme()
+                        .muted(&format!("no servers defined in {}", path.display()))
+                ),
+            };
+        }
+        let mut lines = vec![format!(
+            "\n  {} ({})",
+            self.theme().strong("mcp servers"),
+            self.theme().secondary(&path.display().to_string())
+        )];
+        let status = if self.agent_loop.is_some() {
+            "initialized with agent loop"
+        } else {
+            "configured (connects on first prompt)"
+        };
+        for (name, server) in &cfg.mcp_servers {
+            let cmd = if server.args.is_empty() {
+                server.command.clone()
+            } else {
+                format!("{} {}", server.command, server.args.join(" "))
+            };
+            lines.push(format!(
+                "  {} {} {} {}",
+                self.theme().bullet(),
+                self.theme().accent(name),
+                self.theme().secondary(&cmd),
+                self.theme().dim(&format!("[{status}]"))
+            ));
+        }
+        lines.push(String::new());
         CommandOutcome::Handled {
-            output: format!(
-                "\n  {}\n  {}\n  {}\n",
-                self.theme().strong("mcp servers"),
-                self.theme().muted("no active mcp servers connected"),
-                self.theme().faint(
-                    "create a .mcp.json file to connect servers (e.g. sqlite, github, fetch)"
-                )
-            ),
+            output: lines.join("\n"),
         }
     }
 
@@ -1013,11 +1468,19 @@ impl CommandExecutor for CliRuntime {
     }
 
     fn cmd_clear(&mut self) -> CommandOutcome {
-        let mem = SessionMemory::new(&self.cwd_path(), None);
-        if let Err(err) = mem.clear_session() {
-            return CommandOutcome::Error {
-                message: format!("failed to clear session memory: {err}"),
-            };
+        if let Some(ref mut agent) = self.agent_loop {
+            if let Err(err) = agent.clear_history() {
+                return CommandOutcome::Error {
+                    message: format!("failed to clear conversation history: {err}"),
+                };
+            }
+        } else {
+            let mem = SessionMemory::new(&self.cwd_path(), None);
+            if let Err(err) = mem.clear_session() {
+                return CommandOutcome::Error {
+                    message: format!("failed to clear session memory: {err}"),
+                };
+            }
         }
         self.stats = SessionStats::default();
         CommandOutcome::Handled {
@@ -1116,7 +1579,7 @@ fn run_repl(runtime: &mut CliRuntime) {
                     }
                 }
                 match runtime.run_prompt(trimmed) {
-                    Ok(reply) => runtime.renderer.print_assistant_message(&reply),
+                    Ok(reply) => runtime.print_prompt_reply(&reply),
                     Err(err) => runtime.renderer.print_error(&err),
                 }
             }
@@ -1126,6 +1589,7 @@ fn run_repl(runtime: &mut CliRuntime) {
             }
         }
     }
+    runtime.shutdown();
 }
 
 fn main() {
@@ -1161,17 +1625,20 @@ fn main() {
 
     if cli.resume {
         runtime.print_banner();
-        let journal_dir = runtime.cwd_path().join(".locode").join("journal");
-        if !journal_dir.exists() {
-            runtime
-                .renderer
-                .print_warning("No durable execution journal found in .locode/journal.");
-        } else {
-            runtime.renderer.print_error(
-                "Journal resume execution requires AgentLoop (locode_core::agent::loop_runner::AgentLoop), which is not yet linked in this build.",
-            );
-            std::process::exit(1);
+        match runtime.resume_from_journal() {
+            Ok(None) => {
+                runtime
+                    .renderer
+                    .print_warning("No durable execution journal found in .locode/journal.");
+            }
+            Ok(Some(reply)) => runtime.print_prompt_reply(&reply),
+            Err(err) => {
+                runtime.renderer.print_error(&err);
+                runtime.shutdown();
+                std::process::exit(1);
+            }
         }
+        runtime.shutdown();
         return;
     }
 
@@ -1179,6 +1646,7 @@ fn main() {
         if prompt_text.starts_with('/') {
             if let Some(outcome) = dispatch_slash_line(&prompt_text, &mut runtime) {
                 runtime.print_outcome(outcome);
+                runtime.shutdown();
                 return;
             }
         }
@@ -1189,12 +1657,14 @@ fn main() {
             runtime.theme().strong(&prompt_text)
         );
         match runtime.run_prompt(&prompt_text) {
-            Ok(reply) => runtime.renderer.print_assistant_message(&reply),
+            Ok(reply) => runtime.print_prompt_reply(&reply),
             Err(err) => {
                 runtime.renderer.print_error(&err);
+                runtime.shutdown();
                 std::process::exit(1);
             }
         }
+        runtime.shutdown();
         return;
     }
 
@@ -1317,7 +1787,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_runtime_executes_real_core_commands_and_errors_without_agent_loop() {
+    fn cli_runtime_executes_real_core_commands() {
         let tmp = std::env::temp_dir().join(format!("locode-cli-rt-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
 
@@ -1369,11 +1839,24 @@ mod tests {
         assert!(matches!(rt.cmd_help(), CommandOutcome::Handled { .. }));
         assert!(matches!(rt.cmd_exit(), CommandOutcome::Exit { .. }));
 
-        // No fake agent response when AgentLoop is unlinked.
-        let err = rt
-            .run_prompt("hello")
-            .expect_err("must error without AgentLoop");
-        assert!(err.contains("AgentLoop"));
+        // /mcp reflects real .mcp.json configuration.
+        let mcp_path = tmp.join(".mcp.json");
+        std::fs::write(
+            &mcp_path,
+            r#"{"mcpServers":{"demo":{"command":"echo","args":["hi"]}}}"#,
+        )
+        .expect("write .mcp.json");
+        match rt.cmd_mcp() {
+            CommandOutcome::Handled { output } => {
+                assert!(output.contains("demo"));
+                assert!(output.contains("echo hi"));
+            }
+            other => panic!("unexpected mcp outcome: {other:?}"),
+        }
+
+        // resume_from_journal reports None cleanly when no journal exists.
+        assert_eq!(rt.resume_from_journal().expect("resume check"), None);
+        rt.shutdown();
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -1391,5 +1874,130 @@ mod tests {
         let mut rt = CliRuntime::from_cli(&cli).expect("runtime init");
         rt.agent_runner = Some(Box::new(TestRunner));
         assert_eq!(rt.run_prompt("ping").expect("ok"), "ran:ping:m1");
+    }
+
+    #[test]
+    fn cli_runs_real_prompt_end_to_end_via_agent_loop_over_loopback_openai_sse() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let captured_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_clone = Arc::clone(&captured_requests);
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut req_line = String::new();
+            let _ = reader.read_line(&mut req_line);
+
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body_bytes = vec![0u8; content_length];
+            let _ = std::io::Read::read_exact(&mut reader, &mut body_bytes);
+            let body = String::from_utf8_lossy(&body_bytes).to_string();
+            captured_clone
+                .lock()
+                .expect("capture lock")
+                .push(format!("{req_line}\n{body}"));
+
+            let sse = concat!(
+                "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hello \"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"from AgentLoop!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":14,\"completion_tokens\":5,\"total_tokens\":19}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "locode-cli-e2e-{}-{}",
+            std::process::id(),
+            addr.port()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp workspace");
+
+        let api_base = format!("http://127.0.0.1:{}/v1", addr.port());
+        let cli = Cli::try_parse_from([
+            "locode",
+            "-p",
+            "llamacpp",
+            "--no-auto-start",
+            "--api-base",
+            &api_base,
+            "-m",
+            "test-local",
+            "-c",
+            "32k",
+            "-y",
+            "-d",
+            tmp.to_str().expect("utf8 tmp"),
+        ])
+        .expect("parse cli");
+
+        let mut rt = CliRuntime::from_cli(&cli).expect("runtime init");
+        rt.event_state
+            .emit_to_terminal
+            .store(false, Ordering::SeqCst);
+
+        let reply = rt
+            .run_prompt("Reply with a short greeting")
+            .expect("AgentLoop prompt succeeded");
+        assert_eq!(reply, "Hello from AgentLoop!");
+        assert!(
+            rt.last_streamed_tokens >= 2,
+            "expected streamed SSE chunks, got {}",
+            rt.last_streamed_tokens
+        );
+
+        // Live stats reflect AgentLoop telemetry.
+        assert!(rt.stats.turns >= 1);
+        assert!(rt.stats.model_calls >= 1);
+        assert_eq!(rt.stats.prompt_tokens, 14);
+        assert_eq!(rt.stats.completion_tokens, 5);
+        assert_eq!(rt.stats.total_tokens, 19);
+
+        // /stats, /memory, /undo, /clear all work cleanly against live state.
+        match rt.cmd_stats() {
+            CommandOutcome::Handled { output } => {
+                assert!(output.contains("19"));
+                assert!(output.contains("test-local"));
+            }
+            other => panic!("unexpected stats outcome: {other:?}"),
+        }
+        assert!(matches!(rt.cmd_memory(), CommandOutcome::Handled { .. }));
+        assert!(matches!(
+            rt.cmd_undo(),
+            CommandOutcome::Handled { .. } | CommandOutcome::Error { .. }
+        ));
+        assert!(matches!(rt.cmd_clear(), CommandOutcome::Handled { .. }));
+        assert_eq!(rt.stats.turns, 0);
+
+        server.join().expect("server thread finished");
+        let captured = captured_requests.lock().expect("capture lock");
+        assert_eq!(captured.len(), 1);
+        assert!(captured[0].contains("/v1/chat/completions"));
+        assert!(captured[0].contains("Reply with a short greeting"));
+
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

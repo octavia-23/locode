@@ -6,9 +6,21 @@ import {
   resolveOptimizationPreset,
   resolveOptimalThreads,
   type KvType,
+  type MemoryEstimate,
   type OffloadStrategy,
   type OptimizationMode,
 } from './catalog.js'
+import type { GGUFArchitectureInfo } from './gguf.js'
+import {
+  planTensorOverrides,
+  type TensorOverridePlan,
+  type TensorOverridePlanInput,
+} from './tensors.js'
+export {
+  planTensorOverrides,
+  type TensorOverridePlan,
+  type TensorOverridePlanInput,
+} from './tensors.js'
 import type {
   RecoveryAttempt,
   OptimalLaunchPlanInput,
@@ -18,6 +30,128 @@ import type {
   AutotuneResult,
   ServerCapabilities,
 } from './local.js'
+
+export type TensorSpillLaunchPlan = OptimalLaunchPlan & {
+  tensorOverrides?: string[]
+  spilledFfnLayers?: number
+}
+
+type TensorSpillCandidate = AutotuneCandidate & {
+  tensorOverrides?: string[]
+  spilledFfnLayers?: number
+}
+
+function resolveDenseTensorSpill(input: {
+  fullEstimate: MemoryEstimate
+  arch?: Partial<GGUFArchitectureInfo>
+  gpuOffloadBias: number
+  isDedicated: boolean
+  caps?: ServerCapabilities
+  hasExplicitLayers: boolean
+  hasExtraOverrideTensor: boolean
+}): TensorOverridePlan | undefined {
+  if (!input.isDedicated) return undefined
+  if (input.caps?.overrideTensor !== true) return undefined
+  if (input.hasExplicitLayers || input.hasExtraOverrideTensor) return undefined
+  if (input.fullEstimate.isMoe) return undefined
+  if (input.fullEstimate.strategy !== 'partial-gpu') return undefined
+  const blockCount = input.arch?.blockCount
+  if (!blockCount || !Number.isInteger(blockCount) || blockCount <= 0) return undefined
+
+  const fixedGpuMb =
+    input.fullEstimate.kvCacheMb +
+    input.fullEstimate.computeBufferMb +
+    input.fullEstimate.mmprojMb
+  const shared = {
+    weightsMb: input.fullEstimate.weightsMb,
+    totalLayers: blockCount,
+    fixedGpuMb,
+    layout: input.arch?.layout,
+    embeddingLength: input.arch?.embeddingLength,
+    feedForwardLength: input.arch?.feedForwardLength,
+    attentionHeadCount: input.arch?.attentionHeadCount,
+    attentionHeadCountKv: input.arch?.attentionHeadCountKv,
+    keyLength: input.arch?.keyLength,
+    valueLength: input.arch?.valueLength,
+    isMoe: false,
+  }
+  return (
+    planTensorOverrides({
+      ...shared,
+      vramBudgetMb: input.fullEstimate.usableVramMb * input.gpuOffloadBias,
+    }) ??
+    planTensorOverrides({
+      ...shared,
+      vramBudgetMb: input.fullEstimate.usableVramMb,
+    })
+  )
+}
+
+function applyTensorOverrideEstimate(
+  baseFullEst: MemoryEstimate,
+  spill: TensorOverridePlan,
+  availableRamMb: number,
+  freeVramMb: number,
+): MemoryEstimate {
+  const gpuWeightsMb = spill.keptGpuWeightsMb
+  const cpuWeightsMb = Math.max(0, Math.round((baseFullEst.weightsMb - gpuWeightsMb) * 10) / 10)
+  // Attention weights + 100% of KV cache + mmproj + compute buffer remain on GPU.
+  const gpuRequiredMb =
+    Math.round(
+      (gpuWeightsMb + baseFullEst.kvCacheMb + baseFullEst.mmprojMb + baseFullEst.computeBufferMb) *
+        10,
+    ) / 10
+  const cpuRequiredMb = Math.round((cpuWeightsMb + 192) * 10) / 10
+  const fitsGpu = gpuRequiredMb <= baseFullEst.usableVramMb
+  const fitsRam = cpuRequiredMb <= baseFullEst.usableRamMb
+  let risk: MemoryEstimate['risk'] = 'comfortable'
+  const warnings = baseFullEst.warnings.filter(
+    (w) => !(fitsGpu && w.includes('exceeds free VRAM')),
+  )
+  if (gpuRequiredMb > freeVramMb || cpuRequiredMb > availableRamMb) {
+    risk = 'oom'
+    if (cpuRequiredMb > availableRamMb && !warnings.some((w) => w.includes('available system RAM'))) {
+      warnings.push(
+        `Estimated RAM usage (${Math.round(cpuRequiredMb)} MiB) exceeds available system RAM (${Math.round(availableRamMb)} MiB).`,
+      )
+    }
+  } else if (!fitsGpu || !fitsRam) {
+    risk = 'high'
+  } else {
+    const gpuUtil = baseFullEst.usableVramMb > 0 ? gpuRequiredMb / baseFullEst.usableVramMb : 0
+    const ramUtil = baseFullEst.usableRamMb > 0 ? cpuRequiredMb / baseFullEst.usableRamMb : 0
+    if (Math.max(gpuUtil, ramUtil) >= 0.85) risk = 'tight'
+  }
+  if (baseFullEst.commitFreeMb !== undefined && baseFullEst.commitFreeMb < 1024) {
+    risk = 'oom'
+  }
+  const explanation = `Tensor-spill offload (-ot FFN=CPU): keeps attention + 100% KV cache (~${Math.round(baseFullEst.kvCacheMb)} MiB) on GPU (~${Math.round(gpuRequiredMb)} MiB VRAM) and spills ${spill.spilledLayers.length}/${baseFullEst.totalLayers} FFN layers (~${Math.round(cpuWeightsMb)} MiB RAM) to CPU.`
+  return {
+    ...baseFullEst,
+    effectiveLayers: baseFullEst.totalLayers,
+    gpuWeightsMb,
+    cpuWeightsMb,
+    gpuRequiredMb,
+    cpuRequiredMb,
+    fitsGpu,
+    fitsRam,
+    risk,
+    strategy: 'partial-gpu',
+    explanation,
+    warnings,
+  }
+}
+
+function toOverrideRules(args: string[]): string[] {
+  const rules: string[] = []
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '-ot' && args[i + 1]) {
+      rules.push(args[i + 1])
+      i++
+    }
+  }
+  return rules
+}
 export function hasFlag(args: string[], names: string[]): boolean {
   return args.some((arg) => names.some((name) => arg === name || arg.startsWith(`${name}=`)))
 }
@@ -55,7 +189,7 @@ export function mergeRuntimeExtraArgs(
     | 'fitOff'
     | 'specType'
     | 'specDraftMax'
-  >,
+  > & { tensorOverrides?: string[] },
   flags: {
     hasExtraBatch: boolean
     hasExtraUbatch: boolean
@@ -69,6 +203,7 @@ export function mergeRuntimeExtraArgs(
     hasExtraFit?: boolean
     hasExtraSpecType?: boolean
     hasExtraSpecDraftMax?: boolean
+    hasExtraOverrideTensor?: boolean
   },
   capabilities?: ServerCapabilities,
 ): string[] {
@@ -131,10 +266,24 @@ export function mergeRuntimeExtraArgs(
       }
     }
   }
+  if (
+    !flags.hasExtraOverrideTensor &&
+    !hasFlag(userArgs, ['-ot', '--override-tensor']) &&
+    attempt.tensorOverrides &&
+    attempt.tensorOverrides.length > 0 &&
+    capabilities?.overrideTensor === true
+  ) {
+    const seenRules = new Set<string>()
+    for (const rule of attempt.tensorOverrides) {
+      if (!rule || seenRules.has(rule)) continue
+      seenRules.add(rule)
+      out.push('-ot', rule)
+    }
+  }
   return out
 }
 
-export function buildOptimalLaunchPlan(input: OptimalLaunchPlanInput): OptimalLaunchPlan {
+export function buildOptimalLaunchPlan(input: OptimalLaunchPlanInput): TensorSpillLaunchPlan {
   const engine = normalizeEngineConfig(input.engine)
   const mode: OptimizationMode = engine.optimizationMode ?? 'balanced'
   const preset = resolveOptimizationPreset(mode)
@@ -172,6 +321,7 @@ export function buildOptimalLaunchPlan(input: OptimalLaunchPlanInput): OptimalLa
   const hasExtraFit = hasFlag(engine.extraArgs, ['--fit', '-fit'])
   const hasExtraSpecType = hasFlag(engine.extraArgs, ['--spec-type'])
   const hasExtraSpecDraftMax = hasFlag(engine.extraArgs, ['--spec-draft-n-max'])
+  const hasExtraOverrideTensor = hasFlag(engine.extraArgs, ['-ot', '--override-tensor'])
   const hasExplicitKv = Boolean(engine.cacheTypeK || engine.cacheTypeV || hasExtraKv)
   const hasExplicitLayers = engine.nGpuLayers !== undefined
   const layersTotal =
@@ -231,6 +381,8 @@ export function buildOptimalLaunchPlan(input: OptimalLaunchPlanInput): OptimalLa
 
   let nGpuLayers = isCpu ? 0 : (engine.nGpuLayers ?? 999)
   let cpuMoeLayers = 0
+  let tensorOverrides: string[] | undefined
+  let spilledFfnLayers: number | undefined
   let effectiveEstimate = initialEst
   let strategy: OffloadStrategy = initialEst.strategy
 
@@ -307,30 +459,53 @@ export function buildOptimalLaunchPlan(input: OptimalLaunchPlanInput): OptimalLa
         initialEst.recommendedGpuLayers > 0 &&
         initialEst.recommendedGpuLayers < layersTotal))
   ) {
-    nGpuLayers = initialEst.recommendedGpuLayers
-    cpuMoeLayers = 0
-    strategy = nGpuLayers > 0 ? 'partial-gpu' : 'cpu-only'
-    effectiveEstimate = estimateLoadMemory({
-      modelSizeBytes: input.modelSizeBytes,
-      contextSize,
-      cacheTypeK,
-      cacheTypeV,
-      batchSize,
-      ubatchSize,
-      flashAttn,
-      mmprojSizeBytes: input.mmprojSizeBytes,
-      nGpuLayers,
+    const spill = resolveDenseTensorSpill({
+      fullEstimate: initialEst,
       arch: input.arch,
-      hardware: {
-        totalRamMb: hw.totalRamMb,
-        availableRamMb: hw.availableRamMb,
-        commitFreeMb: hw.commitFreeMb,
-        totalVramMb: isDedicated ? hw.totalVramMb : 0,
-        freeVramMb: isDedicated ? hw.freeVramMb : 0,
-        isUnifiedMemory: hw.isUnifiedMemory,
-      },
-      optimizationMode: mode,
+      gpuOffloadBias: preset.gpuOffloadBias,
+      isDedicated,
+      caps,
+      hasExplicitLayers,
+      hasExtraOverrideTensor,
     })
+    if (spill) {
+      nGpuLayers = layersTotal
+      cpuMoeLayers = 0
+      tensorOverrides = toOverrideRules(spill.args)
+      spilledFfnLayers = spill.spilledLayers.length
+      strategy = 'partial-gpu'
+      effectiveEstimate = applyTensorOverrideEstimate(
+        initialEst,
+        spill,
+        hw.availableRamMb,
+        hw.freeVramMb,
+      )
+    } else {
+      nGpuLayers = initialEst.recommendedGpuLayers
+      cpuMoeLayers = 0
+      strategy = nGpuLayers > 0 ? 'partial-gpu' : 'cpu-only'
+      effectiveEstimate = estimateLoadMemory({
+        modelSizeBytes: input.modelSizeBytes,
+        contextSize,
+        cacheTypeK,
+        cacheTypeV,
+        batchSize,
+        ubatchSize,
+        flashAttn,
+        mmprojSizeBytes: input.mmprojSizeBytes,
+        nGpuLayers,
+        arch: input.arch,
+        hardware: {
+          totalRamMb: hw.totalRamMb,
+          availableRamMb: hw.availableRamMb,
+          commitFreeMb: hw.commitFreeMb,
+          totalVramMb: isDedicated ? hw.totalVramMb : 0,
+          freeVramMb: isDedicated ? hw.freeVramMb : 0,
+          isUnifiedMemory: hw.isUnifiedMemory,
+        },
+        optimizationMode: mode,
+      })
+    }
   }
 
   const useHybridFlags = shouldUseHybridMemoryFlags({
@@ -378,6 +553,7 @@ export function buildOptimalLaunchPlan(input: OptimalLaunchPlanInput): OptimalLa
       fitOff,
       specType,
       specDraftMax,
+      tensorOverrides,
     },
     {
       hasExtraBatch,
@@ -392,6 +568,7 @@ export function buildOptimalLaunchPlan(input: OptimalLaunchPlanInput): OptimalLa
       hasExtraFit,
       hasExtraSpecType,
       hasExtraSpecDraftMax,
+      hasExtraOverrideTensor,
     },
     caps,
   )
@@ -415,6 +592,7 @@ export function buildOptimalLaunchPlan(input: OptimalLaunchPlanInput): OptimalLa
     fitOff,
     specType,
     specDraftMax,
+    ...(tensorOverrides?.length ? { tensorOverrides, spilledFfnLayers } : {}),
     strategy,
     estimate: effectiveEstimate,
     extraArgs,
@@ -422,13 +600,18 @@ export function buildOptimalLaunchPlan(input: OptimalLaunchPlanInput): OptimalLa
   }
 }
 
-function scoreAutotuneCandidate(plan: OptimalLaunchPlan): number {
+function scoreAutotuneCandidate(plan: TensorSpillLaunchPlan): number {
   const strategyScore: Record<OffloadStrategy, number> = {
     'full-gpu': 100,
     'moe-hybrid': 78,
     'partial-gpu': 55,
     'cpu-only': 20,
   }
+  const hasTensorSpill = Boolean(
+    plan.strategy === 'partial-gpu' &&
+      plan.tensorOverrides?.length &&
+      typeof plan.spilledFfnLayers === 'number',
+  )
   const riskScore = {
     comfortable: 30,
     tight: 12,
@@ -445,7 +628,9 @@ function scoreAutotuneCandidate(plan: OptimalLaunchPlan): number {
           : 1
   const layerBonus =
     plan.strategy === 'partial-gpu' && plan.estimate.totalLayers > 0
-      ? (plan.nGpuLayers / plan.estimate.totalLayers) * 18
+      ? hasTensorSpill
+        ? ((plan.estimate.totalLayers - plan.spilledFfnLayers!) / plan.estimate.totalLayers) * 18 + 6
+        : (plan.nGpuLayers / plan.estimate.totalLayers) * 18
       : plan.strategy === 'moe-hybrid' && plan.estimate.totalLayers > 0
         ? ((plan.estimate.totalLayers - plan.cpuMoeLayers) / plan.estimate.totalLayers) * 14
         : 0
@@ -456,7 +641,7 @@ function scoreAutotuneCandidate(plan: OptimalLaunchPlan): number {
       : Math.min(6, Math.max(0, plan.estimate.usableVramMb - plan.estimate.gpuRequiredMb) / 512)
   return (
     Math.round(
-      (strategyScore[plan.strategy] +
+      ((hasTensorSpill ? 80 : strategyScore[plan.strategy]) +
         riskScore[plan.estimate.risk] +
         kvScore(plan.cacheTypeK) +
         layerBonus +
@@ -500,6 +685,7 @@ export async function autotuneModelConfig(input: AutotuneInput): Promise<Autotun
   const hasExtraFit = hasFlag(engine.extraArgs, ['--fit', '-fit'])
   const hasExtraSpecType = hasFlag(engine.extraArgs, ['--spec-type'])
   const hasExtraSpecDraftMax = hasFlag(engine.extraArgs, ['--spec-draft-n-max'])
+  const hasExtraOverrideTensor = hasFlag(engine.extraArgs, ['-ot', '--override-tensor'])
   const hasExplicitCpuMoe = engine.cpuMoeLayers !== undefined || hasExtraCpuMoe
   const specType =
     engine.specType === 'draft-mtp' && caps?.draftMtp === true
@@ -547,7 +733,12 @@ export async function autotuneModelConfig(input: AutotuneInput): Promise<Autotun
               [512, 128],
             ]
 
-  type OffloadChoice = { nGpuLayers: number; cpuMoeLayers: number; strategy: OffloadStrategy }
+  type OffloadChoice = {
+    nGpuLayers: number
+    cpuMoeLayers: number
+    strategy: OffloadStrategy
+    useTensorSpill?: boolean
+  }
   const offloadChoices: OffloadChoice[] = []
   if (isCpu) {
     offloadChoices.push({ nGpuLayers: 0, cpuMoeLayers: 0, strategy: 'cpu-only' })
@@ -562,6 +753,7 @@ export async function autotuneModelConfig(input: AutotuneInput): Promise<Autotun
       nGpuLayers: basePlan.nGpuLayers,
       cpuMoeLayers: basePlan.cpuMoeLayers,
       strategy: basePlan.strategy,
+      useTensorSpill: Boolean(basePlan.tensorOverrides?.length),
     })
     if (
       !hasExplicitCpuMoe &&
@@ -614,7 +806,7 @@ export async function autotuneModelConfig(input: AutotuneInput): Promise<Autotun
     })
   }
   const seen = new Set<string>()
-  const allCandidates: AutotuneCandidate[] = []
+  const allCandidates: TensorSpillCandidate[] = []
 
   for (const offload of offloadChoices) {
     for (const kv of kvChoices) {
@@ -630,20 +822,7 @@ export async function autotuneModelConfig(input: AutotuneInput): Promise<Autotun
       const flashAttn = caps && !caps.flashAttn ? false : faCompat.enabled
       for (const [batchSize, ubatchRaw] of batchPairs) {
         const ubatchSize = Math.min(batchSize, ubatchRaw)
-        const id = [
-          backend,
-          offload.nGpuLayers,
-          offload.cpuMoeLayers,
-          basePlan.contextSize,
-          kvK ?? 'f16',
-          kvV ?? 'f16',
-          batchSize,
-          ubatchSize,
-          flashAttn ? 'fa1' : 'fa0',
-        ].join('|')
-        if (seen.has(id)) continue
-        seen.add(id)
-        const estimate = estimateLoadMemory({
+        const baseEstimate = estimateLoadMemory({
           modelSizeBytes: input.modelSizeBytes,
           contextSize: basePlan.contextSize,
           cacheTypeK: kvK,
@@ -665,9 +844,43 @@ export async function autotuneModelConfig(input: AutotuneInput): Promise<Autotun
           },
           optimizationMode: mode,
         })
+        const spill = offload.useTensorSpill
+          ? resolveDenseTensorSpill({
+              fullEstimate: baseEstimate,
+              arch: input.arch,
+              gpuOffloadBias: preset.gpuOffloadBias,
+              isDedicated,
+              caps,
+              hasExplicitLayers,
+              hasExtraOverrideTensor,
+            })
+          : undefined
+        const tensorOverrides = spill ? toOverrideRules(spill.args) : undefined
+        const spilledFfnLayers = spill ? spill.spilledLayers.length : undefined
+        const estimate = spill
+          ? applyTensorOverrideEstimate(baseEstimate, spill, hw.availableRamMb, hw.freeVramMb)
+          : baseEstimate
+        const effectiveStrategy: OffloadStrategy =
+          offload.useTensorSpill && !spill && baseEstimate.strategy === 'full-gpu'
+            ? 'full-gpu'
+            : offload.strategy
+        const id = [
+          backend,
+          offload.nGpuLayers,
+          offload.cpuMoeLayers,
+          basePlan.contextSize,
+          kvK ?? 'f16',
+          kvV ?? 'f16',
+          batchSize,
+          ubatchSize,
+          flashAttn ? 'fa1' : 'fa0',
+          ...(tensorOverrides?.length ? [`ot:${tensorOverrides.join(',')}`] : []),
+        ].join('|')
+        if (seen.has(id)) continue
+        seen.add(id)
         const useHybridFlags = shouldUseHybridMemoryFlags({
           streamedTableMb: estimate.streamedTableMb,
-          strategy: offload.strategy,
+          strategy: effectiveStrategy,
           risk: estimate.risk,
           weightsMb: estimate.weightsMb,
           usableVramMb: estimate.usableVramMb,
@@ -681,7 +894,7 @@ export async function autotuneModelConfig(input: AutotuneInput): Promise<Autotun
         const noRepack = useHybridFlags && caps?.noRepack === true ? true : undefined
         const cacheRam = useHybridFlags && caps?.cacheRam === true ? 0 : undefined
         const fitOff =
-          useHybridFlags && offload.strategy === 'moe-hybrid' && caps?.fit === true
+          useHybridFlags && effectiveStrategy === 'moe-hybrid' && caps?.fit === true
             ? true
             : undefined
         const extraArgs = mergeRuntimeExtraArgs(
@@ -699,6 +912,7 @@ export async function autotuneModelConfig(input: AutotuneInput): Promise<Autotun
             fitOff,
             specType,
             specDraftMax,
+            tensorOverrides,
           },
           {
             hasExtraBatch,
@@ -713,10 +927,11 @@ export async function autotuneModelConfig(input: AutotuneInput): Promise<Autotun
             hasExtraFit,
             hasExtraSpecType,
             hasExtraSpecDraftMax,
+            hasExtraOverrideTensor,
           },
           caps,
         )
-        const plan: OptimalLaunchPlan = {
+        const plan: TensorSpillLaunchPlan = {
           backend,
           nGpuLayers: offload.nGpuLayers,
           cpuMoeLayers: offload.cpuMoeLayers,
@@ -735,17 +950,20 @@ export async function autotuneModelConfig(input: AutotuneInput): Promise<Autotun
           fitOff,
           specType,
           specDraftMax,
-          strategy: offload.strategy,
+          ...(tensorOverrides?.length ? { tensorOverrides, spilledFfnLayers } : {}),
+          strategy: effectiveStrategy,
           estimate,
           extraArgs,
           explanation: estimate.explanation,
         }
         const label =
-          offload.strategy === 'moe-hybrid'
+          effectiveStrategy === 'moe-hybrid'
             ? `${backend} MoE hybrid (cpu-moe=${offload.cpuMoeLayers}, ${kvK ?? 'f16'}, b${batchSize})`
-            : offload.strategy === 'partial-gpu'
-              ? `${backend} partial (${offload.nGpuLayers}/${layersTotal} layers, ${kvK ?? 'f16'}, b${batchSize})`
-              : `${backend} (${offload.strategy}, ${kvK ?? 'f16'}, b${batchSize})`
+            : tensorOverrides?.length
+              ? `${backend} tensor-spill (${spilledFfnLayers}/${layersTotal} FFN→CPU, ${kvK ?? 'f16'}, b${batchSize})`
+              : effectiveStrategy === 'partial-gpu'
+                ? `${backend} partial (${offload.nGpuLayers}/${layersTotal} layers, ${kvK ?? 'f16'}, b${batchSize})`
+                : `${backend} (${effectiveStrategy}, ${kvK ?? 'f16'}, b${batchSize})`
         allCandidates.push({
           ...plan,
           id,
@@ -768,8 +986,10 @@ export async function autotuneModelConfig(input: AutotuneInput): Promise<Autotun
   // Compare a different placement when possible, rather than two near-identical batches.
   if (input.benchmark && pool.length > 1) {
     const first = pool[0]
-    const alternative = (c: AutotuneCandidate) =>
-      c.cpuMoeLayers !== first.cpuMoeLayers && c.estimate.risk !== 'high'
+    const alternative = (c: TensorSpillCandidate) =>
+      (c.cpuMoeLayers !== first.cpuMoeLayers ||
+        Boolean(c.tensorOverrides?.length) !== Boolean(first.tensorOverrides?.length)) &&
+      c.estimate.risk !== 'high'
     const matched = pool.findIndex(
       (c) =>
         alternative(c) &&

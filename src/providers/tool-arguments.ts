@@ -150,6 +150,103 @@ function hasUnsafeKeys(obj: unknown, depth = 0): boolean {
   return false;
 }
 
+function hasNonFiniteNumber(value: unknown, depth = 0): boolean {
+  if (depth > 32) return false;
+  if (typeof value === 'number') return !Number.isFinite(value);
+  if (!value || typeof value !== 'object') return false;
+  if (Array.isArray(value)) {
+    return value.some(item => hasNonFiniteNumber(item, depth + 1));
+  }
+  for (const v of Object.values(value as Record<string, unknown>)) {
+    if (hasNonFiniteNumber(v, depth + 1)) return true;
+  }
+  return false;
+}
+
+/**
+ * Splits a string containing one or more consecutive top-level JSON objects
+ * (optionally separated by whitespace) into their exact raw object substrings.
+ *
+ * Strictly safe:
+ * - Tracks string literals, backslash escapes, and nested braces in O(n).
+ * - Validates every segment with strict JSON.parse (rejecting NaN, Infinity,
+ *   trailing commas, unquoted keys, and non-object values).
+ * - Returns null on empty, truncated, unbalanced, non-object, or extra-token input.
+ * - Never invents or auto-closes missing quotes, braces, or brackets.
+ */
+export function splitTopLevelJsonObjects(text: string): string[] | null {
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed[0] !== '{' || trimmed[trimmed.length - 1] !== '}') {
+    return null;
+  }
+
+  let quoted = false;
+  let escaped = false;
+  let depth = 0;
+  let start = -1;
+  const parts: string[] = [];
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (quoted) {
+      if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        quoted = false;
+      }
+      continue;
+    }
+    if (depth === 0) {
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+        continue;
+      }
+      if (ch === '{') {
+        start = i;
+        depth = 1;
+        continue;
+      }
+      return null;
+    }
+    if (ch === '"') {
+      quoted = true;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        parts.push(trimmed.slice(start, i + 1));
+        start = -1;
+      }
+    }
+  }
+
+  if (quoted || escaped || depth !== 0 || parts.length === 0) {
+    return null;
+  }
+
+  for (const part of parts) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(part);
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    if (hasNonFiniteNumber(parsed)) {
+      return null;
+    }
+  }
+
+  return parts;
+}
+
 function validateValueAgainstSchema(
   value: unknown,
   schema: { type?: string; enum?: unknown[]; items?: any; properties?: Record<string, any>; required?: string[] } | undefined,
@@ -284,7 +381,16 @@ export function recoverToolArguments(
       }
     }
 
-    if (!parsed.ok) return invalid('malformed_json');
+    if (!parsed.ok) {
+      const glued = splitTopLevelJsonObjects(text);
+      if (glued && glued.length > 1) {
+        return invalid(
+          'multiple_objects',
+          `Invalid arguments for ${name}. Multiple JSON objects received; supply exactly one complete JSON object.`
+        );
+      }
+      return invalid('malformed_json');
+    }
     value = parsed.value;
   }
 

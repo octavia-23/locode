@@ -4,7 +4,113 @@ import { ILLMProvider, ChatProviderResponse, ModelCapabilities, ChatOptions } fr
 import { LlamaCppRuntime } from '../runtime/manager.js';
 import { LlamaRuntimeConfig } from '../runtime/profiles.js';
 import { extractToolCalls } from '../utils/tool-parser.js';
-import { InvalidToolArguments, parseToolArguments } from './tool-arguments.js';
+import { InvalidToolArguments, parseToolArguments, splitTopLevelJsonObjects } from './tool-arguments.js';
+
+const TRUNCATED_TOOL_CALL_MESSAGE =
+  'Tool call generation was truncated by the output token limit (finish_reason=length).';
+
+function hasCompleteGluedToolCallPayloads(content: string, tools: ToolDefinition[]): boolean {
+  const parts = splitTopLevelJsonObjects(content);
+  if (!parts || parts.length <= 1) return false;
+  const toolNames = new Set(tools.map(t => t.name));
+  return parts.every(part => {
+    try {
+      const obj = JSON.parse(part) as Record<string, unknown>;
+      const name = typeof obj?.name === 'string' ? obj.name.trim() : '';
+      return Boolean(name && toolNames.has(name));
+    } catch {
+      return false;
+    }
+  });
+}
+
+function parseGluedToolCallPayloads(
+  content: string,
+  tools: ToolDefinition[]
+): Array<{ id: string; type: 'function'; function: { name: string; arguments: Record<string, unknown> } }> | null {
+  const parts = splitTopLevelJsonObjects(content);
+  if (!parts || parts.length <= 1) return null;
+
+  const toolNames = new Set(tools.map(t => t.name));
+  const calls: Array<{ id: string; type: 'function'; function: { name: string; arguments: Record<string, unknown> } }> = [];
+
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (/"(?:__proto__|constructor|prototype)"\s*:/.test(part)) {
+      throw new InvalidToolArguments('Invalid tool call payload. Unsafe property name rejected.');
+    }
+    const envelope = JSON.parse(part) as Record<string, unknown>;
+    const rawName = typeof envelope.name === 'string' ? envelope.name.trim() : '';
+    if (!rawName || !toolNames.has(rawName)) {
+      return null;
+    }
+    const hasArgsKey =
+      Object.hasOwn(envelope, 'arguments') ||
+      Object.hasOwn(envelope, 'parameters') ||
+      Object.hasOwn(envelope, 'args');
+    if (!hasArgsKey) {
+      return null;
+    }
+    const rawArgs = envelope.arguments ?? envelope.parameters ?? envelope.args;
+    const parsedArgs = parseToolArguments(rawName, rawArgs, tools);
+    calls.push({
+      id: `call_${Date.now()}_${i}`,
+      type: 'function',
+      function: {
+        name: rawName,
+        arguments: parsedArgs
+      }
+    });
+  }
+
+  return calls;
+}
+
+function looksLikeTruncatedGluedJson(content: string): boolean {
+  const trimmed = content.trim();
+  if (!trimmed.startsWith('{')) return false;
+  if (splitTopLevelJsonObjects(trimmed) !== null) return false;
+  return /}\s*{/.test(trimmed) || (trimmed.match(/\{\s*"name"\s*:/g)?.length ?? 0) >= 2;
+}
+
+function resolveFallbackToolCalls(
+  content: string,
+  tools: ToolDefinition[],
+  stopReason?: string
+): { toolCalls: any[]; cleanedContent: string } {
+  if (stopReason === 'length') {
+    const extracted = extractToolCalls(content);
+    if (
+      extracted.hasToolCalls ||
+      hasCompleteGluedToolCallPayloads(content, tools) ||
+      looksLikeTruncatedGluedJson(content)
+    ) {
+      throw new InvalidToolArguments(TRUNCATED_TOOL_CALL_MESSAGE);
+    }
+    return { toolCalls: [], cleanedContent: content };
+  }
+
+  const glued = parseGluedToolCallPayloads(content, tools);
+  if (glued) {
+    return { toolCalls: glued, cleanedContent: '' };
+  }
+
+  if (looksLikeTruncatedGluedJson(content)) {
+    throw new InvalidToolArguments(
+      'Truncated or malformed glued JSON tool call payload. No tool ran.'
+    );
+  }
+
+  const extracted = extractToolCalls(content);
+  if (extracted.hasToolCalls) {
+    for (const { function: fn } of extracted.toolCalls) {
+      fn.arguments = parseToolArguments(fn.name, fn.arguments, tools);
+    }
+    return { toolCalls: extracted.toolCalls, cleanedContent: extracted.cleanedText };
+  }
+
+  return { toolCalls: [], cleanedContent: content };
+}
 
 // Ensure unlimited headers/body timeout globally for massive context windows
 try {
@@ -319,7 +425,11 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
           }
 
           const durationMs = Date.now() - startTime;
-          const parsedToolCalls = Array.from(toolCallsAccumulator.values()).map(tc => {
+          const nativeToolCalls = Array.from(toolCallsAccumulator.values());
+          if (stopReason === 'length' && nativeToolCalls.length > 0) {
+            throw new InvalidToolArguments(TRUNCATED_TOOL_CALL_MESSAGE);
+          }
+          const parsedToolCalls = nativeToolCalls.map(tc => {
             const parsedArgs = parseToolArguments(tc.name, tc.arguments, tools);
             return {
               id: tc.id,
@@ -331,16 +441,13 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
             };
           });
 
-          // Fallback parsing if model returned tool calls inside markdown or tags
+          // Fallback parsing if model returned tool calls inside markdown, tags, or glued JSON envelopes
           let finalToolCalls = parsedToolCalls;
           let cleanedContent = fullContent;
           if (finalToolCalls.length === 0) {
-            const extracted = extractToolCalls(fullContent);
-            if (extracted.hasToolCalls) {
-              for (const { function: fn } of extracted.toolCalls) parseToolArguments(fn.name, fn.arguments, tools);
-              finalToolCalls = extracted.toolCalls;
-              cleanedContent = extracted.cleanedText;
-            }
+            const fallback = resolveFallbackToolCalls(fullContent, tools, stopReason);
+            finalToolCalls = fallback.toolCalls;
+            cleanedContent = fallback.cleanedContent;
           } else if (/<(?:tool_call|function|call)/i.test(cleanedContent)) {
             // Strip any leaked tool tags from content
             cleanedContent = cleanedContent
@@ -443,6 +550,9 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
     let cleanedContent = content;
 
     if (toolCalls && Array.isArray(toolCalls) && toolCalls.length > 0) {
+      if (stopReason === 'length') {
+        throw new InvalidToolArguments(TRUNCATED_TOOL_CALL_MESSAGE);
+      }
       toolCalls = toolCalls.map((tc: any) => ({
         ...tc,
         function: {
@@ -457,12 +567,9 @@ export class LlamaCppTurboQuantProvider implements ILLMProvider {
           .trim();
       }
     } else {
-      const extracted = extractToolCalls(content);
-      if (extracted.hasToolCalls) {
-        for (const { function: fn } of extracted.toolCalls) parseToolArguments(fn.name, fn.arguments, tools);
-        toolCalls = extracted.toolCalls;
-        cleanedContent = extracted.cleanedText;
-      }
+      const fallback = resolveFallbackToolCalls(content, tools, stopReason);
+      toolCalls = fallback.toolCalls;
+      cleanedContent = fallback.cleanedContent;
     }
 
     const promptTokens = data.usage?.prompt_tokens || 0;

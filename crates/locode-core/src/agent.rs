@@ -2,6 +2,7 @@
 
 pub mod architect;
 pub mod context;
+pub mod loop_runner;
 pub mod mentions;
 pub mod prompt;
 pub mod repomap;

@@ -264,6 +264,83 @@ pub fn execute_semantic_search<B: SearchBackend>(
     }
 }
 
+/// Thread-safe adapter connecting [`crate::agent::vector_index::LocalVectorIndex`]
+/// to [`SearchBackend`] (bridging `&mut self` lazy loading behind a `Mutex`).
+pub struct LocalVectorIndexBackend {
+    index: std::sync::Mutex<crate::agent::vector_index::LocalVectorIndex>,
+}
+
+impl LocalVectorIndexBackend {
+    pub fn new(index: crate::agent::vector_index::LocalVectorIndex) -> Self {
+        Self {
+            index: std::sync::Mutex::new(index),
+        }
+    }
+
+    pub fn for_workspace(
+        cwd: &Path,
+        options: crate::agent::vector_index::LocalVectorIndexOptions,
+    ) -> Self {
+        Self::new(crate::agent::vector_index::LocalVectorIndex::new(
+            cwd, options,
+        ))
+    }
+
+    pub fn status(&self) -> Result<crate::agent::vector_index::VectorIndexStatus, String> {
+        let guard = self
+            .index
+            .lock()
+            .map_err(|_| "local vector index lock poisoned".to_string())?;
+        Ok(guard.status())
+    }
+}
+
+impl SearchBackend for LocalVectorIndexBackend {
+    type Error = String;
+
+    fn index_workspace(&mut self) -> Result<(), Self::Error> {
+        let mut guard = self
+            .index
+            .lock()
+            .map_err(|_| "local vector index lock poisoned".to_string())?;
+        guard
+            .index_workspace(false)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn search(
+        &self,
+        query: &str,
+        options: &SemanticSearchOptions,
+    ) -> Result<Vec<SemanticSearchHit>, Self::Error> {
+        let mut guard = self
+            .index
+            .lock()
+            .map_err(|_| "local vector index lock poisoned".to_string())?;
+        let hits = guard.search(
+            query,
+            &crate::agent::vector_index::VectorSearchOptions {
+                limit: Some(options.limit),
+                path_prefix: options.path_prefix.clone(),
+            },
+        );
+        Ok(hits
+            .into_iter()
+            .map(|h| SemanticSearchHit {
+                path: h.path,
+                start_line: h.start_line,
+                end_line: h.end_line,
+                score: h.score,
+                lexical_score: h.lexical_score,
+                vector_score: h.vector_score,
+                symbol: h.symbol,
+                snippet: h.snippet,
+            })
+            .collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -11,4 +11,5 @@ pub mod image_formats;
 pub mod memory;
 pub mod metrics;
 pub mod prompts;
+pub mod terminal;
 pub mod workspace;

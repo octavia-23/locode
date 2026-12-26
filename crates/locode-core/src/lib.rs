@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod config;
 pub mod desktop_store;
+pub mod engine;
 pub mod git_checkpoint;
 pub mod hardware;
 pub mod journal;

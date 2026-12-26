@@ -3,8 +3,8 @@
 ## Current State
 - **Current branch:** `rewrite/native-rust-core`
 - **Original reference revision (`main`):** `4e3ce98c0a30b43ccc16666c8dcf8bf5bd8c02d4`
-- **Current merged revision (before M7 cutover commit):** `c15ae5cc88a2a9a1418d4dc1381e464f7cdec565`
-- **Status:** **M1–M6 Complete; M7 In Progress / Cutover Ready** (all 87 parity items ported & `UNIT_TESTED`/`INTEGRATION_TESTED`; Node sidecar bundling removed from packaging; CI/release workflows updated for native Rust workspace).
+- **Last verified M7 cutover revision:** `b36d65bf2b2b50b30b5cd0024cb50681b6bf8e6b`
+- **Status:** **M1–M7 Complete (Pending External Verification)** (all 87 parity items ported & `UNIT_TESTED`/`INTEGRATION_TESTED`; Node sidecar bundling removed from packaging; CI/release workflows updated for native Rust workspace; M7 verification & benchmarks recorded).
 
 ## Completed & Merged Milestones
 - **M1 — Workspace & Baseline (`ecab80f`, `281ba78`, `e918f4b`):**
@@ -48,18 +48,32 @@
   - Ported `desktop/agent.ts` to `crates/locode-core/src/desktop_store/host.rs` (13 RPC handler groups / 101 ops, 14 non-RPC request types).
   - Rewired `desktop/src-tauri/src/bridge.rs` to invoke `DesktopHost` in-process (removed `node.exe` / `agent.mjs` sidecar spawn).
   - `desktop/src-tauri/src/main.rs` calls `worker.shutdown()` on `tauri::RunEvent::Exit`.
-- **M7 — Cutover Packaging, CI/Release & Docs (current commit):**
-  - `desktop/prepare-agent.mjs` stripped of all Node sidecar bundling (`esbuild`, `agent.mjs`, `node.exe`, `node-pty`, `@esbuild/*`); retains only pinned Vulkan `llama.cpp` `b13598` download/SHA-256 verify/extract + `LICENSE-llama.cpp`.
+- **M7 — Cutover Packaging, CI/Release & Docs (`b36d65b` + final polish commit):**
+  - `desktop/prepare-agent.mjs` stripped of all Node sidecar bundling (`esbuild`, `agent.mjs`, `node.exe`, `node-pty`, `@esbuild/*`); retains only pinned Vulkan `llama.cpp` `b13598` download/SHA-256 verify/extract + `LICENSE-llama.cpp`, and auto-cleans stale pre-cutover `node.exe`, `node`, `agent.mjs`, and `node_modules` inside `desktop/src-tauri/agent/` (leaving `llama/` untouched).
   - `.github/workflows/ci.yml` runs native Rust workspace checks (`cargo fmt --all -- --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked`, `cargo build --release -p locode-cli --locked`) alongside TS reference & Vite checks.
   - `.github/workflows/release.yml` builds sidecar-free NSIS installer + `locode.exe` release artifact, runs `cargo test --workspace --locked`, and checksums both in `SHA256SUMS.txt`.
   - `docs/rust-rewrite/FEATURE_PARITY.md` synced across all 87 rows (`FP-S01`–`FP-S64`, `FP-D01`–`FP-D23`) with exact Rust module paths and honest `UNIT_TESTED` / `INTEGRATION_TESTED` status.
+  - `docs/BENCHMARKS.md` updated with native Rust vs. v0.5.0 TS/Node comparison tables and caveats.
 
-## Verification Status (Last Verified Before M7 Cutover)
-- `locode-core`: **397 passed, 0 failed, 0 ignored** (verified at `5c0f892` -> merged `c15ae5c`)
-- `locode-desktop`: **3 passed, 0 failed, 0 ignored** (verified at `5c0f892` -> merged `c15ae5c`)
-- `locode-cli`: **35 passed, 0 failed, 0 ignored** (last verified at `666260e`; M6C wired to `AgentLoop` at `e67aece`)
-- Baseline TS/Node reference: `npm test` 450 pass / 0 fail / 4 skip; `local-edit-eval.ts --offline` 4/4.
-- M7 native release benchmark (`baseline-bench`) running in parallel against `c15ae5cc88a2a9a1418d4dc1381e464f7cdec565`.
+## Verification Status (Verified at `b36d65bf2b2b50b30b5cd0024cb50681b6bf8e6b`)
+- **Workspace checks & tests:**
+  - `cargo fmt --all -- --check` — exit `0` (`1,071 ms`, clean)
+  - `cargo check --workspace --all-targets` — exit `0` (`693 ms`, clean `dev` profile)
+  - `cargo clippy --workspace --all-targets -- -D warnings` — exit `0` (`682 ms`, 0 warnings)
+  - `cargo test --workspace --locked` — exit `0` (`13,564 ms`, **436/436 passed**, 0 failed, 0 ignored: `locode-cli` **36**, `locode-core` **397**, `locode-desktop` **3**, doc-tests **0**)
+- **Frontend & release builds:**
+  - `npm --prefix desktop run build` — exit `0` (`12,330 ms`, Vite `7.89s`, chunk-size warning only)
+  - `cargo build --release -p locode-cli --locked` — exit `0` (`354 ms` cached rebuild; clean build on `c15ae5c` `1m 55s`) -> `target\release\locode.exe` **`13,146,112` B (12.54 MiB / 13.15 MB)**
+  - `cargo build --release -p locode-desktop --locked` — exit `0` (`86,851 ms` with `$env:RC` pointing to Windows Kits `10.0.26100.0\x64\rc.exe`) -> `target\release\locode-desktop.exe` **`23,499,776` B (22.41 MiB / 23.50 MB)**
+  - *Windows build note:* Default non-VS PowerShell lacked `rc.exe` on `PATH` (`tauri-winres` exit `101`); setting `$env:RC` or adding `C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64` to `PATH` resolves it cleanly.
+- **Native vs. v0.5.0 TS/Node benchmark highlights:**
+  - Desktop payload (excl. `llama/`): `124.88 MiB` -> **`22.41 MiB`** (**`-102.47 MiB` / `-82.1%`**; `114.81 MiB` Node sidecar eliminated; `llama/` unchanged at `61.86 MiB`, 33 files).
+  - CLI `--version` startup: Cold* median `3,152.90 ms` -> **`8.48 ms`** (**`~372×` faster**; run 1 `808.62 ms`, run 2 `8.48 ms`, run 3 `8.21 ms`); Warm median `1,075.49 ms` -> **`8.39 ms`** (**`~128×` faster**).
+  - CLI `--help` 1-shot memory: Node RSS `107.44 MiB` vs. native Win32 `PeakWorkingSetSize` **`5.49 MiB`** (`PeakPagefile` `1.02 MiB`, **`~19.6×` lower**; different measurement methodology, not WebView2 desktop idle RSS).
+- **Sidecar audit & stale artifact warning:**
+  - `git grep -nE "agent\.mjs|node\.exe|node-pty|esbuild" -- crates/ desktop/src-tauri/src/ desktop/prepare-agent.mjs` -> **0 runtime sidecar references** (3 doc comments, 2 `terminal.rs` unit-test `tasklist` strings, 1 `monitor.rs:280` dev-process classifier).
+  - **Warning:** Pre-cutover untracked/gitignored artifacts (`node.exe` `95.46 MiB`, `agent.mjs` `5.74 MiB`, `node_modules/` `13.61 MiB` / 57 files) were still present on disk under `desktop/src-tauri/agent/` during `#88` audit. They are now auto-cleaned by `desktop/prepare-agent.mjs` (`rm` with `{ recursive: true, force: true }`, leaving `llama/` untouched) before `tauri build` bundles `agent/`.
+- **Baseline TS/Node reference:** `npm test` 450 pass / 0 fail / 4 skip; `local-edit-eval.ts --offline` 4/4.
 
 ## Remaining External Verification (Required Before `PARITY_VERIFIED`)
 1. **Live RTX 4050 `scripts/coding-bench.ts`** run against native `locode.exe` (and local `llama-server` GGUF model).

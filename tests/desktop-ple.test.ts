@@ -9,6 +9,7 @@ import {
   hasExplicitPleFlag,
   supportsPleFlag,
 } from '../desktop/ple.js'
+import { parseServerCapabilities } from '../desktop/local.js'
 
 function makeGguf(payload = 'engram-data'): Buffer {
   const header = Buffer.alloc(8)
@@ -236,4 +237,10 @@ test('hasExplicitPleFlag and buildPleArgs deduplicate and fail closed cleanly', 
   assert.deepEqual(buildPleArgs('   ', []), [])
   assert.deepEqual(buildPleArgs('-flag-like.gguf', []), [])
   assert.deepEqual(buildPleArgs('/bad\0path.gguf', []), [])
+})
+
+test('parseServerCapabilities advertises ple only for exact --ple flag', () => {
+  assert.equal(parseServerCapabilities('  --ple FNAME   path to PLE table').ple, true)
+  assert.equal(parseServerCapabilities('  --please-enable   unrelated').ple, false)
+  assert.equal(parseServerCapabilities('  --ple-mode auto').ple, false)
 })

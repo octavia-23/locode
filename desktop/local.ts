@@ -14,6 +14,7 @@ export {
   shouldUseHybridMemoryFlags,
 } from './autotune.js'
 import { getSystemMemory } from './sysmem.js'
+import { buildPleArgs, findStandalonePleTable, supportsPleFlag } from './ple.js'
 import { measureSpeed } from './calibration.js'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -111,6 +112,7 @@ export type ServerCapabilities = {
   noRepack?: boolean
   cacheRam?: boolean
   moeCacheFit?: boolean
+  ple?: boolean
   specType?: boolean
   ngramSimple?: boolean
   draftMtp?: boolean
@@ -571,6 +573,7 @@ export function parseServerCapabilities(
     noRepack: flagInHelp(text, '--no-repack') || flagInHelp(text, '-nr'),
     cacheRam: flagInHelp(text, '--cache-ram') || flagInHelp(text, '-cram'),
     moeCacheFit: flagInHelp(text, '--moe-cache-fit'),
+    ple: supportsPleFlag(text),
     specType: flagInHelp(text, '--spec-type'),
     ngramSimple: flagInHelp(text, '--spec-type') && /\bngram-simple\b/.test(text),
     draftMtp: flagInHelp(text, '--spec-type') && /\bdraft-mtp\b/.test(text),
@@ -596,6 +599,7 @@ const DEFAULT_UNPROBED_CAPABILITIES: ServerCapabilities = {
   noRepack: false,
   cacheRam: false,
   moeCacheFit: false,
+  ple: false,
   specType: false,
   ngramSimple: false,
   draftMtp: false,
@@ -1641,6 +1645,7 @@ export async function activate(
           : ['cpu']
 
   const binaryStat = await stat(preferredBinary).catch(() => undefined)
+  const pleTable = await findStandalonePleTable(path)
   // Cache working config across CUDA/Vulkan binary version & settings changes.
   const configKey = JSON.stringify([
     'tune3',
@@ -1649,6 +1654,8 @@ export async function activate(
     binaryStat?.mtimeMs,
     mmprojPath,
     mmprojSizeBytes,
+    pleTable?.path,
+    pleTable?.sizeBytes,
     modelInfo.split?.shardSizes,
     requestedContext ?? 'auto',
   ])
@@ -1721,6 +1728,10 @@ export async function activate(
       },
       stepCaps,
     )
+    const pleArgs = buildPleArgs(pleTable?.path, mergedExtraArgs, Boolean(stepCaps.ple))
+    if (pleArgs.length > 0) {
+      mergedExtraArgs.push(...pleArgs)
+    }
 
     runtime.setConfig({
       managed: true,

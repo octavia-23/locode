@@ -3,6 +3,7 @@
 pub mod config;
 pub mod desktop_store;
 pub mod git_checkpoint;
+pub mod hardware;
 pub mod journal;
 pub mod memory;
 pub mod runtime;

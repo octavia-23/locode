@@ -90,6 +90,7 @@ import SettingsPanel, { type ThemePref } from './SettingsPanel'
 import ComposerPicker, { type ComposerChoice } from './ComposerPicker'
 import ConversationScroll from './ConversationScroll'
 import { ErrorBoundary } from './ErrorBoundary'
+import { CudaRuntimeRow } from './CudaRuntimeRow'
 import {
   ContextMeter,
   MentionPopover,
@@ -3440,6 +3441,15 @@ function App() {
                         </button>
                       )}
                     </div>
+                    <CudaRuntimeRow
+                      activeServerPath={engineDraft.serverPath}
+                      onUseServerPath={(serverPath) =>
+                        setEngineDraft((prev) => ({ ...prev, serverPath }))
+                      }
+                      onClearServerPath={() =>
+                        setEngineDraft((prev) => ({ ...prev, serverPath: undefined }))
+                      }
+                    />
                     <div className="engineGrid">
                       <label>
                         Backend engine
@@ -3567,9 +3577,9 @@ function App() {
                           }}
                         >
                           <option value="off">Off (default)</option>
-                          <option value="ngram-simple">ngram-simple (faster edits)</option>
-                          <option value="draft-mtp">MTP built-in draft (n=1)</option>
-                          <option value="ngram-mod">n-gram mod</option>
+                          <option value="ngram-mod">ngram-mod (faster copy/edits)</option>
+                          <option value="draft-mtp">MTP built-in draft (n=1, +~670 MB VRAM)</option>
+                          <option value="ngram-simple">ngram-simple (experimental)</option>
                         </select>
                       </label>
                       <label>

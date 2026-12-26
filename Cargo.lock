@@ -1914,12 +1914,14 @@ dependencies = [
 name = "locode-desktop"
 version = "0.5.0"
 dependencies = [
+ "locode-core",
  "serde",
  "serde_json",
  "sysinfo",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "tokio",
  "windows 0.62.2",
 ]
 

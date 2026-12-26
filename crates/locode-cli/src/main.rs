@@ -26,6 +26,7 @@ use locode_core::config::{
 use locode_core::engine::tool_dispatcher::{DispatchFuture, PromptHandler};
 use locode_core::git_checkpoint::CheckpointManager;
 use locode_core::hardware::{HardwareDetector, HardwareProfile};
+use locode_core::journal::VerificationStatus;
 use locode_core::mcp::McpConfigFile;
 use locode_core::memory::SessionMemory;
 use locode_core::providers::factory::{
@@ -249,17 +250,8 @@ impl PromptHandler for CliPromptHandler {
         self.event_state.flush_line_if_needed();
     }
 
-    fn on_execution_started(&self, tool_name: &str, args: &Map<String, Value>) {
-        if !self.event_state.emit_to_terminal.load(Ordering::SeqCst) {
-            return;
-        }
-        self.event_state.flush_line_if_needed();
-        let renderer = TerminalRenderer::new();
-        print!(
-            "{}",
-            renderer.format_tool_call(tool_name, &Value::Object(args.clone()))
-        );
-        let _ = io::stdout().flush();
+    fn on_execution_started(&self, _tool_name: &str, _args: &Map<String, Value>) {
+        // Tool start header is emitted once via AgentEvent::ToolCallStarted in build_cli_event_sink.
     }
 
     fn on_progress(&self, progress: CommandProgress) {
@@ -319,7 +311,7 @@ fn build_cli_event_sink(event_state: Arc<CliEventState>) -> AgentEventSink {
                 ..
             } => {
                 event_state.flush_line_if_needed();
-                print!(
+                println!(
                     "{}",
                     renderer.format_tool_call(&tool_name, &Value::Object(arguments))
                 );
@@ -327,7 +319,7 @@ fn build_cli_event_sink(event_state: Arc<CliEventState>) -> AgentEventSink {
             }
             AgentEvent::ToolCallResult { result } => {
                 event_state.flush_line_if_needed();
-                print!(
+                println!(
                     "{}",
                     renderer.format_tool_result(&result.tool_name, &result.output, result.is_error)
                 );
@@ -353,10 +345,31 @@ fn build_cli_event_sink(event_state: Arc<CliEventState>) -> AgentEventSink {
             AgentEvent::Verification { result } => {
                 event_state.flush_line_if_needed();
                 let label = result.command.as_deref().unwrap_or("verification");
-                if result.passed {
-                    println!("{}", renderer.format_success(&format!("{label}: passed")));
-                } else {
-                    println!("{}", renderer.format_warning(&format!("{label}: failed")));
+                match result.status {
+                    VerificationStatus::Passed => {
+                        println!("{}", renderer.format_success(&format!("{label}: passed")));
+                    }
+                    VerificationStatus::NotRun => {
+                        if let Some(reason) =
+                            result.reason.as_deref().filter(|s| !s.trim().is_empty())
+                        {
+                            println!(
+                                "  {}",
+                                renderer
+                                    .theme()
+                                    .muted(&format!("{label}: not run ({reason})"))
+                            );
+                        }
+                    }
+                    VerificationStatus::Inconclusive => {
+                        println!(
+                            "{}",
+                            renderer.format_warning(&format!("{label}: inconclusive"))
+                        );
+                    }
+                    VerificationStatus::Failed => {
+                        println!("{}", renderer.format_warning(&format!("{label}: failed")));
+                    }
                 }
             }
             AgentEvent::Compacted { event } => {

@@ -827,7 +827,13 @@ impl AgentLoop {
         }
 
         let cwd = PathBuf::from(&self.context.cwd);
-        self.discovered_skills = discover_skills(&cwd, &DiscoverSkillsOptions::default());
+        self.discovered_skills = discover_skills(
+            &cwd,
+            &DiscoverSkillsOptions {
+                include_global: false,
+                ..Default::default()
+            },
+        );
 
         let sys_prompt = self.build_current_system_prompt(self.mode());
         self.messages = vec![ChatMessage {
@@ -1118,6 +1124,7 @@ impl AgentLoop {
             let mut just_compacted = false;
             if review.is_none() {
                 let before_tokens = self.context_engine.estimate_messages_tokens(&self.messages);
+                let compaction_runs_before = self.context_engine.get_stats().compaction_runs;
                 let (compacted, modified) = self.context_engine.compact_with_status(
                     &self.messages,
                     &CompactOptions {
@@ -1130,6 +1137,13 @@ impl AgentLoop {
                 );
                 if modified {
                     self.messages = compacted;
+                }
+                // Match TS loop.ts: only emit Compacted, inject [RESUMPTION DIRECTIVE],
+                // and reset stagnation counters when an actual compaction run occurred —
+                // NOT on lightweight [Superseded] / duplicate tool-result pruning.
+                let ran_compaction =
+                    self.context_engine.get_stats().compaction_runs > compaction_runs_before;
+                if ran_compaction {
                     just_compacted = true;
                     let after_tokens = self.context_engine.estimate_messages_tokens(&self.messages);
                     let evt = self.context_engine.record_compaction_event(
@@ -3106,5 +3120,55 @@ mod tests {
             report.snapshot.as_ref().map(|s| s.objective.as_str()),
             Some("Bump version in service.rs")
         );
+    }
+
+    #[tokio::test]
+    async fn e2e_superseded_dedup_does_not_emit_false_compaction_event() {
+        let tmp = TempDir::new("no_false_compaction");
+        fs::write(
+            tmp.0.join("hello.js"),
+            "export function add(a, b) {\n  return a - b;\n}\n",
+        )
+        .expect("write hello.js");
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            tool_call_resp("view_file", json!({ "path": "hello.js" }), "c1"),
+            tool_call_resp(
+                "edit_file",
+                json!({
+                    "path": "hello.js",
+                    "target_content": "return a - b;",
+                    "replacement_content": "return a + b;"
+                }),
+                "c2",
+            ),
+            text_resp("Fixed add() in hello.js."),
+        ]));
+
+        let compacted_count = Arc::new(AtomicUsize::new(0));
+        let cc = Arc::clone(&compacted_count);
+        let sink: AgentEventSink = Arc::new(move |evt| {
+            if matches!(evt, AgentEvent::Compacted { .. }) {
+                cc.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let mut ctx = base_ctx(&tmp, true, Some(false));
+        ctx.num_ctx = Some(65536);
+        let mut agent = AgentLoop::new(ctx, Some(provider), Some(sink), None);
+        agent.set_skip_auto_verification(true);
+        agent.init().await.expect("init");
+        agent
+            .run("Fix add(a, b) in hello.js.", None)
+            .await
+            .expect("run");
+
+        assert_eq!(
+            compacted_count.load(Ordering::SeqCst),
+            0,
+            "lightweight [Superseded] dedup under 64K budget must NOT emit Compacted"
+        );
+        let updated = fs::read_to_string(tmp.0.join("hello.js")).expect("read");
+        assert!(updated.contains("return a + b;"));
     }
 }

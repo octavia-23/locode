@@ -33,11 +33,24 @@ pub struct DiscoveredSkill {
 }
 
 /// Options controlling skill discovery roots and limits.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct DiscoverSkillsOptions {
     pub home_dir: Option<PathBuf>,
     pub extra_dirs: Vec<PathBuf>,
     pub max_skills: Option<usize>,
+    /// When `false`, only project-local `.locode/skills` and `.agents/skills` (plus `extra_dirs`) are scanned.
+    pub include_global: bool,
+}
+
+impl Default for DiscoverSkillsOptions {
+    fn default() -> Self {
+        Self {
+            home_dir: None,
+            extra_dirs: Vec::new(),
+            max_skills: None,
+            include_global: true,
+        }
+    }
 }
 
 /// Parsed YAML frontmatter subset and markdown body from a `SKILL.md` file.
@@ -166,12 +179,14 @@ pub fn discover_skills(cwd: &Path, options: &DiscoverSkillsOptions) -> Vec<Disco
     for extra in &options.extra_dirs {
         roots.push((extra.clone(), SkillSource::Global));
     }
-    if let Some(home) = options.home_dir.clone().or_else(default_home_dir) {
-        roots.push((home.join(".agents").join("skills"), SkillSource::Global));
-        roots.push((
-            home.join(".gemini").join("config").join("skills"),
-            SkillSource::Global,
-        ));
+    if options.include_global {
+        if let Some(home) = options.home_dir.clone().or_else(default_home_dir) {
+            roots.push((home.join(".agents").join("skills"), SkillSource::Global));
+            roots.push((
+                home.join(".gemini").join("config").join("skills"),
+                SkillSource::Global,
+            ));
+        }
     }
 
     let mut seen = HashSet::new();
@@ -363,6 +378,7 @@ mod tests {
                 home_dir: Some(home),
                 extra_dirs: Vec::new(),
                 max_skills: None,
+                include_global: true,
             },
         );
         assert_eq!(skills.len(), 2);
@@ -408,6 +424,7 @@ mod tests {
                 home_dir: Some(root.path().join("empty-home")),
                 extra_dirs: Vec::new(),
                 max_skills: Some(1),
+                include_global: true,
             },
         );
         assert_eq!(limited.len(), 1);
@@ -423,6 +440,7 @@ mod tests {
                 home_dir: Some(root.path().join("empty-home")),
                 extra_dirs: Vec::new(),
                 max_skills: None,
+                include_global: true,
             },
         );
         assert_eq!(all.len(), 2);
@@ -476,6 +494,7 @@ mod tests {
                     home_dir: Some(root.path().join("empty-home")),
                     extra_dirs: Vec::new(),
                     max_skills: None,
+                    include_global: true,
                 },
             );
             assert!(
@@ -483,5 +502,38 @@ mod tests {
                 "symlink escaping skill root must be ignored"
             );
         }
+    }
+
+    #[test]
+    fn include_global_false_loads_only_project_skills() {
+        let root = TempDir::new("no-global");
+        let cwd = root.path().join("proj");
+        let home = root.path().join("home");
+        let proj_skill = cwd.join(".locode").join("skills").join("local-only");
+        let global_skill = home.join(".agents").join("skills").join("global-only");
+        fs::create_dir_all(&proj_skill).expect("mkdir proj");
+        fs::create_dir_all(&global_skill).expect("mkdir global");
+        fs::write(
+            proj_skill.join("SKILL.md"),
+            "---\nname: local-only\ndescription: project skill\n---\nbody",
+        )
+        .expect("write proj");
+        fs::write(
+            global_skill.join("SKILL.md"),
+            "---\nname: global-only\ndescription: unrelated global skill\n---\nbody",
+        )
+        .expect("write global");
+
+        let discovered = discover_skills(
+            &cwd,
+            &DiscoverSkillsOptions {
+                home_dir: Some(home),
+                extra_dirs: Vec::new(),
+                max_skills: None,
+                include_global: false,
+            },
+        );
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].name, "local-only");
     }
 }

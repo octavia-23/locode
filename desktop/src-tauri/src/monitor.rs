@@ -1,7 +1,10 @@
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use sysinfo::{CpuRefreshKind, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
+use sysinfo::{
+    CpuRefreshKind, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind,
+    System,
+};
 
 #[derive(Serialize)]
 pub struct GpuInfo {
@@ -68,11 +71,10 @@ fn pdh_buffer_len(buf_size: u32, elem_size: usize) -> Option<usize> {
 
 #[cfg(windows)]
 fn read_pdh_gpu_dedicated() -> (HashMap<String, u64>, HashMap<u32, u64>) {
-    use windows::core::{PCWSTR, w};
+    use windows::core::{w, PCWSTR};
     use windows::Win32::System::Performance::{
-        PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY,
         PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
-        PdhOpenQueryW,
+        PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY,
     };
 
     let mut by_luid: HashMap<String, u64> = HashMap::new();
@@ -229,8 +231,10 @@ fn query_gpus(adapter_usage: &HashMap<String, u64>) -> Vec<GpuInfo> {
 
         if let Ok(adapter3) = adapter1.cast::<IDXGIAdapter3>() {
             let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-            if unsafe { adapter3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }
-                .is_ok()
+            if unsafe {
+                adapter3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+            }
+            .is_ok()
             {
                 if used_bytes == 0 {
                     used_bytes = info.CurrentUsage;
@@ -309,7 +313,10 @@ fn collect_snapshot(inner_mutex: &Mutex<Inner>) -> Result<SystemSnapshot, String
     let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
     for (pid, proc_) in inner.system.processes() {
         if let Some(parent) = proc_.parent() {
-            children_map.entry(parent.as_u32()).or_default().push(pid.as_u32());
+            children_map
+                .entry(parent.as_u32())
+                .or_default()
+                .push(pid.as_u32());
         }
     }
 

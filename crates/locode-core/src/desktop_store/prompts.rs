@@ -2,7 +2,8 @@
 //! custom CRUD with strict validation & caps (200 / 4 MiB), atomic writes,
 //! built-in pin overrides, duplication, and safe single-pass `{{var}}` rendering.
 
-use crate::memory::{generate_uuid_v4, now_millis, write_file_atomic};
+use crate::memory::{generate_uuid_v4, now_millis};
+use crate::util::write_file_atomic;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -334,7 +335,14 @@ fn write_store(data_dir: &Path, store: &PersistedStore) -> Result<(), PromptErro
     if bytes.len() > MAX_STORE_BYTES {
         return Err(PromptError::StorageLimitExceeded);
     }
-    write_file_atomic(&store_file(data_dir), &bytes, true)?;
+    let path = store_file(data_dir);
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(parent)?;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    write_file_atomic(&path, &bytes, true)?;
     Ok(())
 }
 
@@ -581,7 +589,8 @@ pub fn render_prompt_template(content: &str, vars: &RenderPromptVars) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::{hex_encode, next_entropy_bytes};
+    use crate::memory::next_entropy_bytes;
+    use crate::util::hex_encode;
 
     struct TempDir(PathBuf);
     impl TempDir {

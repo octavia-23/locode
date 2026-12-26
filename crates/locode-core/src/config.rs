@@ -6,9 +6,7 @@ use crate::types::ProviderType;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Known API key environment variables whose empty/whitespace-only entries are discarded.
 pub const KNOWN_API_KEY_ENV_VARS: &[&str] = &[
@@ -444,7 +442,12 @@ pub fn save_api_key_to_env_file(
     );
     let updated = upsert_env_line(&existing, key_name, &new_line);
 
-    write_file_atomic_private(file_path, updated.as_bytes())
+    crate::util::write_file_atomic(file_path, updated.as_bytes(), true).map_err(|source| {
+        ConfigError::Io {
+            path: file_path.to_path_buf(),
+            source,
+        }
+    })
 }
 
 fn upsert_env_line(content: &str, key_name: &str, new_line: &str) -> String {
@@ -484,73 +487,6 @@ fn matches_env_assignment(line: &str, key_name: &str) -> bool {
         return false;
     };
     rest.trim_start().starts_with('=')
-}
-
-fn write_file_atomic_private(target: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("env");
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let tmp_path = parent.join(format!(".{file_name}.{pid}.{nonce}.tmp"));
-
-    let mut file = create_private_temp_file(&tmp_path)?;
-    let write_res = (|| -> std::io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-
-    if let Err(source) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(ConfigError::Io {
-            path: tmp_path,
-            source,
-        });
-    }
-
-    // On Windows, `rename` fails if the destination exists unless removed or replaced;
-    // try rename directly first, and fall back to removing existing on AlreadyExists/PermissionDenied.
-    if let Err(err) = fs::rename(&tmp_path, target) {
-        #[cfg(windows)]
-        {
-            if target.exists() {
-                let _ = fs::remove_file(target);
-                if let Err(source) = fs::rename(&tmp_path, target) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(ConfigError::Io {
-                        path: target.to_path_buf(),
-                        source,
-                    });
-                }
-                return Ok(());
-            }
-        }
-        let _ = fs::remove_file(&tmp_path);
-        return Err(ConfigError::Io {
-            path: target.to_path_buf(),
-            source: err,
-        });
-    }
-
-    Ok(())
-}
-
-fn create_private_temp_file(path: &Path) -> Result<fs::File, ConfigError> {
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path).map_err(|source| ConfigError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
 }
 
 /// Saves an API key into `~/.locode/.env` and sets it in the current process environment.
@@ -631,6 +567,7 @@ pub fn load_opencode_config(home_dir: &Path) -> Result<Vec<ExternalModelConfig>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn make_temp_dir(label: &str) -> PathBuf {
         let nonce = SystemTime::now()

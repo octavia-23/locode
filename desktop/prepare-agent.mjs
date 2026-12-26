@@ -1,4 +1,4 @@
-import { cp, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
@@ -8,6 +8,10 @@ import { fileURLToPath } from 'node:url'
 // This script only stages the pinned offline Vulkan llama.cpp runtime.
 const dest = fileURLToPath(new URL('./src-tauri/agent/', import.meta.url))
 await mkdir(dest, { recursive: true })
+// Remove stale pre-cutover Node sidecar artifacts without touching llama/.
+for (const stale of ['node.exe', 'node', 'agent.mjs', 'node_modules']) {
+  await rm(join(dest, stale), { recursive: true, force: true })
+}
 // Pin the Windows runtime so the packaged app can load GGUF files offline.
 if (process.platform === 'win32' && process.arch === 'x64') {
   const version = 'b13598'

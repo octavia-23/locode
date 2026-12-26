@@ -94,3 +94,43 @@ Two controlled single-variable sweeps (16 configs, `-c 65536`, `CUDA0`, `--lazy-
 - `--cache-type-k q4_0 --cache-type-v q4_0` (beats `q8_0` on both speed and +400 MiB VRAM)
 - Default `--poll 50` (beats `100`), speculative decoding **off** by default (optional `ngram-mod` for heavy verbatim-copy sessions; avoid `--moe-cache-fit` on 6 GB + 16 GB RAM).
 - Hybrid Qwen4 context note: `llama-server b13598` disables `--cache-reuse 256` automatically on this architecture (`srv load_model: cache_reuse is not supported by this context`).
+
+---
+
+## Native Rust Core Rewrite (`rewrite/native-rust-core` @ `b36d65b` vs. v0.5.0 TS/Node)
+
+### 1. Workspace & Frontend Verification
+| Command | Exit | Result / Counts | Wall Time |
+| :--- | :---: | :--- | ---: |
+| `cargo fmt --all -- --check` | `0` | Clean | `1,071 ms` |
+| `cargo check --workspace --all-targets` | `0` | Clean (`dev` profile) | `693 ms` |
+| `cargo clippy --workspace --all-targets -- -D warnings` | `0` | 0 warnings | `682 ms` |
+| `cargo test --workspace --locked` | `0` | **436 passed**, 0 failed, 0 ignored (`locode-cli`: **36**, `locode-core`: **397**, `locode-desktop`: **3**, doc-tests: **0**) | `13,564 ms` |
+| `npm --prefix desktop run build` | `0` | Frozen React frontend built cleanly (`vite` `7.89s`, chunk-size warning only) | `12,330 ms` |
+| `cargo build --release -p locode-cli --locked` | `0` | Built `target\release\locode.exe` (cached rebuild `0.30s`; clean build on parent `c15ae5c` took `1m 55s`) | `354 ms` |
+| `cargo build --release -p locode-desktop --locked` | `0`* | Built `target\release\locode-desktop.exe` (`1m 26s` with `RC` set to Windows Kits `10.0.26100.0\x64\rc.exe`) | `86,851 ms` |
+
+*\*Default non-VS PowerShell lacked `rc.exe` on `PATH` (`tauri-winres` exit `101`); setting `$env:RC` / adding `C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64` to `PATH` built cleanly with exit `0`.*
+
+### 2. Before vs. After — Disk Footprint
+| Component | v0.5.0 TS/Node | Native Rust (`b36d65b`) | Delta |
+| :--- | ---: | ---: | :--- |
+| CLI binary / bundle | `dist/` `730,082` B (0.70 MiB) + Node runtime required | `target\release\locode.exe`: **`13,146,112` B (12.54 MiB / 13.15 MB)** standalone | No Node.js required |
+| Desktop binary | `10,561,536` B (10.07 MiB) *(pre-v0.5.0 wrapper)* | `target\release\locode-desktop.exe`: **`23,499,776` B (22.41 MiB / 23.50 MB)** | `+12.34 MiB` (absorbs full core) |
+| Node sidecar (`node.exe` + `agent.mjs` + `node_modules/`) | `120,382,549` B (**114.81 MiB**) | **`0` B** (eliminated) | **`-114.81 MiB` (-100%)** |
+| **Desktop payload total** *(excl. `llama/`)* | **`130,944,085` B (124.88 MiB)** | **`23,499,776` B (22.41 MiB)** | **`-102.47 MiB` (-82.1%)** |
+| `desktop/src-tauri/agent/llama/` *(stays)* | `64,865,107` B (61.86 MiB, 33 files) | `64,865,107` B (61.86 MiB, 33 files) | Unchanged |
+
+### 3. Before vs. After — CLI Startup & Memory
+| Metric | v0.5.0 TS/Node | Native Rust (`target\release\locode.exe`) | Speedup / Reduction |
+| :--- | ---: | ---: | :--- |
+| `--version` Cold* (3 runs) | median **3,152.90 ms** (min 2,957.91, max 3,491.37) | median **8.48 ms** (run 1: 808.62, run 2: 8.48, run 3: 8.21) | **~372× faster** median |
+| `--version` Warm (3 runs) | median **1,075.49 ms** (min 943.92, max 1,180.26) | median **8.39 ms** (min 7.88, max 9.67) | **~128× faster** median |
+| `--version` output / `--help` | `0.5.0` (exit `0`) / exit `0` | `0.5.0` (exit `0`) / exit `0` (1,980 B stdout) | Parity |
+| `--help` 1-shot memory† | RSS **`112,660,480` B (107.44 MiB)** | PeakWS **`5,758,976` B (5.49 MiB)**, PeakPagefile `1,064,960` B (1.02 MiB) | **~19.6× lower** |
+
+*\*First 3 invocations without flushing Windows standby cache; Run 1 of native `locode.exe` was 808.62 ms (AV/cold PE load), subsequent runs ~8–9 ms. †Methodology differs: Node `process.memoryUsage().rss` captured inside a `process.exit` hook vs. native Win32 `GetProcessMemoryInfo().PeakWorkingSetSize` post-exit. Neither represents long-running WebView2 desktop idle RSS.*
+
+### Caveats & Pending Live Benchmark
+- **Live agentic benchmark pending:** Live RTX 4050 `scripts/coding-bench.ts` execution against native `locode.exe` (and local `llama-server` GGUF model) has not been run yet.
+- **Sidecar cleanup:** Pre-cutover untracked/gitignored artifacts under `desktop/src-tauri/agent/{node.exe,agent.mjs,node_modules}` are automatically removed by `desktop/prepare-agent.mjs` (while preserving `llama/`).

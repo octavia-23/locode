@@ -1,94 +1,77 @@
-# Locode Native Rust Core — Checkpoint
+# Locode Native Rust Core Rewrite — Checkpoint
 
-Last updated: Milestone 2 post-merge hardening (`m2-util-checkpoint`)  
-Active branch: `rewrite/native-rust-core`  
-Original `main`: `4e3ce98c0a30b43ccc16666c8dcf8bf5bd8c02d4`  
-Current commit: `ce088fa1ef933c35b5522afd77f67d3f3519ee15` (`merge: Milestone 2 agent memory and desktop persistence stores`)
+## Current State
+- **Current branch:** `rewrite/native-rust-core`
+- **Original reference revision (`main`):** `4e3ce98c0a30b43ccc16666c8dcf8bf5bd8c02d4`
+- **Current merged revision:** `666260e5f44b7422b2748c4e8ab495926d9a5a3d` (before this checkpoint commit)
+- **Active pause reason:** Quota at ~4% remaining (resets `2026-12-26T23:59:49Z`). All completed milestones are cleanly merged and tested; `m5c-engine-loop` worktree is preserved untouched with all 4 files written.
 
----
+## Completed & Merged Milestones
+- **M1 — Workspace & Baseline (`ecab80f`, `281ba78`, `e918f4b`):**
+  - 3-crate workspace (`Cargo.toml`, `Cargo.lock`, `crates/locode-core`, `crates/locode-cli`, `desktop/src-tauri`).
+  - Living docs `docs/rust-rewrite/{ARCHITECTURE,FEATURE_PARITY,CHECKPOINT}.md`.
+  - Baseline v0.5.0 metrics recorded (from `baseline-bench` `#6`).
+- **M2 — Foundation, Security, Persistence & Hardening (`ce088fa`, `2109933`):**
+  - `types`, `config`, `secret_redactor`, `security`, `journal` (+recovery), `git_checkpoint`, `memory`, `desktop_store::{memory,prompts,metrics,diagnostics}`, shared `util.rs` (`sha256`, `iso8601_utc`, `write_file_atomic`), safe Windows `.env` rename, workspace-wide `cargo fmt` clean.
+  - Feature IDs: `FP-S04`, `FP-S26`, `FP-S29`, `FP-S30`, `FP-S31`, `FP-S50`, `FP-S55`, `FP-S61`, `FP-S62`, `FP-D08`, `FP-D14`, `FP-D15`, `FP-D17`.
+- **M3A — Hardware, GGUF & Tuning (`2109933`, `84fae7f`):**
+  - `hardware`, `runtime::{profiles,pricing,gguf,ple,tensors,sysmem,discovery,catalog,calibration,recommendations,autotune}`.
+  - Feature IDs: `FP-S27`, `FP-S45`, `FP-S46`, `FP-D02`, `FP-D03`, `FP-D04`, `FP-D09`, `FP-D10`, `FP-D16`, `FP-D18`, `FP-D20`, `FP-D21`.
+- **M3B — Runtime Lifecycle & Win32 Job Object (`65359c4` merge):**
+  - `runtime::{job,detector,manager,cuda_runtime,strata,local}` + M3A SHA-256/GGUF/tensor dedup + `tokio`/`reqwest`/`futures-util`.
+  - Feature IDs: `FP-S43`, `FP-S44`, `FP-D06`, `FP-D13`, `FP-D19`.
+- **M4A — Parsers, Indexing, Edit Engine & Search (`ab960b1`, `6e84101`):**
+  - `providers::{types,tool_arguments}`, `tool_parser`, `agent::{vector_index,skills,mentions,small_model,prompt,repomap}`, `tools::{edit_engine,file_ops,search,semantic_search}`.
+  - Feature IDs: `FP-S05`, `FP-S06`, `FP-S07`, `FP-S09`, `FP-S10`, `FP-S12`, `FP-S41`, `FP-S42`, `FP-S47`, `FP-S48`, `FP-S49`, `FP-S51`, `FP-S63`.
+- **M4B — Providers, MCP, Terminal, Web, Verifier (`oxc_parser`) & PTY (`portable-pty`) (`1c7c63b` merge):**
+  - `providers::{anthropic,gemini,llama_cpp,ollama,openai_compatible,factory}`, `mcp` (Tokio stdio JSON-RPC 2.0 + trust gate + Job Object), `tools::{terminal,web,subagent,index}`, `agent::verifier` (`oxc_parser 0.164`), `desktop_store::terminal` (`portable-pty 0.9` ConPTY).
+  - Feature IDs: `FP-S13`, `FP-S33`–`FP-S40`, `FP-S52`, `FP-S53`, `FP-S54`, `FP-S56`, `FP-D22`.
+- **M5A — Engine Guards & Circuit Breaker (`65359c4`):**
+  - `engine::{types,schema_validator,permission_engine,assertion_guard,recovery_controller,repair_coordinator}`, `agent::{stagnation,architect,review}`.
+  - Feature IDs: `FP-S01`, `FP-S08`, `FP-S11`, `FP-S17`–`FP-S21`, `FP-S25`.
+- **M5B — Context Engine & Subagent Runner (`1c7c63b`):**
+  - `agent::{context,subagents}`.
+  - Feature IDs: `FP-S02`, `FP-S14`, `FP-S15`.
+- **M6A — Desktop Workspace, Git, Changes, Demos & Image Formats (`65359c4` merge):**
+  - `desktop_store::{image_formats,demos,changes,git,workspace}`.
+  - Feature IDs: `FP-D05`, `FP-D07`, `FP-D11`, `FP-D12`, `FP-D23`.
+- **M6B (partial) — Native CLI UI & Flags (`666260e`):**
+  - `crates/locode-cli/src/{theme,renderer,diff_viewer,prompt,commands,main}.rs` (+3 `Cargo.lock` edges for `serde`, `serde_json`, `tokio`).
+  - Feature IDs: `FP-S56` (CLI commands), `FP-S57`, `FP-S58`, `FP-S59`, `FP-S60`.
 
-## 1. Completed Work
+## Tests Executed & Passing
+- `locode-core`: **378 passed, 0 failed, 0 ignored** (at `1c7c63b`)
+- `locode-cli`: **35 passed, 0 failed, 0 ignored** (at `666260e`, `--locked`)
+- `locode-desktop`: **7 passed, 0 failed, 0 ignored** (at `1c7c63b`, `--locked`)
+- Total verified workspace tests: **420 passed, 0 failed, 0 ignored**
+- Baseline TS/Node reference (unchanged on `main`/`rewrite`): `npm test` 450 pass / 0 fail / 4 skip; `local-edit-eval.ts --offline` 4/4; `node.exe` + `agent.mjs` + `node_modules/` = `120,382,549` bytes (114.81 MiB).
 
-- **Milestone 1 (Inventory, Spec & Scaffold) — COMPLETE:**
-  - [ARCHITECTURE.md](./ARCHITECTURE.md): Exact 3-crate layout, full mapping for all **64** `src/**/*.ts` and **23** `desktop/*.ts` files, exact native dependency replacements, exact Tauri/RPC surface (2 Tauri commands, 13 `rpcHandlers` keys, 14 non-RPC request types, all emitted event types), compatible storage/config paths & JSON schemas.
-  - [FEATURE_PARITY.md](./FEATURE_PARITY.md): Complete feature matrix covering all 64 `src/**/*.ts` + 23 `desktop/*.ts` files mapped to 67 existing test files, plus concrete edge-case invariants for all 15 critical subsystems.
-  - `CHECKPOINT.md` (this file), 3-crate Cargo workspace (`crates/locode-core`, `crates/locode-cli`, `desktop/src-tauri`), and v0.5.0 baseline benchmarks (see §3).
-- **Milestone 2 (Foundation, Security & Persistence) — COMPLETE (`ce088fa1ef933c35b5522afd77f67d3f3519ee15`, 87/87 workspace tests passing at M2):**
-  - `locode-core::{types, config, secret_redactor, security}` (`FP-S55`, `FP-S61`, `FP-S62`, `FP-S50`) — merged in `2578500`.
-  - `locode-core::{journal, git_checkpoint}` (`FP-S29`, `FP-S30`, `FP-S31`, `FP-S26`) — merged in `40d6677`.
-  - `locode-core::{memory, desktop_store::{memory, prompts, metrics, diagnostics}}` (`FP-S04`, `FP-D08`, `FP-D14`, `FP-D15`, `FP-D17`) — merged in `ce088fa`.
-  - Post-M2 hardening (`m2-util-checkpoint`): deduplicated pure-std `sha256` / `sha256_hex` / `hex_encode` / `iso8601_utc` / `write_file_atomic` into `locode-core::util`, hardened `.env` Windows `fs::rename` against premature target deletion, ran `cargo fmt` on `desktop/src-tauri/src/{bridge,monitor}.rs`, and synced parity/checkpoint docs.
-- **Milestone 3A — LAUNCHED (in flight):**
-  - `m3-hw-gguf`: `hardware`, `runtime::{profiles, pricing, gguf, ple, tensors, sysmem, discovery}` (`FP-S27`, `FP-S45`, `FP-S46`, `FP-D09`, `FP-D10`, `FP-D16`, `FP-D20`, `FP-D21`).
-  - `m3-catalog-tune`: `runtime::{catalog, calibration, recommendations, autotune}` (`FP-D02`, `FP-D03`, `FP-D04`, `FP-D18`).
+## Work In Progress (Preserved in Swarm Worktree — DO NOT KILL BEFORE LANDING)
+- Worker `m5c-engine-loop` worktree:
+  `C:\Users\aksha\.gemini\antigravity\worktrees\3b2f9de2-2857-4af2-a7ca-07849cd06290\swarm-m5c-engine-loop-1078e547`
+  (based on `1c7c63b`; NOT yet verified or committed)
+  - Modified: `crates/locode-core/src/agent.rs`, `crates/locode-core/src/engine.rs`, `crates/locode-core/src/tools/semantic_search.rs`
+  - Untracked (written!): `crates/locode-core/src/agent/loop_runner.rs`, `crates/locode-core/src/engine/session_runner.rs`, `crates/locode-core/src/engine/tool_dispatcher.rs`, `crates/locode-core/src/engine/turn_executor.rs`
+  - Feature IDs: `FP-S03`, `FP-S22`, `FP-S23`, `FP-S24`
 
----
+## Remaining Work (Exact Next Actions After Quota Reset)
+1. **Land M5C (`m5c-engine-loop`):**
+   - Run `cargo fmt -p locode-core -- --check`, `cargo check -p locode-core --all-targets`, `cargo test -p locode-core --locked`, `cargo clippy -p locode-core --all-targets -- -D warnings` in `swarm-m5c-engine-loop-1078e547`. Fix any remaining compile/clippy/test errors, commit, verify, and merge into `rewrite/native-rust-core` (unioning `agent.rs` if needed — currently no conflict expected).
+2. **Wire `locode-cli/src/main.rs` (`AgentRunner` seam) to `locode_core::agent::loop_runner::AgentLoop`.**
+3. **Implement `DesktopHost` (`FP-D01`, port of `desktop/agent.ts`)** in `crates/locode-core/src/desktop_store/host.rs` and rewire `desktop/src-tauri/src/bridge.rs` to call `DesktopHost` in-process (eliminating `node.exe`, `agent.mjs`, stdio IPC).
+4. **Update packaging & CI (M7):**
+   - Update `desktop/prepare-agent.mjs` to bundle ONLY `llama-server` (drop `node.exe`, `agent.mjs`, `node-pty`, `esbuild`).
+   - Update `.github/workflows/{ci,release}.yml` and `docs/rust-rewrite/FEATURE_PARITY.md` (sync all 87 rows).
+   - Run full workspace release build + `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test --workspace --locked` + `npm --prefix desktop run build`.
+   - Benchmark native `locode.exe` startup/size/RSS & packaged desktop app (and `scripts/coding-bench.ts` against native `locode` CLI if GPU/model ready), record before/after numbers in `docs/BENCHMARKS.md` and final report.
 
-## 2. Milestones (M1 – M7)
+## Commands to Resume
+```powershell
+git status; git log --oneline -n 10
+# Check WIP M5C worktree:
+git -C "C:\Users\aksha\.gemini\antigravity\worktrees\3b2f9de2-2857-4af2-a7ca-07849cd06290\swarm-m5c-engine-loop-1078e547" status -s
+cargo test --workspace --locked
+```
 
-| Milestone | Scope | Status |
-| --- | --- | --- |
-| **M1** | Inventory, architecture spec, parity matrix, 3-crate workspace scaffold, baseline benchmarks | **COMPLETE** |
-| **M2** | Foundation, security & persistence (`version`, `types`, `config`, `security`, `secret_redactor`, `memory`, `journal`, `git_checkpoint`, `desktop_store/{memory,prompts,metrics,diagnostics}`, `util`) | **COMPLETE** (`ce088fa`, 87/87 workspace tests at M2) |
-| **M3** | **M3A** (hardware, profiles, pricing, GGUF, PLE, tensors, sysmem, discovery, catalog, calibration, recommendations, autotune) + **M3B** (tools, MCP stdio client, `oxc_parser` verifier & edit engine, Job Object terminal, web/DNS pinning, vector index, repomap, skills, mentions) | **IN_PROGRESS** (M3A launched; M3B next) |
-| **M4** | Providers, argument recovery & core agent engine (`openai_compat`, `anthropic`, `gemini`, `ollama`, `llama_cpp`, `tool_arguments`, `tool_parser`, `permission_engine`, `recovery_controller`, `stagnation`, `turn_executor`, `tool_dispatcher`, `context`, `loop`, `review`, `subagents`, `architect`) | **PENDING** |
-| **M5** | Inference & desktop backend (`gguf`, `tensors`, `memory`, `ple`, `catalog`, `recommendations`, `autotune`, `calibration`, `strata`, `cuda_runtime`, `sysmem`, `discovery`, `local`, `workspace`, `git/ops`, `changes`, `terminal` via `portable-pty`, `diagnostics`, `demos`) | **PENDING** |
-| **M6** | Desktop Tauri host cutover (in-process `locode_core::desktop::rpc`, remove `node.exe`/`agent.mjs`/`node_modules` from installer, keep `llama-server.exe`) + `locode-cli` (`clap`, REPL, slash commands, renderer, diff viewer, theme) | **PENDING** |
-| **M7** | Parity verification, `local-edit-eval --offline`, `coding-bench`, NSIS bundle size / cold-start / idle-RSS comparison vs v0.5.0 baseline, cleanup & release | **PENDING** |
-
----
-
-## 3. Baseline Metrics (v0.5.0 TypeScript / Node.js)
-
-> Exact read-only measurements recorded from `baseline-bench` (board `#6`, `HEAD` `7332597616a21c55a0f7bd5bbe6730b0a5f96776`).
-
-### 3.1 Host Specs (`#6`)
-- **OS:** Microsoft Windows 11 Home Single Language 10.0.26300 (Build 26300), 64-bit
-- **CPU:** 13th Gen Intel Core i5-13420H (8 cores, 12 logical)
-- **RAM:** 15.65 GB (`16,802,910,208` bytes)
-- **GPU:** NVIDIA GeForce RTX 4050 Laptop GPU (`6,141 MiB` VRAM, driver `621.47`)
-- **Toolchains:** Node `v26.13.0` / npm `11.20.0`, `rustc 1.99.1` / `cargo 1.99.1`
-
-### 3.2 CLI Startup, Sizes, Verification & RSS (`#6`)
-
-| Metric | v0.5.0 TS/Node Baseline | Rust Target / Result |
-| --- | --- | --- |
-| Cold\* CLI startup (`node dist/cli.js --version`) | Median **3,152.90 ms** (min 2,957.91 / max 3,491.37) | PENDING (M6/M7) |
-| Warm CLI startup (`node dist/cli.js --version`) | Median **1,075.49 ms** (min 943.92 / max 1,180.26) | PENDING (M6/M7) |
-| Dev CLI startup (`tsx.cmd src/cli.ts --version`) | Cold\* median **5,258.28 ms** / Warm median **1,604.91 ms** | PENDING (M6/M7) |
-| `npx tsx src/cli.ts --version` | Cold\* median **10,462.17 ms** / Warm median **12,426.35 ms** | N/A (removed) |
-| `dist/` total size | `730,082` B (0.70 MiB / 0.73 MB, 5 files) | N/A (removed) |
-| `desktop/src-tauri/agent/node.exe` size | `100,097,864` B (95.46 MiB / 100.10 MB) | `0 B` (removed) |
-| `desktop/src-tauri/agent/agent.mjs` size | `6,014,421` B (5.74 MiB / 6.01 MB) | `0 B` (removed) |
-| `desktop/src-tauri/agent/node_modules/` total | `14,270,264` B (13.61 MiB / 14.27 MB, 57 files: `node-pty` `2,739,556` B, `esbuild` `143,823` B, `@esbuild` `11,386,885` B) | `0 B` (removed) |
-| **Total Node sidecar eliminated** | **`120,382,549` B (114.81 MiB / 120.38 MB)** | **`0 B`** |
-| `desktop/src-tauri/agent/llama/` size (retained) | `64,865,107` B (61.86 MiB / 64.87 MB, 33 files) | Retained |
-| `locode-desktop.exe` (pre-v0.5.0 release build) | `10,561,536` B (10.07 MiB / 10.56 MB) | PENDING (M6/M7) |
-| Latest NSIS installer (`Locode_0.4.0_x64-setup.exe`; no v0.5.0 built yet) | `51,197,709` B (48.83 MiB / 51.20 MB) | PENDING (M6/M7) |
-| Node idle RSS (1-shot probes, NOT WebView2 idle RSS) | Bare `47.68 MiB`; `dist/index.js` loaded **`106.44 MiB`**; CLI `--help` exit **`107.44 MiB`**; peak WS `107.31 MiB` | PENDING (M6/M7) |
-| `npm test` (67 test files) | `454` total, `450` pass, `0` fail, `4` skipped (`29,410.97 ms` reported / `30,306.56 ms` wall) | PENDING (M7) |
-| `local-edit-eval.ts --offline` | `4/4` (`100.0%`), 1st-try `100.0%`, mode `100.0%`, avg tools `2.3`, invalid `0`, blocked `0`, extra `0` (`1,343 ms` reported) | PENDING (M7) |
-| `cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml` | `7` passed, `0` failed, `0` ignored (`0.04s` run / `16.77s` compile) | **87/87** workspace tests passing at M2 (`ce088fa`) |
-
-*\*Cold = first 3 invocations in session without flushing Windows standby/disk cache; concurrent swarm activity present on host.*
-
-### 3.3 RTX 4050 Reference Benchmarks (`docs/BENCHMARKS.md` @ `7332597616a21c55a0f7bd5bbe6730b0a5f96776`, via `#6`)
-- Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` (`llama-server.exe b13598`, CUDA 12.4, `-c 65536 -np 1 --device CUDA0 -ngl 41 --n-cpu-moe 34 -b 512 -ub 128 -fa on --cache-type-k q4_0 --cache-type-v q4_0 -t 8 --no-repack --load-mode mmap --lazy-mode on --fit off --cache-ram 0 --cache-reuse 256`, thinking OFF).
-- 5-task agentic suite vs OpenCode `v2.2.7`: Pass@1 **5/5 (100%)** vs 4/5 (80%), Hidden Grader **5/5** vs 5/5, Self-Tests **5/5** vs 4/5, Tool Calls **30** vs 44 (-32%), Completion Tokens **13,431** vs 17,685 (-24%), Wall Time **1,032.8s (17m 13s)** vs 1,507.4s (25m 07s) (1.46× faster), Extra Files **0** vs 0.
-- Microbench (`docs/BENCHMARKS.md`, 384 gen tokens): `novel_code` **20.95 tok/s**, `repo_edit` **20.85 tok/s**, min VRAM free **1,328 MiB** (peak ~4,593 MiB). Speculative decoding off by default.
-
----
-
-## 4. Exact Next Actions — Milestone 3B (Tools, MCP, Verifier & Edit Engine)
-
-Once `verifier` approves M3A (`m3-hw-gguf` + `m3-catalog-tune`) and `m2-util-checkpoint`, and coordinator merges them into `rewrite/native-rust-core`:
-
-1. **Wire M3A modules cleanly**
-   - Connect `runtime::{autotune, calibration, catalog, recommendations}` to `runtime::{gguf, sysmem}` and `desktop_store::memory` (eliminating any temporary narrow structs).
-2. **Launch M3B workstreams**
-   - File & edit tools: `tools::{file_ops, edit_engine, search, mod}` (`FP-S46`, `FP-S47`, `FP-S48`, `FP-S49`).
-   - Process, web & MCP: `tools::{terminal, web}` (Win32 Job Object / POSIX group kill, DNS-pinned HTTP fetch) and `mcp::{types, manager}` (stdio JSON-RPC 2.0 client) (`FP-S32`, `FP-S33`, `FP-S53`, `FP-S54`).
-   - Verifier & context helpers: `agent::{verifier, vector_index, repomap, skills, mentions}` (`oxc_parser` fast syntax check, hybrid trigram+lexical index) (`FP-S05`, `FP-S07`, `FP-S09`, `FP-S14`, `FP-S15`).
-3. **Milestone 3 Gate:**
-   - Pass `cargo fmt --all -- --check`, `cargo test --workspace --locked`, and `cargo clippy --workspace --all-targets -- -D warnings`.
-   - Flip verified M3 rows in `FEATURE_PARITY.md` to `UNIT_TESTED` and update this checkpoint.
+## External Blockers
+- Quota exhausted/low (~4% remaining, resets `2026-12-26T23:59:49Z`).

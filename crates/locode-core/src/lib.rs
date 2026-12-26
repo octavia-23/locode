@@ -7,6 +7,7 @@ pub mod engine;
 pub mod git_checkpoint;
 pub mod hardware;
 pub mod journal;
+pub mod mcp;
 pub mod memory;
 pub mod providers;
 pub mod runtime;

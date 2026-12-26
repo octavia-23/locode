@@ -190,17 +190,19 @@ struct RunningWorker {
     _job: Option<job::JobObject>,
 }
 
+type SharedStdin = Arc<Mutex<Option<ChildStdin>>>;
+
 #[derive(Default)]
 struct WorkerState {
     process: Option<RunningWorker>,
-    stdin: Option<Arc<Mutex<Option<ChildStdin>>>>,
+    stdin: Option<SharedStdin>,
     shutting_down: bool,
 }
 
 #[derive(Default)]
 pub struct Worker(Arc<Mutex<WorkerState>>);
 
-fn close_stdin_nonblocking(stdin_slot: Option<Arc<Mutex<Option<ChildStdin>>>>) -> bool {
+fn close_stdin_nonblocking(stdin_slot: Option<SharedStdin>) -> bool {
     let Some(stdin_arc) = stdin_slot else {
         return false;
     };
@@ -330,7 +332,7 @@ fn snapshot_tail(tail: &Mutex<VecDeque<String>>) -> String {
     guard.iter().cloned().collect::<Vec<_>>().join("\n")
 }
 
-fn start(app: AppHandle) -> Result<(RunningWorker, Arc<Mutex<Option<ChildStdin>>>), String> {
+fn start(app: AppHandle) -> Result<(RunningWorker, SharedStdin), String> {
     let dir = if cfg!(debug_assertions) {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
     } else {

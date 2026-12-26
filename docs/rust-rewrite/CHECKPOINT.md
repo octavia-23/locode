@@ -3,7 +3,7 @@
 ## Current State
 - **Current branch:** `rewrite/native-rust-core`
 - **Original reference revision (`main`):** `4e3ce98c0a30b43ccc16666c8dcf8bf5bd8c02d4`
-- **Current merged revision:** `666260e5f44b7422b2748c4e8ab495926d9a5a3d` (before this checkpoint commit)
+- **Current merged revision:** `3281e7f5d8117a438a7c95ea1018f35a5a3c2ee4` (M5C merged cleanly! Before this checkpoint commit)
 - **Active pause reason:** Quota at ~4% remaining (resets `2026-12-26T23:59:49Z`). All completed milestones are cleanly merged and tested; `m5c-engine-loop` worktree is preserved untouched with all 4 files written.
 
 ## Completed & Merged Milestones
@@ -32,6 +32,9 @@
 - **M5B — Context Engine & Subagent Runner (`1c7c63b`):**
   - `agent::{context,subagents}`.
   - Feature IDs: `FP-S02`, `FP-S14`, `FP-S15`.
+- **M5C — Tool Dispatcher, Session Runner, Turn Executor & Unified `AgentLoop` (`3281e7f` merge):**
+  - `engine::{tool_dispatcher,session_runner,turn_executor}`, `agent::loop_runner`, `LocalVectorIndexBackend` in `tools::semantic_search`.
+  - Feature IDs: `FP-S03`, `FP-S22`, `FP-S23`, `FP-S24` (all 9 end-to-end mocked `LlmProvider` tests passing).
 - **M6A — Desktop Workspace, Git, Changes, Demos & Image Formats (`65359c4` merge):**
   - `desktop_store::{image_formats,demos,changes,git,workspace}`.
   - Feature IDs: `FP-D05`, `FP-D07`, `FP-D11`, `FP-D12`, `FP-D23`.
@@ -40,26 +43,19 @@
   - Feature IDs: `FP-S56` (CLI commands), `FP-S57`, `FP-S58`, `FP-S59`, `FP-S60`.
 
 ## Tests Executed & Passing
-- `locode-core`: **378 passed, 0 failed, 0 ignored** (at `1c7c63b`)
+- `locode-core`: **394 passed, 0 failed, 0 ignored** (verified at `9222f21` -> merged `3281e7f`)
 - `locode-cli`: **35 passed, 0 failed, 0 ignored** (at `666260e`, `--locked`)
 - `locode-desktop`: **7 passed, 0 failed, 0 ignored** (at `1c7c63b`, `--locked`)
-- Total verified workspace tests: **420 passed, 0 failed, 0 ignored**
+- Total verified tests across crates: **436 passed, 0 failed, 0 ignored**
 - Baseline TS/Node reference (unchanged on `main`/`rewrite`): `npm test` 450 pass / 0 fail / 4 skip; `local-edit-eval.ts --offline` 4/4; `node.exe` + `agent.mjs` + `node_modules/` = `120,382,549` bytes (114.81 MiB).
 
-## Work In Progress (Preserved in Swarm Worktree — DO NOT KILL BEFORE LANDING)
-- Worker `m5c-engine-loop` worktree:
-  `C:\Users\aksha\.gemini\antigravity\worktrees\3b2f9de2-2857-4af2-a7ca-07849cd06290\swarm-m5c-engine-loop-1078e547`
-  (based on `1c7c63b`; NOT yet verified or committed)
-  - Modified: `crates/locode-core/src/agent.rs`, `crates/locode-core/src/engine.rs`, `crates/locode-core/src/tools/semantic_search.rs`
-  - Untracked (written!): `crates/locode-core/src/agent/loop_runner.rs`, `crates/locode-core/src/engine/session_runner.rs`, `crates/locode-core/src/engine/tool_dispatcher.rs`, `crates/locode-core/src/engine/turn_executor.rs`
-  - Feature IDs: `FP-S03`, `FP-S22`, `FP-S23`, `FP-S24`
+## Work In Progress
+- None — all author worktrees merged and cleaned up. `rewrite/native-rust-core` is clean.
 
 ## Remaining Work (Exact Next Actions After Quota Reset)
-1. **Land M5C (`m5c-engine-loop`):**
-   - Run `cargo fmt -p locode-core -- --check`, `cargo check -p locode-core --all-targets`, `cargo test -p locode-core --locked`, `cargo clippy -p locode-core --all-targets -- -D warnings` in `swarm-m5c-engine-loop-1078e547`. Fix any remaining compile/clippy/test errors, commit, verify, and merge into `rewrite/native-rust-core` (unioning `agent.rs` if needed — currently no conflict expected).
-2. **Wire `locode-cli/src/main.rs` (`AgentRunner` seam) to `locode_core::agent::loop_runner::AgentLoop`.**
-3. **Implement `DesktopHost` (`FP-D01`, port of `desktop/agent.ts`)** in `crates/locode-core/src/desktop_store/host.rs` and rewire `desktop/src-tauri/src/bridge.rs` to call `DesktopHost` in-process (eliminating `node.exe`, `agent.mjs`, stdio IPC).
-4. **Update packaging & CI (M7):**
+1. **Wire `locode-cli/src/main.rs` (`AgentRunner` seam) to `locode_core::agent::loop_runner::AgentLoop`.**
+2. **Implement `DesktopHost` (`FP-D01`, port of `desktop/agent.ts`)** in `crates/locode-core/src/desktop_store/host.rs` and rewire `desktop/src-tauri/src/bridge.rs` to call `DesktopHost` in-process (eliminating `node.exe`, `agent.mjs`, stdio IPC).
+3. **Update packaging & CI (M7):**
    - Update `desktop/prepare-agent.mjs` to bundle ONLY `llama-server` (drop `node.exe`, `agent.mjs`, `node-pty`, `esbuild`).
    - Update `.github/workflows/{ci,release}.yml` and `docs/rust-rewrite/FEATURE_PARITY.md` (sync all 87 rows).
    - Run full workspace release build + `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test --workspace --locked` + `npm --prefix desktop run build`.

@@ -1,21 +1,26 @@
 # Locode Native Rust Core — Checkpoint
 
-Last updated: Milestone 1 (`parity-inventory`)  
+Last updated: Milestone 2 post-merge hardening (`m2-util-checkpoint`)  
 Active branch: `rewrite/native-rust-core`  
 Original `main`: `4e3ce98c0a30b43ccc16666c8dcf8bf5bd8c02d4`  
-Current base commit: `7332597616a21c55a0f7bd5bbe6730b0a5f96776` (`chore: update ROADMAP.md to v0.5.0 and unify CLI version via LOCODE_VERSION`)
+Current commit: `ce088fa1ef933c35b5522afd77f67d3f3519ee15` (`merge: Milestone 2 agent memory and desktop persistence stores`)
 
 ---
 
 ## 1. Completed Work
 
-- **Milestone 1 (Inventory & Spec) — docs authored by `parity-inventory`:**
+- **Milestone 1 (Inventory, Spec & Scaffold) — COMPLETE:**
   - [ARCHITECTURE.md](./ARCHITECTURE.md): Exact 3-crate layout, full mapping for all **64** `src/**/*.ts` and **23** `desktop/*.ts` files, exact native dependency replacements, exact Tauri/RPC surface (2 Tauri commands, 13 `rpcHandlers` keys, 14 non-RPC request types, all emitted event types), compatible storage/config paths & JSON schemas.
   - [FEATURE_PARITY.md](./FEATURE_PARITY.md): Complete feature matrix covering all 64 `src/**/*.ts` + 23 `desktop/*.ts` files mapped to 67 existing test files, plus concrete edge-case invariants for all 15 critical subsystems.
-  - `CHECKPOINT.md` (this file).
-- **Parallel M1 workstreams (in flight / awaiting verifier merge):**
-  - `workspace-scaffold`: 3-crate Cargo workspace (`crates/locode-core`, `crates/locode-cli`, `desktop/src-tauri`).
-  - `baseline-bench`: Read-only v0.5.0 Node/TS baseline measurements (see §3).
+  - `CHECKPOINT.md` (this file), 3-crate Cargo workspace (`crates/locode-core`, `crates/locode-cli`, `desktop/src-tauri`), and v0.5.0 baseline benchmarks (see §3).
+- **Milestone 2 (Foundation, Security & Persistence) — COMPLETE (`ce088fa1ef933c35b5522afd77f67d3f3519ee15`, 87/87 workspace tests passing at M2):**
+  - `locode-core::{types, config, secret_redactor, security}` (`FP-S55`, `FP-S61`, `FP-S62`, `FP-S50`) — merged in `2578500`.
+  - `locode-core::{journal, git_checkpoint}` (`FP-S29`, `FP-S30`, `FP-S31`, `FP-S26`) — merged in `40d6677`.
+  - `locode-core::{memory, desktop_store::{memory, prompts, metrics, diagnostics}}` (`FP-S04`, `FP-D08`, `FP-D14`, `FP-D15`, `FP-D17`) — merged in `ce088fa`.
+  - Post-M2 hardening (`m2-util-checkpoint`): deduplicated pure-std `sha256` / `sha256_hex` / `hex_encode` / `iso8601_utc` / `write_file_atomic` into `locode-core::util`, hardened `.env` Windows `fs::rename` against premature target deletion, ran `cargo fmt` on `desktop/src-tauri/src/{bridge,monitor}.rs`, and synced parity/checkpoint docs.
+- **Milestone 3A — LAUNCHED (in flight):**
+  - `m3-hw-gguf`: `hardware`, `runtime::{profiles, pricing, gguf, ple, tensors, sysmem, discovery}` (`FP-S27`, `FP-S45`, `FP-S46`, `FP-D09`, `FP-D10`, `FP-D16`, `FP-D20`, `FP-D21`).
+  - `m3-catalog-tune`: `runtime::{catalog, calibration, recommendations, autotune}` (`FP-D02`, `FP-D03`, `FP-D04`, `FP-D18`).
 
 ---
 
@@ -23,9 +28,9 @@ Current base commit: `7332597616a21c55a0f7bd5bbe6730b0a5f96776` (`chore: update 
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
-| **M1** | Inventory, architecture spec, parity matrix, 3-crate workspace scaffold, baseline benchmarks | **IN_PROGRESS** (docs complete; awaiting scaffold + bench merge) |
-| **M2** | Foundation, security & persistence (`version`, `types`, `config`, `security/*`, `secret_redactor`, `persistence/{memory,journal,recovery,metrics,prompts}`) | **PENDING** |
-| **M3** | Tools, MCP stdio client, `oxc_parser` verifier & edit engine (`file_ops`, `edit_engine`, `search`, `terminal` + Job Object, `web` + DNS pinning, `mcp`, `vector_index`, `repomap`, `skills`, `mentions`) | **PENDING** |
+| **M1** | Inventory, architecture spec, parity matrix, 3-crate workspace scaffold, baseline benchmarks | **COMPLETE** |
+| **M2** | Foundation, security & persistence (`version`, `types`, `config`, `security`, `secret_redactor`, `memory`, `journal`, `git_checkpoint`, `desktop_store/{memory,prompts,metrics,diagnostics}`, `util`) | **COMPLETE** (`ce088fa`, 87/87 workspace tests at M2) |
+| **M3** | **M3A** (hardware, profiles, pricing, GGUF, PLE, tensors, sysmem, discovery, catalog, calibration, recommendations, autotune) + **M3B** (tools, MCP stdio client, `oxc_parser` verifier & edit engine, Job Object terminal, web/DNS pinning, vector index, repomap, skills, mentions) | **IN_PROGRESS** (M3A launched; M3B next) |
 | **M4** | Providers, argument recovery & core agent engine (`openai_compat`, `anthropic`, `gemini`, `ollama`, `llama_cpp`, `tool_arguments`, `tool_parser`, `permission_engine`, `recovery_controller`, `stagnation`, `turn_executor`, `tool_dispatcher`, `context`, `loop`, `review`, `subagents`, `architect`) | **PENDING** |
 | **M5** | Inference & desktop backend (`gguf`, `tensors`, `memory`, `ple`, `catalog`, `recommendations`, `autotune`, `calibration`, `strata`, `cuda_runtime`, `sysmem`, `discovery`, `local`, `workspace`, `git/ops`, `changes`, `terminal` via `portable-pty`, `diagnostics`, `demos`) | **PENDING** |
 | **M6** | Desktop Tauri host cutover (in-process `locode_core::desktop::rpc`, remove `node.exe`/`agent.mjs`/`node_modules` from installer, keep `llama-server.exe`) + `locode-cli` (`clap`, REPL, slash commands, renderer, diff viewer, theme) | **PENDING** |
@@ -63,7 +68,7 @@ Current base commit: `7332597616a21c55a0f7bd5bbe6730b0a5f96776` (`chore: update 
 | Node idle RSS (1-shot probes, NOT WebView2 idle RSS) | Bare `47.68 MiB`; `dist/index.js` loaded **`106.44 MiB`**; CLI `--help` exit **`107.44 MiB`**; peak WS `107.31 MiB` | PENDING (M6/M7) |
 | `npm test` (67 test files) | `454` total, `450` pass, `0` fail, `4` skipped (`29,410.97 ms` reported / `30,306.56 ms` wall) | PENDING (M7) |
 | `local-edit-eval.ts --offline` | `4/4` (`100.0%`), 1st-try `100.0%`, mode `100.0%`, avg tools `2.3`, invalid `0`, blocked `0`, extra `0` (`1,343 ms` reported) | PENDING (M7) |
-| `cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml` | `7` passed, `0` failed, `0` ignored (`0.04s` run / `16.77s` compile) | PENDING (M1/M6/M7) |
+| `cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml` | `7` passed, `0` failed, `0` ignored (`0.04s` run / `16.77s` compile) | **87/87** workspace tests passing at M2 (`ce088fa`) |
 
 *\*Cold = first 3 invocations in session without flushing Windows standby/disk cache; concurrent swarm activity present on host.*
 
@@ -74,23 +79,16 @@ Current base commit: `7332597616a21c55a0f7bd5bbe6730b0a5f96776` (`chore: update 
 
 ---
 
-## 4. Exact Next Actions — Milestone 2 (Foundation, Security & Persistence)
+## 4. Exact Next Actions — Milestone 3B (Tools, MCP, Verifier & Edit Engine)
 
-Once `verifier` approves M1 (`workspace-scaffold` + `parity-inventory`) and coordinator merges both branches into `rewrite/native-rust-core`:
+Once `verifier` approves M3A (`m3-hw-gguf` + `m3-catalog-tune`) and `m2-util-checkpoint`, and coordinator merges them into `rewrite/native-rust-core`:
 
-1. **`crates/locode-core/src/version.rs` & `types.rs` & `config.rs`**
-   - Implement `LOCODE_VERSION`, `ProviderType` (12 variants), `ThinkingLevel`, `ToolDefinition`, `ChatMessage`, `ChatImage`, `AgentContext`.
-   - Implement `~/.locode/.env` read/write/mask/prefix-detect and `opencode.json`/`config.json` loader (`FP-S55`, `FP-S61`, `FP-S64`).
-2. **`crates/locode-core/src/security/`**
-   - `path.rs`: `resolve_safe_path` w/ Windows case-insensitivity, symlink/junction `realpath`, and `ENOENT` ancestor walk (`FP-S50` §4.1).
-   - `command.rs`: `classify_command_security` w/ wrapper unwrapping, backslash escape normalization, compound splitter, substitution & inline script extractors (incl. PowerShell `-enc` UTF-16LE decode), base64/hex pipe guard (`FP-S50` §4.3).
-   - `ssrf.rs`: `normalize_hostname`, full IPv4/IPv6 CIDR expansion (fail-closed), metadata blocks, DNS resolution returning pinned socket addresses (`FP-S50` §4.4).
-   - `secret_redactor.rs`: `is_sensitive_file`, `is_unredactable_sensitive_file`, `is_sensitive_key_name`, `redact_structured_content`, `redact_secrets`, `redact_secrets_from_messages` (`FP-S62` §4.2).
-3. **`crates/locode-core/src/persistence/`**
-   - `memory.rs`: instruction files (`LOCODE.md`/`AGENTS.md`/`CLAUDE.md`/`.locoderules`), `ProjectMemory`, `SessionMemory` w/ `/fork` & legacy `session.json` fallback (`FP-S04`).
-   - `journal_types.rs`, `journal.rs`, `recovery.rs`: schema v1 checksummed event log, snapshot persistence, interrupted tool/verification reconciliation (`FP-S29`, `FP-S30`, `FP-S31`).
-   - `metrics.rs` & `prompts.rs`: `metrics/history.json` (`schema: 1`, `max=500`, percentiles/compare/CSV) and `prompts/templates.json` (`version: 1`, 6 built-ins, CRUD/render) (`FP-D15`, `FP-D17`).
-4. **Milestone 2 Gate:**
-   - Port security, secret-redactor, config, memory, journal, metrics, and prompts tests into `crates/locode-core/tests/` (including roundtrip tests reading real TS-generated JSON fixtures).
-   - Pass `cargo test --workspace --locked` and `cargo clippy --workspace --all-targets -- -D warnings`.
-   - Flip corresponding rows in `FEATURE_PARITY.md` to `VERIFIED` and update this checkpoint.
+1. **Wire M3A modules cleanly**
+   - Connect `runtime::{autotune, calibration, catalog, recommendations}` to `runtime::{gguf, sysmem}` and `desktop_store::memory` (eliminating any temporary narrow structs).
+2. **Launch M3B workstreams**
+   - File & edit tools: `tools::{file_ops, edit_engine, search, mod}` (`FP-S46`, `FP-S47`, `FP-S48`, `FP-S49`).
+   - Process, web & MCP: `tools::{terminal, web}` (Win32 Job Object / POSIX group kill, DNS-pinned HTTP fetch) and `mcp::{types, manager}` (stdio JSON-RPC 2.0 client) (`FP-S32`, `FP-S33`, `FP-S53`, `FP-S54`).
+   - Verifier & context helpers: `agent::{verifier, vector_index, repomap, skills, mentions}` (`oxc_parser` fast syntax check, hybrid trigram+lexical index) (`FP-S05`, `FP-S07`, `FP-S09`, `FP-S14`, `FP-S15`).
+3. **Milestone 3 Gate:**
+   - Pass `cargo fmt --all -- --check`, `cargo test --workspace --locked`, and `cargo clippy --workspace --all-targets -- -D warnings`.
+   - Flip verified M3 rows in `FEATURE_PARITY.md` to `UNIT_TESTED` and update this checkpoint.

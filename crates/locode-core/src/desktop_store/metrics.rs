@@ -3,7 +3,8 @@
 //! configuration comparison, and JSON/CSV export with formula-injection neutralization.
 
 use crate::desktop_store::memory::OptimizationMode;
-use crate::memory::{generate_uuid_v4, now_millis, truncate_chars, write_file_atomic};
+use crate::memory::{generate_uuid_v4, now_millis, truncate_chars};
+use crate::util::write_file_atomic;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -624,7 +625,8 @@ pub fn export_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::{hex_encode, next_entropy_bytes};
+    use crate::memory::next_entropy_bytes;
+    use crate::util::hex_encode;
 
     struct TempDir(PathBuf);
     impl TempDir {

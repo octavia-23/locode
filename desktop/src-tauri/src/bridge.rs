@@ -62,10 +62,7 @@ mod job {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn CreateJobObjectW(
-            lp_job_attributes: *const c_void,
-            lp_name: *const u16,
-        ) -> *mut c_void;
+        fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> *mut c_void;
         fn SetInformationJobObject(
             h_job: *mut c_void,
             job_object_information_class: i32,
@@ -116,7 +113,10 @@ mod job {
         }
 
         let assign_ok = unsafe {
-            AssignProcessToJobObject(job.0.get() as *mut c_void, child.as_raw_handle().cast::<c_void>())
+            AssignProcessToJobObject(
+                job.0.get() as *mut c_void,
+                child.as_raw_handle().cast::<c_void>(),
+            )
         };
         if assign_ok == 0 {
             return Err(format!(
@@ -138,9 +138,15 @@ mod job {
         #[test]
         fn extended_limit_info_matches_win32_layout() {
             #[cfg(target_pointer_width = "64")]
-            assert_eq!(std::mem::size_of::<JobObjectExtendedLimitInformation>(), 144);
+            assert_eq!(
+                std::mem::size_of::<JobObjectExtendedLimitInformation>(),
+                144
+            );
             #[cfg(target_pointer_width = "32")]
-            assert_eq!(std::mem::size_of::<JobObjectExtendedLimitInformation>(), 112);
+            assert_eq!(
+                std::mem::size_of::<JobObjectExtendedLimitInformation>(),
+                112
+            );
         }
 
         #[test]
@@ -162,7 +168,10 @@ mod job {
                 }
             };
 
-            assert!(child.try_wait().unwrap().is_none(), "child should still be running");
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "child should still be running"
+            );
             drop(job);
 
             let deadline = Instant::now() + Duration::from_secs(3);
@@ -241,7 +250,10 @@ impl Drop for Worker {
     }
 }
 
-fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<Option<String>> {
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
     let mut buf = Vec::new();
     let mut truncated = false;
     loop {
@@ -360,7 +372,9 @@ fn start(app: AppHandle) -> Result<(RunningWorker, SharedStdin), String> {
     let job = match job::assign_kill_on_close(&child) {
         Ok(job) => Some(job),
         Err(err) => {
-            eprintln!("[locode-agent] Warning: failed to bind worker to kill-on-close job object: {err}");
+            eprintln!(
+                "[locode-agent] Warning: failed to bind worker to kill-on-close job object: {err}"
+            );
             None
         }
     };
@@ -382,7 +396,10 @@ fn start(app: AppHandle) -> Result<(RunningWorker, SharedStdin), String> {
             push_tail(&stderr_tail_writer, line.clone());
             if limiter.allow(Instant::now()) {
                 eprintln!("[locode-agent] {line}");
-                let _ = stderr_app.emit("agent", serde_json::json!({ "type": "stderr", "text": line }));
+                let _ = stderr_app.emit(
+                    "agent",
+                    serde_json::json!({ "type": "stderr", "text": line }),
+                );
             }
         }
     });
@@ -427,7 +444,12 @@ fn send_request(
             return Err("Engine shutting down".to_string());
         }
         if let Some(running) = state.process.as_mut() {
-            if running.child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            if running
+                .child
+                .try_wait()
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
                 // Dropping the old RunningWorker closes its Job Object and reaps any orphans.
                 state.process = None;
                 let _ = close_stdin_nonblocking(state.stdin.take());
@@ -472,9 +494,18 @@ mod tests {
     #[test]
     fn read_bounded_line_handles_normal_crlf_and_eof() {
         let mut cursor = Cursor::new(b"first\nsecond\r\nlast");
-        assert_eq!(read_bounded_line(&mut cursor, 64).unwrap().as_deref(), Some("first"));
-        assert_eq!(read_bounded_line(&mut cursor, 64).unwrap().as_deref(), Some("second"));
-        assert_eq!(read_bounded_line(&mut cursor, 64).unwrap().as_deref(), Some("last"));
+        assert_eq!(
+            read_bounded_line(&mut cursor, 64).unwrap().as_deref(),
+            Some("first")
+        );
+        assert_eq!(
+            read_bounded_line(&mut cursor, 64).unwrap().as_deref(),
+            Some("second")
+        );
+        assert_eq!(
+            read_bounded_line(&mut cursor, 64).unwrap().as_deref(),
+            Some("last")
+        );
         assert_eq!(read_bounded_line(&mut cursor, 64).unwrap(), None);
     }
 
@@ -485,7 +516,10 @@ mod tests {
             read_bounded_line(&mut cursor, 6).unwrap().as_deref(),
             Some("012345… [truncated]")
         );
-        assert_eq!(read_bounded_line(&mut cursor, 6).unwrap().as_deref(), Some("next"));
+        assert_eq!(
+            read_bounded_line(&mut cursor, 6).unwrap().as_deref(),
+            Some("next")
+        );
         assert_eq!(read_bounded_line(&mut cursor, 6).unwrap(), None);
     }
 
@@ -499,7 +533,10 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), MAX_STDERR_TAIL_LINES);
         assert_eq!(lines[0], "line-5");
-        assert_eq!(lines[MAX_STDERR_TAIL_LINES - 1], format!("line-{}", MAX_STDERR_TAIL_LINES + 4));
+        assert_eq!(
+            lines[MAX_STDERR_TAIL_LINES - 1],
+            format!("line-{}", MAX_STDERR_TAIL_LINES + 4)
+        );
     }
 
     #[test]

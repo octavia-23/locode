@@ -8,6 +8,7 @@ pub mod memory;
 pub mod secret_redactor;
 pub mod security;
 pub mod types;
+pub mod util;
 pub mod version;
 
 pub use version::LOCODE_VERSION;

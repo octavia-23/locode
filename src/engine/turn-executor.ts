@@ -148,6 +148,25 @@ export interface TurnBatchExecutionOutcome {
   executedInParallel: boolean;
 }
 
+function extractMutationPaths(toolName: string, toolArgs: Record<string, any>): string[] {
+  if (toolName === 'multi_edit_file') {
+    const raw: string[] = [
+      ...(toolArgs.path ? [toolArgs.path] : []),
+      ...(Array.isArray(toolArgs.files) ? toolArgs.files.map((f: any) => f?.path) : []),
+      ...(Array.isArray(toolArgs.edits) ? toolArgs.edits.map((e: any) => e?.path) : [])
+    ].filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+    return [...new Set(raw)];
+  }
+  if ((toolName === 'edit_file' || toolName === 'write_file') && typeof toolArgs.path === 'string' && toolArgs.path.trim().length > 0) {
+    return [toolArgs.path];
+  }
+  return [];
+}
+
+function hashText(content: string): string {
+  return crypto.createHash('sha256').update(content).digest('hex');
+}
+
 export class TurnExecutor {
   private dispatcher?: ToolDispatcher;
   private permissionEngine?: PermissionEngine;
@@ -660,6 +679,16 @@ export class TurnExecutor {
             if (progress) {
               progress.recentToolSignatures.push(`${res.toolName}:${JSON.stringify(res.arguments || {})}`);
             }
+            if (!res.isError && recoveryController) {
+              if (res.toolName === 'batch_read_files' && Array.isArray(res.arguments?.paths)) {
+                for (const p of res.arguments.paths) {
+                  if (typeof p === 'string') recoveryController.recordInspection('view_file', p);
+                }
+              } else {
+                const inspectedPath = typeof res.arguments?.path === 'string' ? res.arguments.path : undefined;
+                recoveryController.recordInspection(res.toolName, inspectedPath);
+              }
+            }
           }
 
           i = readChunkEnd;
@@ -753,6 +782,58 @@ You MUST invoke 'edit_file' or 'write_file' to make a meaningful change${targetH
           isError: true
         });
         continue;
+      }
+
+      // EDIT OSCILLATION / CHURN CIRCUIT BREAKER (pre-dispatch hard gate)
+      const isCodeMutationTool = toolName === 'edit_file' || toolName === 'write_file' || toolName === 'multi_edit_file';
+      const mutationPaths = isCodeMutationTool ? extractMutationPaths(toolName, toolArgs) : [];
+      if (isCodeMutationTool && recoveryController && mutationPaths.length > 0) {
+        let blockedGate: ReturnType<RecoveryController['checkEditAllowed']> | undefined;
+        for (const targetPath of mutationPaths) {
+          const gate = recoveryController.checkEditAllowed(targetPath);
+          if (!gate.allowed) {
+            blockedGate = gate;
+            break;
+          }
+        }
+        if (blockedGate) {
+          failedToolCalls++;
+          if (progress) progress.failedToolCount++;
+          const directive = blockedGate.directive || '[EDIT CIRCUIT BREAKER OPEN] Further blind edits to this file are blocked.';
+          if (renderer) {
+            renderer.printWarning(directive);
+          }
+          toolMessages.push({
+            role: 'tool',
+            name: toolName,
+            tool_call_id: call.id,
+            content: directive
+          });
+          results.push({
+            callId,
+            toolName,
+            arguments: toolArgs,
+            output: directive,
+            isError: true
+          });
+          continue;
+        }
+      }
+
+      // Seed pre-edit hashes so the very first A -> B -> A revert is caught as oscillation
+      // and multi_edit_file changes are detected accurately by content comparison.
+      const preEditHashes = new Map<string, string | null>();
+      if (isCodeMutationTool && mutationPaths.length > 0) {
+        for (const targetPath of mutationPaths) {
+          try {
+            const fullPath = path.resolve(context.cwd, targetPath);
+            const before = await fs.readFile(fullPath, 'utf8');
+            preEditHashes.set(targetPath, hashText(before));
+            if (recoveryController) recoveryController.seedFileHash(targetPath, before);
+          } catch {
+            preEditHashes.set(targetPath, null);
+          }
+        }
       }
 
       if (renderer) {
@@ -979,119 +1060,148 @@ You MUST invoke 'edit_file' or 'write_file' to make a meaningful change${targetH
           progress.consecutiveToolFailures = 0;
         }
 
-        if (toolName === 'multi_edit_file') {
-          const paths: string[] = [
-            ...(toolArgs.path ? [toolArgs.path] : []),
-            ...(Array.isArray(toolArgs.files) ? toolArgs.files.map((f: any) => f?.path) : []),
-            ...(Array.isArray(toolArgs.edits) ? toolArgs.edits.map((e: any) => e?.path) : [])
-          ].filter(p => typeof p === 'string');
-          for (const p of new Set(paths)) {
-            const editCount = (progress?.fileEditCounts.get(p) || 0) + 1;
-            if (progress) {
-              progress.fileEditCounts.set(p, editCount);
-              progress.filesModified.add(p);
-            }
-            hasModifiedCode = true;
+        if (toolName === 'multi_edit_file' || ((toolName === 'edit_file' || toolName === 'write_file') && toolArgs.path)) {
+          const maxEditChurn = isCloud ? 20 : 6;
+          const targetPaths = extractMutationPaths(toolName, toolArgs);
+          let anyChanged = false;
+          let anyOscillation = false;
+          let anyBreakerTripped = false;
+          let maxTargetEditCount = 0;
 
+          for (const targetPath of targetPaths) {
+            let currentContent: string | undefined;
+            let pathChanged = toolName === 'multi_edit_file' ? false : fileContentChanged;
             try {
-              const lintResult = options.onFastLint
-                ? await options.onFastLint(p)
-                : await CodeVerifier.runFastLint(context.cwd, p);
-              if (!lintResult.passed && lintResult.errorOutput) {
-                executionResult.result += `\n\n[AUTOMATED LINTER / TYPECHECK FEEDBACK]:\nYour modification to "${p}" introduced compiler/type diagnostics (\`${lintResult.command}\`):\n\`\`\`\n${lintResult.errorOutput}\n\`\`\`\nPlease inspect the diagnostic above and resolve it on your next step.`;
+              const targetFullPath = path.resolve(context.cwd, targetPath);
+              currentContent = await fs.readFile(targetFullPath, 'utf8');
+              const afterHash = hashText(currentContent);
+              const beforeHash = preEditHashes.get(targetPath);
+              if (beforeHash !== undefined) {
+                pathChanged = beforeHash !== afterHash;
               }
-            } catch {}
-          }
-          if (progress) {
-            progress.singleFileObsession = false;
-            progress.obsessedFilePath = '';
-            progress.consecutiveCycleDetections = 0;
-            progress.recentToolSignatures = [];
-          }
-          if (stagnationDetector) stagnationDetector.resetRecoveryAttempts();
-          if (recoveryController) recoveryController.resetRepetitionOnRealChange();
-        } else if ((toolName === 'edit_file' || toolName === 'write_file') && toolArgs.path) {
-          const editCount = (progress?.fileEditCounts.get(toolArgs.path) || 0) + 1;
-          if (progress) {
-            progress.fileEditCounts.set(toolArgs.path, editCount);
-          }
+            } catch {
+              // File unreadable post-edit; fall back to tool change flag.
+            }
 
-          if (fileContentChanged) {
+            if (!pathChanged) continue;
+            anyChanged = true;
             hasModifiedCode = true;
-            if (contextEngine && toolArgs.path) {
-              contextEngine.recordFileEdit(toolArgs.path);
-            }
+
+            const editCount = (progress?.fileEditCounts.get(targetPath) || 0) + 1;
+            if (editCount > maxTargetEditCount) maxTargetEditCount = editCount;
             if (progress) {
-              progress.filesModified.add(toolArgs.path);
-              progress.singleFileObsession = false;
-              progress.obsessedFilePath = '';
-              progress.consecutiveCycleDetections = 0;
-              progress.recentToolSignatures = [];
+              progress.fileEditCounts.set(targetPath, editCount);
+              progress.filesModified.add(targetPath);
             }
-            if (stagnationDetector) stagnationDetector.resetRecoveryAttempts();
-            if (recoveryController) recoveryController.resetRepetitionOnRealChange();
+            if (contextEngine) {
+              contextEngine.recordFileEdit(targetPath);
+            }
 
             let isOscillation = false;
+            let breakerState: 'closed' | 'open' | 'half_open' | 'locked' = 'closed';
+            let trippedReason: 'oscillation' | 'churn' | undefined;
+            let tripped = false;
+
             try {
-              if (options.onOscillationCheck) {
-                const targetFullPath = path.resolve(context.cwd, toolArgs.path);
-                const currentContent = await fs.readFile(targetFullPath, 'utf8');
-                isOscillation = await options.onOscillationCheck(toolArgs.path, currentContent);
-              } else if (recoveryController) {
-                const targetFullPath = path.resolve(context.cwd, toolArgs.path);
-                const currentContent = await fs.readFile(targetFullPath, 'utf8');
-                const oscResult = recoveryController.recordFileHash(toolArgs.path, currentContent);
-                if (fileContentChanged && oscResult.isOscillation) isOscillation = true;
+              if (options.onOscillationCheck && currentContent !== undefined) {
+                isOscillation = await options.onOscillationCheck(targetPath, currentContent);
+              }
+              if (recoveryController && currentContent !== undefined) {
+                const evalRes = recoveryController.recordFileHash(targetPath, currentContent, { maxEditChurn, isCloud });
+                if (evalRes.isOscillation) isOscillation = true;
+                breakerState = evalRes.breakerState;
+                tripped = evalRes.tripped;
+                trippedReason = evalRes.reason;
               }
             } catch {}
 
             if (isOscillation) {
+              anyOscillation = true;
+              anyBreakerTripped = true;
               if (renderer) {
-                renderer.printWarning(`Detected edit oscillation on "${toolArgs.path}" (file reverted to earlier state).`);
+                renderer.printWarning(`Detected edit oscillation on "${targetPath}" (file reverted to earlier state; breaker=${breakerState}).`);
               }
-              executionResult.result += `\n\n[OSCILLATION WARNING] Your modification reverted "${toolArgs.path}" to an earlier state from this turn. You are thrashing between alternate versions. Run tests or inspect compiler output before editing this file again.`;
-            }
-
-            const maxEditChurn = isCloud ? 20 : 6;
-            if (editCount > maxEditChurn) {
+              if (breakerState === 'locked') {
+                executionResult.result += `\n\n[OSCILLATION WARNING][EDIT CIRCUIT BREAKER LOCKED] Your modification reverted "${targetPath}" to an earlier state again. Further edits to "${targetPath}" are BLOCKED for the rest of this turn. Pivot to inspect another file or explain the blocker.`;
+              } else {
+                executionResult.result += `\n\n[OSCILLATION WARNING][EDIT CIRCUIT BREAKER OPEN] Your modification reverted "${targetPath}" to an earlier state from this turn. Blind edits to "${targetPath}" are now BLOCKED until you inspect it with 'view_file' and form an alternate hypothesis.`;
+              }
+            } else if (tripped && trippedReason === 'churn') {
+              anyBreakerTripped = true;
               if (renderer) {
-                renderer.printWarning(`High edit churn on "${toolArgs.path}" (${editCount} edits in single turn).`);
+                renderer.printWarning(`High edit churn on "${targetPath}" (${editCount} edits in single turn; breaker=${breakerState}).`);
               }
-              executionResult.result += `\n\n[CHURN LIMIT REACHED] "${toolArgs.path}" has been modified ${editCount} times in this turn. Further blind edits are restricted. Please verify the code or finish the task.`;
-            }
-
-            if (fileContentChanged && (isCloud || editCount <= 4) && safetyCeiling < ABSOLUTE_MAX_STEPS) {
-              safetyCeiling = Math.min(stepCount + 15, ABSOLUTE_MAX_STEPS, (options.profile?.safetyCeiling || 30) * 2);
+              if (breakerState === 'locked') {
+                executionResult.result += `\n\n[CHURN LIMIT REACHED][EDIT CIRCUIT BREAKER LOCKED] "${targetPath}" has been modified ${editCount} times without resolving the failure. Further edits to "${targetPath}" are BLOCKED for this turn.`;
+              } else {
+                executionResult.result += `\n\n[CHURN LIMIT REACHED][EDIT CIRCUIT BREAKER OPEN] "${targetPath}" has been modified ${editCount} times without changing the failure signature. Blind edits are now BLOCKED until you inspect the file or run verification.`;
+              }
             }
 
             try {
               const lintResult = options.onFastLint
-                ? await options.onFastLint(toolArgs.path)
-                : await CodeVerifier.runFastLint(context.cwd, toolArgs.path);
+                ? await options.onFastLint(targetPath)
+                : await CodeVerifier.runFastLint(context.cwd, targetPath);
               if (!lintResult.passed && lintResult.errorOutput) {
-                const fastLintFails = (progress?.fastLintFailuresPerFile.get(toolArgs.path) || 0) + 1;
+                const fastLintFails = (progress?.fastLintFailuresPerFile.get(targetPath) || 0) + 1;
                 if (progress) {
-                  progress.fastLintFailuresPerFile.set(toolArgs.path, fastLintFails);
+                  progress.fastLintFailuresPerFile.set(targetPath, fastLintFails);
                 }
 
                 if (isCloud || fastLintFails <= 2) {
-                  console.log(`${theme.branch}${theme.alert} ${theme.warning(`Auto-lint diagnostic: syntax/type issue in ${toolArgs.path} (\`${lintResult.command}\`)`)}`);
-                  executionResult.result += `\n\n[AUTOMATED LINTER / TYPECHECK FEEDBACK]:\nYour modification to "${toolArgs.path}" introduced compiler/type diagnostics (\`${lintResult.command}\`):\n\`\`\`\n${lintResult.errorOutput}\n\`\`\`\nPlease inspect the diagnostic above and invoke 'edit_file' to resolve it on your next step.`;
+                  console.log(`${theme.branch}${theme.alert} ${theme.warning(`Auto-lint diagnostic: syntax/type issue in ${targetPath} (\`${lintResult.command}\`)`)}`);
+                  executionResult.result += `\n\n[AUTOMATED LINTER / TYPECHECK FEEDBACK]:\nYour modification to "${targetPath}" introduced compiler/type diagnostics (\`${lintResult.command}\`):\n\`\`\`\n${lintResult.errorOutput}\n\`\`\`\nPlease inspect the diagnostic above and invoke 'edit_file' to resolve it on your next step.`;
                 } else {
-                  console.log(`${theme.branch}${theme.alert} ${theme.warning(`Auto-lint diagnostic limit reached for ${toolArgs.path} (${fastLintFails} failures)`)}`);
-                  executionResult.result += `\n\n[AUTOMATED LINTER CEILING REACHED]:\nRepeated attempts (${fastLintFails}) to auto-heal compiler diagnostics in "${toolArgs.path}" have failed:\n\`\`\`\n${lintResult.errorOutput}\n\`\`\`\nDo not attempt further blind edits to this file. Explain the error or formulate an alternative approach.`;
+                  console.log(`${theme.branch}${theme.alert} ${theme.warning(`Auto-lint diagnostic limit reached for ${targetPath} (${fastLintFails} failures)`)}`);
+                  executionResult.result += `\n\n[AUTOMATED LINTER CEILING REACHED]:\nRepeated attempts (${fastLintFails}) to auto-heal compiler diagnostics in "${targetPath}" have failed:\n\`\`\`\n${lintResult.errorOutput}\n\`\`\`\nDo not attempt further blind edits to this file. Explain the error or formulate an alternative approach.`;
                 }
               } else if (progress) {
-                progress.fastLintFailuresPerFile.set(toolArgs.path, 0);
+                progress.fastLintFailuresPerFile.set(targetPath, 0);
               }
             } catch {}
-          } else {
+          }
+
+          if (anyChanged) {
+            // Invariant: reverting hashes or tripped edit breakers NEVER count as progress.
+            if (!anyOscillation && !anyBreakerTripped) {
+              if (progress) {
+                progress.singleFileObsession = false;
+                progress.obsessedFilePath = '';
+                progress.consecutiveCycleDetections = 0;
+                progress.recentToolSignatures = [];
+              }
+              if (stagnationDetector) stagnationDetector.resetRecoveryAttempts();
+              if (recoveryController) recoveryController.resetRepetitionOnRealChange();
+
+              if ((isCloud || maxTargetEditCount <= 4) && safetyCeiling < ABSOLUTE_MAX_STEPS) {
+                safetyCeiling = Math.min(stepCount + 15, ABSOLUTE_MAX_STEPS, (options.profile?.safetyCeiling || 30) * 2);
+              }
+            }
+          } else if (toolName === 'edit_file' || toolName === 'write_file') {
             executionResult.result += `\n\n[NO-OP EDIT DETECTED] The operation succeeded but left "${toolArgs.path}" unchanged. This is not progress. Do not repeat the same edit/write; inspect the exact target or explain the blocker.`;
+          } else {
+            executionResult.result += `\n\n[NO-OP EDIT DETECTED] multi_edit_file succeeded but left all target files unchanged. This is not progress.`;
+          }
+        } else if (recoveryController && !executionResult.isError) {
+          if (toolName === 'batch_read_files' && Array.isArray(toolArgs.paths)) {
+            for (const p of toolArgs.paths) {
+              if (typeof p === 'string') recoveryController.recordInspection('view_file', p);
+            }
+          } else {
+            const inspectedPath = typeof toolArgs.path === 'string' ? toolArgs.path : undefined;
+            recoveryController.recordInspection(toolName, inspectedPath);
           }
         }
       }
 
       let toolOutput = executionResult.result || '';
+
+      if (toolName === 'run_command' && recoveryController) {
+        const isErr = Boolean(executionResult.isError);
+        const errorSignature = StagnationDetector.extractErrorSignature(toolOutput);
+        recoveryController.recordVerificationOutcome(errorSignature, !isErr);
+        recoveryController.recordInspection('run_command');
+      }
 
       if (stagnationDetector) {
         try {

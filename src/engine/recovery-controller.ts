@@ -21,6 +21,48 @@ export interface RecoveryAction {
   recoveryAttempts: number;
 }
 
+export type CircuitBreakerState = 'closed' | 'open' | 'half_open' | 'locked';
+
+export type BreakerTripReason = 'oscillation' | 'churn';
+
+export interface FileEditBreakerRecord {
+  pastHashes: string[];
+  editCount: number;
+  oscillationCount: number;
+  staleErrorEdits: number;
+  state: CircuitBreakerState;
+  openedReason?: BreakerTripReason;
+  lastErrorSignature?: string;
+  halfOpenEditsUsed: number;
+}
+
+export interface EditGateDecision {
+  allowed: boolean;
+  state: CircuitBreakerState;
+  reason?: BreakerTripReason;
+  directive?: string;
+}
+
+export interface FileHashEvaluation {
+  isOscillation: boolean;
+  editCount: number;
+  oscillationCount: number;
+  breakerState: CircuitBreakerState;
+  tripped: boolean;
+  reason?: BreakerTripReason;
+}
+
+const MAX_PAST_HASHES = 8;
+
+function normalizeBreakerPath(filePath: string): string {
+  const norm = String(filePath || '').trim().replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
+  return process.platform === 'win32' ? norm.toLowerCase() : norm;
+}
+
+function sha256(content: string): string {
+  return crypto.createHash('sha256').update(content).digest('hex');
+}
+
 export class RecoveryController {
   private recentToolSignatures: string[] = [];
   private consecutiveCycleDetections: number = 0;
@@ -28,6 +70,8 @@ export class RecoveryController {
   private consecutiveEmptyResponses: number = 0;
   private fileEditCounts: Map<string, number> = new Map();
   private fileContentHashes: Map<string, string[]> = new Map();
+  private fileBreakers: Map<string, FileEditBreakerRecord> = new Map();
+  private lastGlobalErrorSignature?: string;
   private stagnationDetector: StagnationDetector;
   private maxConsecutiveFailures: number;
 
@@ -200,23 +244,201 @@ export class RecoveryController {
     };
   }
 
-  /**
-   * Tracks file oscillation (reverting to a previously observed hash state).
-   */
-  recordFileHash(filePath: string, content: string): { isOscillation: boolean; editCount: number } {
-    const hash = crypto.createHash('sha256').update(content).digest('hex');
-    const pastHashes = this.fileContentHashes.get(filePath) || [];
-    const editCount = (this.fileEditCounts.get(filePath) || 0) + 1;
-    this.fileEditCounts.set(filePath, editCount);
+  private getOrCreateBreaker(filePath: string): FileEditBreakerRecord {
+    const key = normalizeBreakerPath(filePath);
+    let rec = this.fileBreakers.get(key);
+    if (!rec) {
+      rec = {
+        pastHashes: [],
+        editCount: 0,
+        oscillationCount: 0,
+        staleErrorEdits: 0,
+        state: 'closed',
+        halfOpenEditsUsed: 0
+      };
+      this.fileBreakers.set(key, rec);
+    }
+    return rec;
+  }
 
-    const isOscillation = pastHashes.includes(hash);
-    if (!isOscillation) {
-      pastHashes.push(hash);
-      if (pastHashes.length > 6) pastHashes.shift();
-      this.fileContentHashes.set(filePath, pastHashes);
+  getFileBreakerState(filePath: string): FileEditBreakerRecord | undefined {
+    const rec = this.fileBreakers.get(normalizeBreakerPath(filePath));
+    if (!rec) return undefined;
+    return { ...rec, pastHashes: [...rec.pastHashes] };
+  }
+
+  /**
+   * Seeds the initial pre-edit content hash for a file so the very first A -> B -> A revert
+   * is detected as oscillation instead of requiring a second revert.
+   */
+  seedFileHash(filePath: string, content: string): void {
+    const key = normalizeBreakerPath(filePath);
+    const rec = this.getOrCreateBreaker(key);
+    if (rec.pastHashes.length > 0) return;
+    const hash = sha256(content);
+    rec.pastHashes.push(hash);
+    this.fileContentHashes.set(key, [...rec.pastHashes]);
+  }
+
+  /**
+   * Checks whether a mutating edit tool is permitted to write to `filePath`.
+   * OPEN blocks blind edits until the model inspects state (transitioning to HALF-OPEN).
+   * LOCKED permanently blocks further writes to the file for this turn.
+   */
+  checkEditAllowed(filePath: string): EditGateDecision {
+    const rec = this.fileBreakers.get(normalizeBreakerPath(filePath));
+    if (!rec || rec.state === 'closed' || rec.state === 'half_open') {
+      return { allowed: true, state: rec?.state || 'closed' };
     }
 
-    return { isOscillation, editCount };
+    if (rec.state === 'locked') {
+      const why = rec.openedReason === 'oscillation'
+        ? `repeatedly reverted to earlier content (${rec.oscillationCount} oscillations)`
+        : `exceeded edit churn (${rec.editCount} edits) without resolving the failure`;
+      return {
+        allowed: false,
+        state: 'locked',
+        reason: rec.openedReason,
+        directive: `[EDIT CIRCUIT BREAKER LOCKED] Further edits to "${filePath}" are blocked for the rest of this turn because the file ${why}. Do not attempt another edit on this file. Re-evaluate whether another file is actually buggy, or stop and report the exact blocker and current test output clearly.`
+      };
+    }
+
+    const why = rec.openedReason === 'oscillation'
+      ? `reverted to an earlier state (${rec.oscillationCount} oscillation${rec.oscillationCount === 1 ? '' : 's'})`
+      : `reached ${rec.editCount} edits without changing the failure signature`;
+    return {
+      allowed: false,
+      state: 'open',
+      reason: rec.openedReason,
+      directive: `[EDIT CIRCUIT BREAKER OPEN] Blind edits to "${filePath}" are blocked because it ${why}. Read "${filePath}" with 'view_file' (or inspect the failing source/contract rather than toggling values) before retrying one deliberate edit.`
+    };
+  }
+
+  /**
+   * Records a successful read/diagnostic inspection and moves matching OPEN breakers to HALF-OPEN
+   * so the model gets one deliberate retry. Never unlocks LOCKED breakers.
+   */
+  recordInspection(toolName: string, inspectedPath?: string): void {
+    const normTool = toolName.toLowerCase().trim();
+    const isFileRead = normTool === 'view_file' || normTool === 'batch_read_files' || normTool === 'grep_search' || normTool === 'search_code';
+    const isCommandDiag = normTool === 'run_command';
+    if (!isFileRead && !isCommandDiag) return;
+
+    if (inspectedPath) {
+      const rec = this.fileBreakers.get(normalizeBreakerPath(inspectedPath));
+      if (rec && rec.state === 'open') {
+        rec.state = 'half_open';
+      }
+      return;
+    }
+
+    // Broad diagnostic inspection (e.g. run_command or batch/search without a single path)
+    // only transitions churn-opened breakers; oscillation-opened breakers require reading the file itself
+    // so the model cannot loop node --test -> flip -> node --test.
+    for (const rec of this.fileBreakers.values()) {
+      if (rec.state === 'open' && rec.openedReason === 'churn') {
+        rec.state = 'half_open';
+      }
+    }
+  }
+
+  /**
+   * Records test/verification output so legitimate multi-step fixes whose failure signature
+   * is actively changing do not falsely trip the edit-churn circuit breaker.
+   */
+  recordVerificationOutcome(errorSignature: string, passed: boolean, files?: Iterable<string>): void {
+    const changed = this.lastGlobalErrorSignature !== undefined && errorSignature !== this.lastGlobalErrorSignature;
+    if (passed) {
+      this.lastGlobalErrorSignature = undefined;
+    } else if (errorSignature) {
+      this.lastGlobalErrorSignature = errorSignature;
+    }
+
+    const targets = files
+      ? [...files].map(f => this.fileBreakers.get(normalizeBreakerPath(f))).filter((r): r is FileEditBreakerRecord => Boolean(r))
+      : [...this.fileBreakers.values()];
+
+    for (const rec of targets) {
+      if (passed) {
+        rec.staleErrorEdits = 0;
+        if (rec.state === 'half_open') {
+          rec.state = 'closed';
+          rec.openedReason = undefined;
+        }
+      } else if (changed || (rec.lastErrorSignature && rec.lastErrorSignature !== errorSignature)) {
+        rec.staleErrorEdits = 0;
+        if (rec.state === 'half_open' && rec.openedReason === 'churn') {
+          rec.state = 'closed';
+          rec.openedReason = undefined;
+        }
+      }
+      rec.lastErrorSignature = passed ? undefined : errorSignature;
+    }
+  }
+
+  /**
+   * Tracks file oscillation (reverting to a previously observed hash state) and edit churn,
+   * driving the CLOSED -> OPEN -> HALF-OPEN -> LOCKED per-file edit circuit breaker.
+   */
+  recordFileHash(
+    filePath: string,
+    content: string,
+    options?: { maxEditChurn?: number; isCloud?: boolean }
+  ): FileHashEvaluation {
+    const key = normalizeBreakerPath(filePath);
+    const rec = this.getOrCreateBreaker(key);
+    const hash = sha256(content);
+    const maxEditChurn = options?.maxEditChurn ?? (options?.isCloud ? 20 : 6);
+    const minStaleEdits = options?.isCloud ? 5 : 3;
+
+    rec.editCount++;
+    this.fileEditCounts.set(key, rec.editCount);
+
+    const isOscillation = rec.pastHashes.includes(hash);
+    let tripped = false;
+    let reason: BreakerTripReason | undefined;
+
+    if (isOscillation) {
+      rec.oscillationCount++;
+      rec.staleErrorEdits++;
+      tripped = true;
+      reason = 'oscillation';
+      rec.openedReason = 'oscillation';
+      if (rec.state === 'half_open' || rec.oscillationCount >= 2) {
+        rec.state = 'locked';
+      } else {
+        rec.state = 'open';
+      }
+    } else {
+      rec.pastHashes.push(hash);
+      if (rec.pastHashes.length > MAX_PAST_HASHES) rec.pastHashes.shift();
+      this.fileContentHashes.set(key, [...rec.pastHashes]);
+
+      rec.staleErrorEdits++;
+      if (rec.state === 'half_open') {
+        rec.halfOpenEditsUsed++;
+      }
+
+      if (rec.editCount > maxEditChurn && rec.staleErrorEdits >= minStaleEdits) {
+        tripped = true;
+        reason = 'churn';
+        rec.openedReason = 'churn';
+        if (rec.state === 'half_open' && rec.halfOpenEditsUsed >= 1) {
+          rec.state = 'locked';
+        } else {
+          rec.state = 'open';
+        }
+      }
+    }
+
+    return {
+      isOscillation,
+      editCount: rec.editCount,
+      oscillationCount: rec.oscillationCount,
+      breakerState: rec.state,
+      tripped,
+      reason
+    };
   }
 
   resetRepetitionOnRealChange() {

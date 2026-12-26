@@ -131,6 +131,43 @@ Two controlled single-variable sweeps (16 configs, `-c 65536`, `CUDA0`, `--lazy-
 
 *\*First 3 invocations without flushing Windows standby cache; Run 1 of native `locode.exe` was 808.62 ms (AV/cold PE load), subsequent runs ~8–9 ms. †Methodology differs: Node `process.memoryUsage().rss` captured inside a `process.exit` hook vs. native Win32 `GetProcessMemoryInfo().PeakWorkingSetSize` post-exit. Neither represents long-running WebView2 desktop idle RSS.*
 
-### Caveats & Pending Live Benchmark
-- **Live agentic benchmark pending:** Live RTX 4050 `scripts/coding-bench.ts` execution against native `locode.exe` (and local `llama-server` GGUF model) has not been run yet.
+### Caveats & Sidecar Cleanup
 - **Sidecar cleanup:** Pre-cutover untracked/gitignored artifacts under `desktop/src-tauri/agent/{node.exe,agent.mjs,node_modules}` are automatically removed by `desktop/prepare-agent.mjs` (while preserving `llama/`).
+- **Still pending external validation:** Interactive GUI smoke test on a freshly built NSIS installer, and clean-machine offline Windows 10/11 VM install/upgrade/uninstall check.
+
+### 4. Post-Fix Parity Differential & Live Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS Validation
+
+Four real parity bugs caught by running `node dist/cli.js` and `target/release/locode.exe` against an identical loopback OpenAI-compatible SSE server were fixed and verified (`399` `locode-core` + `36` `locode-cli` tests passing, `clippy -D warnings` clean):
+1. `crates/locode-core/src/agent/loop_runner.rs`: passed `DiscoverSkillsOptions { include_global: false, ..Default::default() }` (matching TS `src/agent/loop.ts`, eliminating `+4,942` chars of unrelated global `~/.agents/skills/` from Turn 1: `12,203` → `7,284` chars vs TS `7,386`).
+2. `crates/locode-core/src/agent/loop_runner.rs`: gated `AgentEvent::Compacted`, `[RESUMPTION DIRECTIVE]`, and stagnation-counter resets on `compaction_runs` delta (matching `src/agent/loop.ts:1043`), not lightweight `[Superseded]` dedup (`modified == true`).
+3. `crates/locode-cli/src/main.rs`: matched all 4 `VerificationStatus` variants so `NotRun` no longer prints `! verification: failed`.
+4. `crates/locode-cli/src/main.rs`: removed duplicate `on_execution_started` tool header and added newlines for `ToolCallStarted` / `ToolCallResult`.
+
+#### Deterministic Loopback SSE Differential (`view_file` → `edit_file` → reply)
+| Field | TS (`dist/cli.js`) | Native Rust (`locode.exe`) |
+| :--- | ---: | ---: |
+| Final `hello.js` bytes | Identical | **Byte-for-byte match** |
+| Tools sent (exact names & order) | 12 (`7,618` B) | **Identical 12 (`7,565` B)** |
+| Turn 1 `systemPromptChars` | `7,386` | **`7,284`** *(was `12,203`)* |
+| HTTP requests | `GET /v1/models` + `3 × POST` | **`3 × POST`** |
+| Harness wall time | `1,576.1 ms` | **`1,242.7 ms`** (`1.27×` faster) |
+
+#### Live 2-Task Pre-Fix Head-to-Head (`llama-server b13598`, CUDA, `--reasoning off`)
+| Task | TS (`node dist/cli.js`) | Rust pre-fix (`locode.exe`) |
+| :--- | :--- | :--- |
+| `lru-ttl-cache` | **PASS** (`7` turns, `2,813` gen tok, `19.90 tok/s`, `230.63 s`, `79.8%` cache) | **PASS** (`6` turns, `2,113` gen tok, `19.57 tok/s`, **`160.59 s`**, `84.1%` cache) |
+| `log-redactor` | **PASS** (`5` turns, `1,368` gen tok, `20.06 tok/s`, **`121.36 s`**, `73.7%` cache) | **PASS** (`7` turns, `3,165` gen tok, `19.47 tok/s`, `248.65 s`, `79.1%` cache) |
+| **Totals** | **2/2**, `12` turns, `4,181` gen tok, `77.6%` cache, `351.99 s` | **2/2**, `13` turns, `5,278` gen tok, `81.3%` cache, `409.24 s` |
+
+#### Live 5-Task Post-Fix Native Rust Run (`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, `b13598`, `-c 65536`, `--n-cpu-moe 34`, `q4_0` KV, `--reasoning off`)
+| Task | Pass@1 (Grader / Self) | LLM Turns | Prompt Tok (Cached) | Cache Hit % | Gen Tok | Decode tok/s | Turn 1 Req B (Sys Chars) | Wall Time |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `retry-queue-scheduler` | FAIL (`OK` / `FAIL` timeout) | 13 | `97,402` (`84,383`) | 86.6% | `4,669` | `19.23` | `15,902` (`7,306`) | `420.05 s` |
+| `csv-parser-edge` | **PASS** (`OK` / `OK`) | 6 | `28,370` (`23,864`) | 84.1% | `1,441` | `19.60` | `15,747` (`7,385`) | **`118.44 s`** |
+| `lru-ttl-cache` | **PASS** (`OK` / `OK`) | 12 | `80,537` (`72,661`) | 90.2% | `3,055` | `19.64` | `15,835` (`7,383`) | `234.49 s` |
+| `semver-resolver` | **PASS** (`OK` / `OK`) | 6 | `32,512` (`27,590`) | 84.9% | `3,056` | `19.95` | `15,760` (`7,385`) | `200.49 s` |
+| `log-redactor` | **PASS** (`OK` / `OK`) | 15 | `102,160` (`91,417`) | 89.5% | `3,887` | `19.71` | `15,838` (`7,382`) | `306.11 s` |
+| **5-Task Total** | **4/5 (80%)** · Grader **5/5** | **52** | **`340,981` (`299,915`)** | **87.9%** | **`16,108`** | **`19.23–19.95`** | **`15,747–15,902`** | **`1,279.6 s`** |
+
+- **Comparison vs. `v0.5.0` TS baseline (`docs/BENCHMARKS.md`):** TS **5/5** (`30` tools, `13,431` gen tok, `1,032.8 s`) · Native Rust **4/5** (`5/5` hidden grader, `0` HTTP errors, `0` extra files, `16,108` gen tok, `1,279.6 s`) · OpenCode `v2.2.7` **4/5** (`5/5` hidden grader, `44` tools, `17,685` gen tok, `1,507.4 s`).
+- **Follow-up to investigate:** `retry-queue-scheduler` (`420 s` timeout, `self=false`, `grader=true`) and elevated turn counts on `lru-ttl-cache` (`12`) / `log-redactor` (`15`) vs. TS (`7` / `5`).

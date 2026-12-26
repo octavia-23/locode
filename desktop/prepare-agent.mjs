@@ -37,12 +37,18 @@ if (process.platform === 'win32' && process.arch === 'x64') {
   )
   await cp('LICENSE-llama.cpp', join(runtime, 'LICENSE-llama.cpp'))
 }
+const rootPkg = JSON.parse(
+  await readFile(new URL('../package.json', import.meta.url), 'utf8'),
+)
 await build({
   entryPoints: ['agent.ts'],
   bundle: true,
   platform: 'node',
   format: 'esm',
   outfile: join(dest, 'agent.mjs'),
+  define: {
+    __LOCODE_VERSION__: JSON.stringify(rootPkg.version),
+  },
   banner: {
     js: "import {createRequire} from 'node:module';const require=createRequire(import.meta.url);",
   },

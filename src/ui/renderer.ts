@@ -7,6 +7,7 @@ import MarkedTerminal from 'marked-terminal';
 
 import { HardwareProfile } from '../hardware/detector.js';
 import { isCloudProvider } from '../providers/factory.js';
+import { LOCODE_VERSION } from '../version.js';
 import { theme } from './theme.js';
 
 // Setup marked for terminal with clean, muted typography
@@ -98,7 +99,7 @@ export class TerminalRenderer {
     console.log(topBorder);
 
     // Title line
-    const titleLeft = `${theme.diamond} ${theme.strong('locode')} ${theme.muted('v0.4.0')}`;
+    const titleLeft = `${theme.diamond} ${theme.strong('locode')} ${theme.muted(`v${LOCODE_VERSION}`)}`;
     const titleRight = isCloudProvider(providerName) ? `${theme.dim('hybrid cloud agent')}` : `${theme.dim('local-first agent')}`;
     const titlePad = Math.max(1, innerWidth - stripAnsi(titleLeft).length - stripAnsi(titleRight).length);
     renderRow(`${titleLeft}${' '.repeat(titlePad)}${titleRight}`);

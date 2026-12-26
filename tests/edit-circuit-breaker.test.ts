@@ -248,3 +248,53 @@ test('TurnExecutor catches oscillation through multi_edit_file too', async () =>
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test('TurnExecutor prevents forceActionNow deadlock by allowing view_file on OPEN breaker target only', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'locode-breaker-deadlock-'));
+  try {
+    const openFile = path.join(dir, 'stuck.js');
+    const otherFile = path.join(dir, 'other.js');
+    await fs.writeFile(openFile, 'export const a = 0;\n', 'utf8');
+    await fs.writeFile(otherFile, 'export const b = 0;\n', 'utf8');
+
+    const rc = new RecoveryController();
+    rc.seedFileHash('stuck.js', 'export const a = 0;\n');
+    rc.recordFileHash('stuck.js', 'export const a = 1;\n');
+    rc.recordFileHash('stuck.js', 'export const a = 0;\n');
+    assert.equal(rc.hasOpenBreaker('stuck.js'), true);
+    assert.equal(rc.hasOpenBreaker('other.js'), false);
+
+    const progress = makeProgress();
+    progress.singleFileObsession = true;
+    progress.obsessedFilePath = 'stuck.js';
+    const dispatcher = new ToolDispatcher(new PermissionEngine(), new ExecutionJournal({ cwd: dir }));
+    const context: AgentContext = { cwd: dir, autoApprove: true, numCtx: 16384 };
+    const executor = new TurnExecutor({ dispatcher });
+    const profile = {
+      forceMutationAfterReads: true,
+      maxExplorationReads: 8,
+      safetyCeiling: 20,
+      privacyPolicy: { allowWebAccess: false }
+    } as any;
+
+    // Reading an unrelated file must still be blocked by forceActionNow.
+    const blockedOther = await executor.executeTurnBatch(
+      [{ id: 'd1', function: { name: 'view_file', arguments: { path: 'other.js' } } }],
+      context,
+      { progress, recoveryController: rc, profile, userInput: 'fix stuck.js', readStepCount: 10, safetyCeiling: 20 }
+    );
+    assert.equal(blockedOther.failedToolCalls, 1);
+    assert.match(blockedOther.results[0].output, /ACTION REQUIRED/);
+
+    // Reading the OPEN-breaker file MUST be allowed to break the deadlock and move OPEN -> HALF-OPEN.
+    const allowedOpen = await executor.executeTurnBatch(
+      [{ id: 'd2', function: { name: 'view_file', arguments: { path: 'stuck.js' } } }],
+      context,
+      { progress, recoveryController: rc, profile, userInput: 'fix stuck.js', readStepCount: 10, safetyCeiling: 20 }
+    );
+    assert.equal(allowedOpen.failedToolCalls, 0);
+    assert.equal(rc.checkEditAllowed('stuck.js').state, 'half_open');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

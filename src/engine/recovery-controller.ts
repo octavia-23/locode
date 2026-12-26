@@ -268,6 +268,20 @@ export class RecoveryController {
   }
 
   /**
+   * Returns true if `filePath` (or any tracked file when omitted) currently has an OPEN
+   * edit circuit breaker awaiting an explicit file inspection to enter HALF-OPEN.
+   */
+  hasOpenBreaker(filePath?: string): boolean {
+    if (filePath) {
+      return this.fileBreakers.get(normalizeBreakerPath(filePath))?.state === 'open';
+    }
+    for (const rec of this.fileBreakers.values()) {
+      if (rec.state === 'open') return true;
+    }
+    return false;
+  }
+
+  /**
    * Seeds the initial pre-edit content hash for a file so the very first A -> B -> A revert
    * is detected as oscillation instead of requiring a second revert.
    */

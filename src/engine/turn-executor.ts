@@ -736,7 +736,24 @@ You must now deliver your final summary and conclusion to the user to conclude t
         !verificationStillCurrent &&
         (Boolean(progress?.singleFileObsession) || readStepCount >= (options.profile?.maxExplorationReads || 8));
 
-      if (forceActionNow && toolName !== 'edit_file' && toolName !== 'write_file') {
+      // Never deadlock: if an edit circuit breaker is OPEN on the target file, allow
+      // the explicit file inspection required to transition OPEN -> HALF-OPEN.
+      const allowsBreakerInspection =
+        Boolean(recoveryController) &&
+        ((toolName === 'view_file' &&
+          typeof toolArgs.path === 'string' &&
+          recoveryController!.hasOpenBreaker(toolArgs.path)) ||
+          (toolName === 'batch_read_files' &&
+            Array.isArray(toolArgs.paths) &&
+            toolArgs.paths.some((p: unknown) => typeof p === 'string' && recoveryController!.hasOpenBreaker(p))));
+
+      if (
+        forceActionNow &&
+        !allowsBreakerInspection &&
+        toolName !== 'edit_file' &&
+        toolName !== 'write_file' &&
+        toolName !== 'multi_edit_file'
+      ) {
         failedToolCalls++;
         if (progress) progress.failedToolCount++;
         const targetFile = toolArgs.path || (toolArgs.paths && toolArgs.paths[0]) || progress?.obsessedFilePath || '';

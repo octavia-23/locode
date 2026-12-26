@@ -9,3 +9,4 @@ pub mod skills;
 pub mod small_model;
 pub mod stagnation;
 pub mod vector_index;
+pub mod verifier;

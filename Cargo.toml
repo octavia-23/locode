@@ -16,6 +16,10 @@ authors = ["Akshat Yadav"]
 base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
+oxc_allocator = "0.164"
+oxc_parser = "0.164"
+oxc_span = "0.164"
+portable-pty = "0.9"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }

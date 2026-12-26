@@ -7,6 +7,7 @@ pub mod changes;
 pub mod demos;
 pub mod diagnostics;
 pub mod git;
+pub mod host;
 pub mod image_formats;
 pub mod memory;
 pub mod metrics;

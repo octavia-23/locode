@@ -1,10 +1,11 @@
-import { build } from 'esbuild'
 import { cp, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+// The desktop backend runs in-process inside locode-desktop via locode-core.
+// This script only stages the pinned offline Vulkan llama.cpp runtime.
 const dest = fileURLToPath(new URL('./src-tauri/agent/', import.meta.url))
 await mkdir(dest, { recursive: true })
 // Pin the Windows runtime so the packaged app can load GGUF files offline.
@@ -36,29 +37,4 @@ if (process.platform === 'win32' && process.arch === 'x64') {
     { windowsHide: true },
   )
   await cp('LICENSE-llama.cpp', join(runtime, 'LICENSE-llama.cpp'))
-}
-const rootPkg = JSON.parse(
-  await readFile(new URL('../package.json', import.meta.url), 'utf8'),
-)
-await build({
-  entryPoints: ['agent.ts'],
-  bundle: true,
-  platform: 'node',
-  format: 'esm',
-  outfile: join(dest, 'agent.mjs'),
-  define: {
-    __LOCODE_VERSION__: JSON.stringify(rootPkg.version),
-  },
-  banner: {
-    js: "import {createRequire} from 'node:module';const require=createRequire(import.meta.url);",
-  },
-  external: ['esbuild','node-pty'],
-})
-await cp(process.execPath, join(dest, process.platform === 'win32' ? 'node.exe' : 'node'))
-for (const file of ['package.json','lib','LICENSE','prebuilds/'+process.platform+'-'+process.arch]) {
-  await cp(join('node_modules/node-pty',file),join(dest,'node_modules/node-pty',file),{
-    recursive:true,filter:path=>!path.endsWith('.pdb')})
-}
-for (const name of ['esbuild', '@esbuild/' + process.platform + '-' + process.arch]) {
-  await cp(join('../node_modules', name), join(dest, 'node_modules', name), { recursive: true })
 }

@@ -1,36 +1,1216 @@
-use clap::{CommandFactory, Parser};
+//! Locode command-line interface (`locode`).
+//!
+//! Preserves all CLI flags from `src/cli.ts`, keeps `--version`/`--help` ultra-fast,
+//! and exposes a clean `CliRuntime` seam ready to plug into `locode_core::agent::loop_runner::AgentLoop`.
+
+mod commands;
+mod diff_viewer;
+mod prompt;
+mod renderer;
+mod theme;
+
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use clap::Parser;
+use locode_core::agent::verifier::CodeVerifier;
+use locode_core::config::{
+    default_global_env_path, get_api_key_for_provider, get_env_key_name_for_provider,
+    identify_provider_from_api_key, load_environment_variables, mask_api_key,
+    save_api_key_to_global_env,
+};
+use locode_core::git_checkpoint::CheckpointManager;
+use locode_core::hardware::{HardwareDetector, HardwareProfile};
+use locode_core::memory::SessionMemory;
+use locode_core::providers::factory::{
+    get_default_context_for_provider, get_default_model_for_provider, is_cloud_provider,
+    resolve_provider_with_env, SUPPORTED_PROVIDERS,
+};
+use locode_core::runtime::detector::RuntimeDetector;
+use locode_core::runtime::profiles::{
+    default_qwen_model_path, resolve_profile_config, resolve_profile_for_hardware,
+    InferenceProfileName,
+};
+use locode_core::tools::index::canonical_tool_schemas;
+use locode_core::types::{AgentContext, AgentMode, ProviderType};
 use locode_core::LOCODE_VERSION;
 
-#[derive(Parser, Debug)]
+use crate::commands::{
+    dispatch_slash_line, format_help, parse_context_option, CommandExecutor, CommandOutcome,
+};
+use crate::diff_viewer::show_diff_tui;
+use crate::prompt::{read_interactive_prompt, PromptOutcome};
+use crate::renderer::{format_with_commas, TerminalRenderer};
+use crate::theme::Theme;
+
+/// Local-First AI Developer CLI.
+#[derive(Parser, Debug, Clone)]
 #[command(
     name = "locode",
-    about = "Local-first AI coding assistant",
+    about = "Local-First AI Developer CLI",
     disable_version_flag = true
 )]
-struct Cli {
+pub struct Cli {
     /// Print version
     #[arg(short = 'V', long = "version")]
-    version: bool,
+    pub version: bool,
+
+    /// Provider: gemini | anthropic | apinex | openai | openrouter | groq | nim | nvidia | llamacpp | ollama | lmstudio | vllm
+    #[arg(short = 'p', long = "provider")]
+    pub provider: Option<String>,
+
+    /// Model to use (or alias for local TurboQuant model)
+    #[arg(short = 'm', long = "model")]
+    pub model: Option<String>,
+
+    /// Context window size (e.g. 32k, 64k, 128k, 262k)
+    #[arg(short = 'c', long = "ctx")]
+    pub ctx: Option<String>,
+
+    /// Inference profile: ultra-context | performance | large-context | balanced
+    #[arg(long = "profile")]
+    pub profile: Option<String>,
+
+    /// Absolute path to local .gguf model file
+    #[arg(long = "model-path")]
+    pub model_path: Option<String>,
+
+    /// Path to llama-server executable
+    #[arg(long = "llama-server")]
+    pub llama_server: Option<String>,
+
+    /// Port for local model server (default: 8081 or auto-selected)
+    #[arg(long = "port")]
+    pub port: Option<u16>,
+
+    /// Disable automatic start of llama-server
+    #[arg(long = "no-auto-start")]
+    pub no_auto_start: bool,
+
+    /// Base URL for OpenAI-compatible provider (e.g. http://localhost:1234/v1)
+    #[arg(long = "api-base")]
+    pub api_base: Option<String>,
+
+    /// API key for cloud or OpenAI-compatible provider
+    #[arg(long = "api-key")]
+    pub api_key: Option<String>,
+
+    /// Automatically approve all tool executions without prompting
+    #[arg(short = 'y', long = "yes")]
+    pub yes: bool,
+
+    /// Run in Autonomous Mode (alias for -y, --yes)
+    #[arg(long = "auto")]
+    pub auto: bool,
+
+    /// Resume interrupted task from durable execution journal
+    #[arg(long = "resume")]
+    pub resume: bool,
+
+    /// Load prompt from a text/markdown file
+    #[arg(short = 'f', long = "file")]
+    pub file: Option<String>,
+
+    /// Workspace directory
+    #[arg(short = 'd', long = "dir")]
+    pub dir: Option<String>,
+
+    /// Secondary deep reasoning / architect model for complex bug escalation
+    #[arg(long = "architect")]
+    pub architect: Option<String>,
+
+    /// Allow modifying or deleting test assertions
+    #[arg(long = "allow-test-edits")]
+    pub allow_test_edits: bool,
+
+    /// Initial execution mode: worker | architect
+    #[arg(long = "mode", default_value = "worker")]
+    pub mode: String,
+
+    /// Ollama API host URL
+    #[arg(long = "host", default_value = "http://127.0.0.1:11434")]
+    pub host: String,
+
+    /// Initial coding instruction to execute
+    #[arg(trailing_var_arg = true)]
+    pub prompt: Vec<String>,
+}
+
+/// Session execution telemetry tracked by [`CliRuntime`].
+#[derive(Debug, Clone, Default)]
+pub struct SessionStats {
+    pub turns: u64,
+    pub model_calls: u64,
+    pub tool_calls: u64,
+    pub successful_tool_calls: u64,
+    pub failed_tool_calls: u64,
+    pub total_tokens: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_duration_ms: u64,
+}
+
+/// Seam ready to connect directly to `locode_core::agent::loop_runner::AgentLoop`
+/// once Milestone 5C merges. No fake/mock execution exists in production paths.
+pub trait AgentRunner {
+    fn run_prompt(&mut self, prompt: &str, context: &AgentContext) -> Result<String, String>;
+}
+
+/// CLI runtime state tying `locode-core` modules to slash commands and the REPL loop.
+pub struct CliRuntime {
+    pub context: AgentContext,
+    pub hardware: HardwareProfile,
+    pub profile_name: InferenceProfileName,
+    pub renderer: TerminalRenderer,
+    pub checkpoint: CheckpointManager,
+    pub stats: SessionStats,
+    pub agent_runner: Option<Box<dyn AgentRunner>>,
+    tokio_rt: Option<tokio::runtime::Runtime>,
+}
+
+impl CliRuntime {
+    /// Builds a [`CliRuntime`] from parsed CLI flags and live environment/hardware probes.
+    pub fn from_cli(cli: &Cli) -> Result<Self, String> {
+        let cwd = match &cli.dir {
+            Some(d) => PathBuf::from(d),
+            None => std::env::current_dir().map_err(|e| format!("failed to resolve cwd: {e}"))?,
+        };
+        let cwd = cwd.canonicalize().unwrap_or(cwd);
+
+        let _ = load_environment_variables(&cwd);
+
+        let mode = match cli.mode.trim().to_ascii_lowercase().as_str() {
+            "worker" => AgentMode::Worker,
+            "architect" => AgentMode::Architect,
+            other => {
+                return Err(format!(
+                    "invalid --mode \"{other}\". Choose 'worker' or 'architect'."
+                ))
+            }
+        };
+
+        let hardware = HardwareDetector::detect_profile(cli.model.as_deref(), None);
+
+        let model_path = cli
+            .model_path
+            .clone()
+            .or_else(|| std::env::var("LOCODE_LOCAL_MODEL_PATH").ok())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_qwen_model_path);
+        let local_model_present = RuntimeDetector::is_executable_valid(&model_path);
+
+        let explicit_provider = match &cli.provider {
+            Some(raw) => Some(raw.parse::<ProviderType>().map_err(|e| e.to_string())?),
+            None => std::env::var("LOCODE_PROVIDER")
+                .ok()
+                .and_then(|v| v.parse::<ProviderType>().ok()),
+        };
+
+        let mut chosen_provider = resolve_provider_with_env(
+            explicit_provider,
+            cli.model.as_deref(),
+            cli.api_key.as_deref(),
+            cli.api_base.as_deref(),
+            |key| std::env::var(key).ok(),
+        );
+        if explicit_provider.is_none()
+            && chosen_provider == ProviderType::Ollama
+            && local_model_present
+        {
+            chosen_provider = ProviderType::Llamacpp;
+        }
+
+        let active_api_key = if chosen_provider.is_cloud() {
+            if let Some(ref k) = cli.api_key {
+                let env_name = get_env_key_name_for_provider(chosen_provider.as_str());
+                let _ = save_api_key_to_global_env(env_name, k);
+                Some(k.clone())
+            } else {
+                get_api_key_for_provider(chosen_provider.as_str(), None)
+            }
+        } else {
+            cli.api_key.clone()
+        };
+
+        let profile_name = if let Some(raw) = cli.profile.as_deref().or_else(|| {
+            std::env::var("LOCODE_INFERENCE_PROFILE")
+                .ok()
+                .as_deref()
+                .map(|_| "")
+        }) {
+            let source = cli
+                .profile
+                .as_deref()
+                .map(str::to_string)
+                .or_else(|| std::env::var("LOCODE_INFERENCE_PROFILE").ok())
+                .unwrap_or_else(|| raw.to_string());
+            parse_profile_name(&source)?
+        } else {
+            resolve_profile_for_hardware(&hardware, None).profile_name
+        };
+
+        let cli_ctx = match &cli.ctx {
+            Some(raw) => Some(parse_context_option(raw).ok_or_else(|| {
+                format!("invalid --ctx value \"{raw}\". Choose 8k, 16k, 32k, 64k, 128k, or 262k.")
+            })?),
+            None => std::env::var("LOCODE_LOCAL_MODEL_CONTEXT")
+                .ok()
+                .and_then(|v| parse_context_option(&v)),
+        };
+
+        let num_ctx = cli_ctx.unwrap_or_else(|| match chosen_provider {
+            ProviderType::Llamacpp => {
+                resolve_profile_config(profile_name, None).context_size as u32
+            }
+            ProviderType::Ollama | ProviderType::Lmstudio | ProviderType::Vllm => {
+                hardware.recommended_ctx as u32
+            }
+            other => get_default_context_for_provider(other),
+        });
+
+        let model_name = cli
+            .model
+            .clone()
+            .unwrap_or_else(|| get_default_model_for_provider(chosen_provider).to_string());
+
+        let llama_config = serde_json::json!({
+            "profileName": format_profile_name(profile_name),
+            "modelPath": model_path.to_string_lossy(),
+            "modelAlias": model_name,
+            "serverPath": cli.llama_server.clone().or_else(|| std::env::var("LOCODE_LLAMA_SERVER_PATH").ok()),
+            "port": cli.port.or_else(|| std::env::var("LOCODE_LOCAL_MODEL_PORT").ok().and_then(|p| p.parse().ok())).unwrap_or(8081),
+            "autoStart": !cli.no_auto_start && std::env::var("LOCODE_LOCAL_MODEL_AUTO_START").as_deref() != Ok("false"),
+            "contextSize": num_ctx,
+        });
+
+        let hardware_json = serde_json::to_value(&hardware).ok();
+
+        let context = AgentContext {
+            fast_local: None,
+            demo_file: None,
+            session_dir: None,
+            file_checkpoints_only: None,
+            thinking_level: None,
+            cwd: cwd.to_string_lossy().to_string(),
+            auto_approve: cli.yes || cli.auto,
+            allow_test_edits: Some(cli.allow_test_edits),
+            model: model_name,
+            ollama_host: cli.host.clone(),
+            provider: Some(chosen_provider),
+            api_base: cli.api_base.clone(),
+            api_key: active_api_key,
+            num_ctx: Some(num_ctx),
+            interactive: Some(true),
+            trust_project_mcp: None,
+            hardware_profile: hardware_json,
+            architect_model: cli.architect.clone(),
+            mode: Some(mode),
+            llama_config: Some(llama_config),
+            stagnation_thresholds: None,
+            max_output_tokens: None,
+            reasoning_budget: None,
+            command_timeout_ms: None,
+        };
+
+        let checkpoint = CheckpointManager::new(&cwd);
+        Ok(Self {
+            context,
+            hardware,
+            profile_name,
+            renderer: TerminalRenderer::new(),
+            checkpoint,
+            stats: SessionStats::default(),
+            agent_runner: None,
+            tokio_rt: None,
+        })
+    }
+
+    fn theme(&self) -> &Theme {
+        self.renderer.theme()
+    }
+
+    fn cwd_path(&self) -> PathBuf {
+        PathBuf::from(&self.context.cwd)
+    }
+
+    fn block_on<F: std::future::Future>(&mut self, fut: F) -> Result<F::Output, String> {
+        if self.tokio_rt.is_none() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("failed to initialize async runtime: {e}"))?;
+            self.tokio_rt = Some(rt);
+        }
+        let Some(rt) = self.tokio_rt.as_ref() else {
+            return Err("async runtime unavailable".to_string());
+        };
+        Ok(rt.block_on(fut))
+    }
+
+    /// Executes a user prompt through the linked `AgentRunner` seam.
+    ///
+    /// Never returns fake/mock responses: if `AgentLoop` is not yet linked,
+    /// returns an explicit error explaining how to proceed.
+    pub fn run_prompt(&mut self, prompt: &str) -> Result<String, String> {
+        if let Some(runner) = self.agent_runner.as_mut() {
+            return runner.run_prompt(prompt, &self.context);
+        }
+        Err(
+            "Agent execution loop (locode_core::agent::loop_runner::AgentLoop) is not yet linked in this build. Use slash commands (/help, /hardware, /provider, /model, /diff, /verify, /tools, /memory) or link AgentLoop after Milestone 5C merges."
+                .to_string(),
+        )
+    }
+
+    /// Prints the startup banner card using live `LOCODE_VERSION` and runtime state.
+    pub fn print_banner(&self) {
+        self.renderer.print_header(
+            &self.context.model,
+            &self.context.cwd,
+            self.context.auto_approve,
+            Some(&self.hardware),
+            self.context.num_ctx,
+            self.context.provider.map(ProviderType::as_str),
+        );
+    }
+
+    fn print_outcome(&mut self, outcome: CommandOutcome) -> bool {
+        match outcome {
+            CommandOutcome::Handled { output } => {
+                if !output.is_empty() {
+                    println!("{output}");
+                }
+                false
+            }
+            CommandOutcome::Error { message } => {
+                self.renderer.print_error(&message);
+                false
+            }
+            CommandOutcome::Exit { message } => {
+                println!("  {}", self.theme().muted(&message));
+                true
+            }
+        }
+    }
+}
+
+impl CommandExecutor for CliRuntime {
+    fn cmd_key(&mut self, key: Option<&str>) -> CommandOutcome {
+        let Some(raw) = key.map(str::trim).filter(|s| !s.is_empty()) else {
+            return CommandOutcome::Error {
+                message: "usage: /key <api-key>".to_string(),
+            };
+        };
+
+        let Some(detected) = identify_provider_from_api_key(Some(raw)) else {
+            return CommandOutcome::Error {
+                message: "could not identify provider from key format. Use /provider <name> with --api-key or set the env var directly.".to_string(),
+            };
+        };
+
+        let env_name = get_env_key_name_for_provider(detected.as_str());
+        let saved_path = match save_api_key_to_global_env(env_name, raw) {
+            Ok(p) => p.to_string_lossy().to_string(),
+            Err(e) => {
+                return CommandOutcome::Error {
+                    message: format!("failed to persist API key: {e}"),
+                }
+            }
+        };
+        let default_model = get_default_model_for_provider(detected);
+        let default_ctx = get_default_context_for_provider(detected);
+        self.context.provider = Some(detected);
+        self.context.model = default_model.to_string();
+        self.context.api_key = Some(raw.to_string());
+        self.context.api_base = None;
+        self.context.num_ctx = Some(default_ctx);
+
+        let badge = if detected.is_cloud() {
+            "Cloud Frontier"
+        } else {
+            "Local Quantized"
+        };
+        CommandOutcome::Handled {
+            output: format!(
+                "\n  {} Identified provider: {} ({} = {})\n  {} Saved credentials to {}\n  {} active provider is now {} [{}] (model: {}, ctx: {})\n",
+                self.theme().check(),
+                self.theme().accent(detected.as_str()),
+                env_name,
+                mask_api_key(Some(raw)),
+                self.theme().check(),
+                self.theme().secondary(&saved_path),
+                self.theme().check(),
+                detected.as_str(),
+                badge,
+                default_model,
+                format_with_commas(u64::from(default_ctx))
+            ),
+        }
+    }
+
+    fn cmd_provider(&mut self, name: Option<&str>) -> CommandOutcome {
+        let active = self.context.provider.unwrap_or(ProviderType::Ollama);
+        let Some(raw) = name.map(str::trim).filter(|s| !s.is_empty()) else {
+            let mut lines = vec![
+                format!(
+                    "\n  {} {}\n",
+                    self.theme().diamond(),
+                    self.theme().strong("LLM Providers")
+                ),
+                format!(
+                    "    {} {} [{}]\n",
+                    self.theme().muted("active:"),
+                    self.theme().accent(active.as_str()),
+                    if active.is_cloud() { "cloud" } else { "local" }
+                ),
+                format!("    {}", self.theme().muted("available providers:")),
+            ];
+            for p in SUPPORTED_PROVIDERS {
+                let is_act = p.name == active;
+                let marker = if is_act {
+                    self.theme().check()
+                } else {
+                    " ".to_string()
+                };
+                let tag = if p.is_cloud { "(cloud)" } else { "(local)" };
+                let label = if is_act {
+                    self.theme().strong(p.name.as_str())
+                } else {
+                    self.theme().secondary(p.name.as_str())
+                };
+                lines.push(format!(
+                    "    {marker} {:<14} {:<9} default: {}",
+                    label,
+                    self.theme().dim(tag),
+                    p.default_model
+                ));
+            }
+            lines.push(format!(
+                "\n  {}\n",
+                self.theme()
+                    .faint("switch with: /provider <name> (e.g. /provider gemini)")
+            ));
+            return CommandOutcome::Handled {
+                output: lines.join("\n"),
+            };
+        };
+
+        let Ok(target) = raw.parse::<ProviderType>() else {
+            let supported: Vec<&str> = SUPPORTED_PROVIDERS
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect();
+            return CommandOutcome::Error {
+                message: format!(
+                    "unknown provider \"{raw}\". Choose: {}",
+                    supported.join(", ")
+                ),
+            };
+        };
+
+        let api_key = if target.is_cloud() {
+            match get_api_key_for_provider(target.as_str(), None) {
+                Some(k) => Some(k),
+                None => {
+                    let env_name = get_env_key_name_for_provider(target.as_str());
+                    return CommandOutcome::Error {
+                        message: format!(
+                            "API key for {} is required. Set {env_name} or use /key",
+                            target.as_str()
+                        ),
+                    };
+                }
+            }
+        } else {
+            None
+        };
+
+        let new_model = get_default_model_for_provider(target);
+        let new_ctx = get_default_context_for_provider(target);
+        self.context.provider = Some(target);
+        self.context.model = new_model.to_string();
+        self.context.api_key = api_key;
+        self.context.api_base = None;
+        self.context.num_ctx = Some(new_ctx);
+
+        let badge = if target.is_cloud() {
+            "Cloud Frontier"
+        } else {
+            "Local Quantized"
+        };
+        CommandOutcome::Handled {
+            output: self.renderer.format_success(&format!(
+                "provider switched to {} [{badge}] (model: {new_model}, ctx: {})",
+                target.as_str(),
+                format_with_commas(u64::from(new_ctx))
+            )),
+        }
+    }
+
+    fn cmd_model(&mut self, name: Option<&str>) -> CommandOutcome {
+        let Some(new_model) = name.map(str::trim).filter(|s| !s.is_empty()) else {
+            return CommandOutcome::Handled {
+                output: format!(
+                    "\n  {}\n  {} {}\n  {}\n",
+                    self.theme().strong("models"),
+                    self.theme().muted("active:"),
+                    self.theme().accent(&self.context.model),
+                    self.theme().faint("switch with: /model <name>")
+                ),
+            };
+        };
+        self.context.model = new_model.to_string();
+        CommandOutcome::Handled {
+            output: self
+                .renderer
+                .format_success(&format!("model switched to {new_model}")),
+        }
+    }
+
+    fn cmd_auto(&mut self, enabled: Option<bool>) -> CommandOutcome {
+        let new_auto = enabled.unwrap_or(!self.context.auto_approve);
+        self.context.auto_approve = new_auto;
+        let msg = if new_auto {
+            "autonomous mode active (permissionless tool execution)"
+        } else {
+            "interactive mode active (confirmation required)"
+        };
+        CommandOutcome::Handled {
+            output: self.renderer.format_success(msg),
+        }
+    }
+
+    fn cmd_verify(&mut self, command: Option<&str>) -> CommandOutcome {
+        let cwd = self.cwd_path();
+        let custom = command.map(str::to_string);
+        let result =
+            match self.block_on(async move { CodeVerifier::run(&cwd, custom.as_deref()).await }) {
+                Ok(r) => r,
+                Err(e) => return CommandOutcome::Error { message: e },
+            };
+
+        let Some(cmd) = result.command else {
+            return CommandOutcome::Handled {
+                output: format!(
+                    "\n  {}\n",
+                    self.theme()
+                        .muted("no verification command detected in workspace")
+                ),
+            };
+        };
+
+        let mut lines = vec![
+            format!(
+                "\n  {} {}\n",
+                self.theme().diamond(),
+                self.theme().strong("Verification Report")
+            ),
+            format!(
+                "    {} {}",
+                self.theme().muted(&format!("{:<12}", "command")),
+                self.theme().code(&cmd)
+            ),
+        ];
+        if result.passed {
+            lines.push(format!(
+                "    {} {} {}\n",
+                self.theme().muted(&format!("{:<12}", "status")),
+                self.theme().check(),
+                self.theme().success("passed (0 errors)")
+            ));
+        } else {
+            lines.push(format!(
+                "    {} {} {}",
+                self.theme().muted(&format!("{:<12}", "status")),
+                self.theme().cross(),
+                self.theme().error("failed")
+            ));
+            if let Some(err) = result.error_output.filter(|s| !s.trim().is_empty()) {
+                lines.push(String::new());
+                for l in err.lines() {
+                    lines.push(format!("    {}", self.theme().muted(l)));
+                }
+                lines.push(String::new());
+            }
+        }
+        CommandOutcome::Handled {
+            output: lines.join("\n"),
+        }
+    }
+
+    fn cmd_undo(&mut self) -> CommandOutcome {
+        let res = self.checkpoint.undo();
+        if res.success {
+            CommandOutcome::Handled {
+                output: self.renderer.format_success(&res.message),
+            }
+        } else {
+            CommandOutcome::Error {
+                message: res.message,
+            }
+        }
+    }
+
+    fn cmd_diff(&mut self, file: Option<&str>) -> CommandOutcome {
+        match show_diff_tui(&self.cwd_path(), file, self.theme()) {
+            Ok(output) => CommandOutcome::Handled { output },
+            Err(message) => CommandOutcome::Error { message },
+        }
+    }
+
+    fn cmd_commit(&mut self, message: Option<&str>) -> CommandOutcome {
+        let cwd = self.cwd_path();
+        let status = Command::new("git")
+            .args(["status", "-s"])
+            .current_dir(&cwd)
+            .stdin(Stdio::null())
+            .output();
+        let Ok(status_out) = status else {
+            return CommandOutcome::Error {
+                message: "failed to run git status".to_string(),
+            };
+        };
+        if !status_out.status.success() {
+            return CommandOutcome::Error {
+                message: format!(
+                    "git status failed: {}",
+                    String::from_utf8_lossy(&status_out.stderr).trim()
+                ),
+            };
+        }
+        if String::from_utf8_lossy(&status_out.stdout)
+            .trim()
+            .is_empty()
+        {
+            return CommandOutcome::Handled {
+                output: format!(
+                    "\n  {}\n",
+                    self.theme().muted("clean working tree, nothing to commit")
+                ),
+            };
+        }
+
+        let Some(commit_msg) = message.map(str::trim).filter(|s| !s.is_empty()) else {
+            return CommandOutcome::Error {
+                message: "usage: /commit <message> (automatic message generation requires AgentLoop link)".to_string(),
+            };
+        };
+
+        let add = Command::new("git")
+            .args(["add", "."])
+            .current_dir(&cwd)
+            .output();
+        match add {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                return CommandOutcome::Error {
+                    message: format!(
+                        "git add failed: {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    ),
+                }
+            }
+            Err(e) => {
+                return CommandOutcome::Error {
+                    message: format!("failed to run git add: {e}"),
+                }
+            }
+        }
+
+        let commit = Command::new("git")
+            .args(["commit", "-m", commit_msg])
+            .current_dir(&cwd)
+            .output();
+        match commit {
+            Ok(o) if o.status.success() => CommandOutcome::Handled {
+                output: self
+                    .renderer
+                    .format_success(&format!("committed: \"{commit_msg}\"")),
+            },
+            Ok(o) => CommandOutcome::Error {
+                message: format!(
+                    "git commit failed: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ),
+            },
+            Err(e) => CommandOutcome::Error {
+                message: format!("failed to run git commit: {e}"),
+            },
+        }
+    }
+
+    fn cmd_stats(&self) -> CommandOutcome {
+        let provider = self
+            .context
+            .provider
+            .map(ProviderType::as_str)
+            .unwrap_or("auto");
+        let is_cloud = is_cloud_provider(Some(provider));
+        let avg_tps = if self.stats.total_duration_ms > 0 {
+            self.stats.completion_tokens as f64 / (self.stats.total_duration_ms as f64 / 1000.0)
+        } else {
+            0.0
+        };
+        let sec = self.stats.total_duration_ms as f64 / 1000.0;
+        let tool_pct = if self.stats.tool_calls > 0 {
+            (self.stats.successful_tool_calls as f64 / self.stats.tool_calls as f64) * 100.0
+        } else {
+            100.0
+        };
+        let active_ctx = u64::from(self.context.num_ctx.unwrap_or(32_768));
+
+        let output = format!(
+            "\n  {} {}\n\n    {:<16} {} [{}]\n    {:<16} {}\n    {:<16} {}\n    {:<16} {}\n    {:<16} {} ({} ok, {} fail) {} {}%\n    {:<16} {}\n    {:<16} {}\n    {:<16} {}\n    {:<16} {} tokens\n    {:<16} {sec:.1}s\n    {:<16} {avg_tps:.1} tok/s\n",
+            self.theme().diamond(),
+            self.theme().strong("Session Telemetry & Dashboard"),
+            "provider",
+            self.theme().accent(provider),
+            if is_cloud { "Cloud Frontier" } else { "Local Quantized" },
+            "model",
+            self.theme().secondary(&self.context.model),
+            "turns",
+            self.stats.turns,
+            "model calls",
+            self.stats.model_calls,
+            "tool calls",
+            self.stats.tool_calls,
+            self.stats.successful_tool_calls,
+            self.stats.failed_tool_calls,
+            self.theme().gauge(tool_pct, 6),
+            tool_pct.round() as u64,
+            "total tokens",
+            format_with_commas(self.stats.total_tokens),
+            "prompt tok",
+            format_with_commas(self.stats.prompt_tokens),
+            "output tok",
+            format_with_commas(self.stats.completion_tokens),
+            "active context",
+            format_with_commas(active_ctx),
+            "duration",
+            "avg speed"
+        );
+        CommandOutcome::Handled { output }
+    }
+
+    fn cmd_context(&mut self, size: Option<&str>) -> CommandOutcome {
+        let Some(raw) = size.map(str::trim).filter(|s| !s.is_empty()) else {
+            let current = u64::from(self.context.num_ctx.unwrap_or(262_144));
+            let output = format!(
+                "\n  {}\n  {} {} tokens\n  {} presets:\n  {} /context 16k   (16,384 tokens)\n  {} /context 32k   (32,768 tokens - performance)\n  {} /context 64k   (65,536 tokens - large context)\n  {} /context 128k  (131,072 tokens)\n  {} /context 262k  (262,144 tokens - ultra-context)\n",
+                self.theme().strong("context window"),
+                self.theme().muted("active:"),
+                self.theme().accent(&format_with_commas(current)),
+                self.theme().muted("presets"),
+                self.theme().bullet(),
+                self.theme().bullet(),
+                self.theme().bullet(),
+                self.theme().bullet(),
+                self.theme().bullet(),
+            );
+            return CommandOutcome::Handled { output };
+        };
+
+        match parse_context_option(raw) {
+            Some(parsed) if parsed >= 1_024 => {
+                self.context.num_ctx = Some(parsed);
+                CommandOutcome::Handled {
+                    output: self.renderer.format_success(&format!(
+                        "context window switched to {} tokens.",
+                        format_with_commas(u64::from(parsed))
+                    )),
+                }
+            }
+            _ => CommandOutcome::Error {
+                message: format!(
+                    "invalid context size \"{raw}\". Choose 8k, 16k, 32k, 64k, 128k, or 262k."
+                ),
+            },
+        }
+    }
+
+    fn cmd_profile(&mut self, name: Option<&str>) -> CommandOutcome {
+        let Some(raw) = name.map(str::trim).filter(|s| !s.is_empty()) else {
+            let output = format!(
+                "\n  {}\n  {} {}\n  {} ultra-context (262K context, MoE 34)\n  {} performance   (32K context, MoE 24)\n  {} large-context (64K context, MoE 24)\n  {} balanced      (16K context, MoE 28)\n",
+                self.theme().strong("inference profiles"),
+                self.theme().muted("active:"),
+                self.theme().accent(format_profile_name(self.profile_name)),
+                self.theme().bullet(),
+                self.theme().bullet(),
+                self.theme().bullet(),
+                self.theme().bullet(),
+            );
+            return CommandOutcome::Handled { output };
+        };
+
+        let profile = match parse_profile_name(raw) {
+            Ok(p) => p,
+            Err(message) => return CommandOutcome::Error { message },
+        };
+        let cfg = resolve_profile_config(profile, None);
+        self.profile_name = profile;
+        self.context.num_ctx = Some(cfg.context_size as u32);
+        self.context.llama_config = Some(serde_json::json!({
+            "profileName": format_profile_name(profile),
+            "contextSize": cfg.context_size,
+            "nCpuMoe": cfg.n_cpu_moe,
+        }));
+        CommandOutcome::Handled {
+            output: self.renderer.format_success(&format!(
+                "switched to {} profile ({} tokens)",
+                format_profile_name(profile),
+                format_with_commas(cfg.context_size)
+            )),
+        }
+    }
+
+    fn cmd_hardware(&self) -> CommandOutcome {
+        let hw = &self.hardware;
+        let active_ctx = u64::from(self.context.num_ctx.unwrap_or(hw.recommended_ctx as u32));
+        let mut lines = vec![
+            format!(
+                "\n  {} {}\n",
+                self.theme().diamond(),
+                self.theme().strong("Hardware & Telemetry")
+            ),
+            format!(
+                "    {:<12} {} [{:?}]",
+                self.theme().muted("device"),
+                self.theme().secondary(&hw.device_name),
+                hw.kind
+            ),
+        ];
+        if hw.total_vram_mb > 0 {
+            let used = hw.total_vram_mb.saturating_sub(hw.free_vram_mb);
+            lines.push(format!(
+                "    {:<12} {:.1} GB (free: {:.1} GB, used: {:.1} GB)",
+                self.theme().muted("vram"),
+                hw.total_vram_mb as f64 / 1024.0,
+                hw.free_vram_mb as f64 / 1024.0,
+                used as f64 / 1024.0
+            ));
+        }
+        lines.push(format!(
+            "    {:<12} {:.1} GB (free: {:.1} GB)",
+            self.theme().muted("ram"),
+            hw.total_ram_mb as f64 / 1024.0,
+            hw.free_ram_mb as f64 / 1024.0
+        ));
+        lines.push(format!(
+            "    {:<12} {:?}",
+            self.theme().muted("backend"),
+            hw.backend
+        ));
+        lines.push(format!(
+            "    {:<12} {}",
+            self.theme().muted("model"),
+            self.context.model
+        ));
+        lines.push(format!(
+            "    {:<12} {} tokens (recommended: {})",
+            self.theme().muted("context"),
+            format_with_commas(active_ctx),
+            format_with_commas(hw.recommended_ctx)
+        ));
+        let offload = if hw.measured_gpu_offload_verified {
+            "100% gpu offload (verified)"
+        } else if hw.estimated_full_offload_7b {
+            "gpu offload"
+        } else {
+            "hybrid moe"
+        };
+        lines.push(format!(
+            "    {:<12} {offload}",
+            self.theme().muted("offload")
+        ));
+        if !hw.notes.is_empty() {
+            lines.push(format!("\n    {}", self.theme().muted("notes:")));
+            for note in &hw.notes {
+                lines.push(format!("      {} {note}", self.theme().bullet()));
+            }
+        }
+        lines.push(String::new());
+        CommandOutcome::Handled {
+            output: lines.join("\n"),
+        }
+    }
+
+    fn cmd_mcp(&self) -> CommandOutcome {
+        CommandOutcome::Handled {
+            output: format!(
+                "\n  {}\n  {}\n  {}\n",
+                self.theme().strong("mcp servers"),
+                self.theme().muted("no active mcp servers connected"),
+                self.theme().faint(
+                    "create a .mcp.json file to connect servers (e.g. sqlite, github, fetch)"
+                )
+            ),
+        }
+    }
+
+    fn cmd_tools(&self) -> CommandOutcome {
+        let mut lines = vec![format!("\n  {}", self.theme().strong("available tools"))];
+        for tool in canonical_tool_schemas() {
+            lines.push(format!(
+                "  {} {} {}",
+                self.theme().bullet(),
+                self.theme().secondary(&tool.name),
+                self.theme().muted(&format!("- {}", tool.description))
+            ));
+        }
+        lines.push(String::new());
+        CommandOutcome::Handled {
+            output: lines.join("\n"),
+        }
+    }
+
+    fn cmd_memory(&self) -> CommandOutcome {
+        let mut mem = SessionMemory::new(&self.cwd_path(), None);
+        if !mem.has_previous_session() {
+            return CommandOutcome::Handled {
+                output: format!(
+                    "\n  {}\n",
+                    self.theme()
+                        .muted("no saved session memory in .locode/session.json")
+                ),
+            };
+        }
+        let Some(data) = mem.load_session(None) else {
+            return CommandOutcome::Handled {
+                output: format!(
+                    "\n  {}\n",
+                    self.theme()
+                        .muted("session memory file is empty or invalid")
+                ),
+            };
+        };
+        let mut lines = vec![
+            format!("\n  {}", self.theme().strong("persisted memory")),
+            format!("  {}  {}", self.theme().muted("updated:"), data.updated_at),
+            format!("  {}    {}", self.theme().muted("model:"), data.model),
+            format!(
+                "  {} {}",
+                self.theme().muted("messages:"),
+                data.messages.len()
+            ),
+        ];
+        if !data.recent_files.is_empty() {
+            lines.push(format!(
+                "  {}    {}",
+                self.theme().muted("files:"),
+                data.recent_files.join(", ")
+            ));
+        }
+        if !data.last_decisions.is_empty() {
+            lines.push(format!("  {}", self.theme().muted("decisions:")));
+            for d in &data.last_decisions {
+                lines.push(format!("    {} {d}", self.theme().bullet()));
+            }
+        }
+        lines.push(String::new());
+        CommandOutcome::Handled {
+            output: lines.join("\n"),
+        }
+    }
+
+    fn cmd_clear(&mut self) -> CommandOutcome {
+        let mem = SessionMemory::new(&self.cwd_path(), None);
+        if let Err(err) = mem.clear_session() {
+            return CommandOutcome::Error {
+                message: format!("failed to clear session memory: {err}"),
+            };
+        }
+        self.stats = SessionStats::default();
+        CommandOutcome::Handled {
+            output: self.renderer.format_success("conversation memory reset"),
+        }
+    }
+
+    fn cmd_help(&self) -> CommandOutcome {
+        CommandOutcome::Handled {
+            output: format_help(self.theme()),
+        }
+    }
+}
+
+fn parse_profile_name(raw: &str) -> Result<InferenceProfileName, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ultra-context" | "262k" => Ok(InferenceProfileName::UltraContext),
+        "performance" => Ok(InferenceProfileName::Performance),
+        "large-context" | "64k" => Ok(InferenceProfileName::LargeContext),
+        "balanced" => Ok(InferenceProfileName::Balanced),
+        other => Err(format!(
+            "unknown profile \"{other}\". Choose: ultra-context, performance, large-context, balanced."
+        )),
+    }
+}
+
+fn format_profile_name(profile: InferenceProfileName) -> &'static str {
+    match profile {
+        InferenceProfileName::UltraContext => "ultra-context",
+        InferenceProfileName::Performance => "performance",
+        InferenceProfileName::LargeContext => "large-context",
+        InferenceProfileName::Balanced => "balanced",
+        InferenceProfileName::Custom => "custom",
+    }
+}
+
+fn run_repl(runtime: &mut CliRuntime) {
+    runtime.print_banner();
+    loop {
+        let prov = runtime
+            .context
+            .provider
+            .map(ProviderType::as_str)
+            .unwrap_or("ollama")
+            .to_string();
+        let last_tps = if runtime.stats.total_duration_ms > 0 {
+            Some(
+                runtime.stats.completion_tokens as f64
+                    / (runtime.stats.total_duration_ms as f64 / 1000.0),
+            )
+        } else {
+            None
+        };
+        runtime.renderer.print_status_hud(
+            &runtime.context.model,
+            &prov,
+            runtime.context.num_ctx,
+            None,
+            runtime.context.auto_approve,
+            None,
+            last_tps,
+        );
+
+        let mode_tag = if runtime.context.auto_approve {
+            runtime.theme().accent("auto")
+        } else {
+            runtime.theme().muted("safe")
+        };
+        let prefix = format!(
+            "{} {} {mode_tag} {} ",
+            runtime.theme().muted("locode"),
+            runtime.theme().faint("·"),
+            runtime.theme().prompt_glyph()
+        );
+
+        match read_interactive_prompt(&prefix) {
+            Ok(PromptOutcome::Eof) => {
+                println!("\n{}", runtime.theme().muted("Exiting Locode."));
+                break;
+            }
+            Ok(PromptOutcome::Interrupted) => {
+                println!("^C\n{}", runtime.theme().muted("Exiting Locode."));
+                break;
+            }
+            Ok(PromptOutcome::Line(line)) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.starts_with('/') {
+                    if let Some(outcome) = dispatch_slash_line(trimmed, runtime) {
+                        if runtime.print_outcome(outcome) {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                match runtime.run_prompt(trimmed) {
+                    Ok(reply) => runtime.renderer.print_assistant_message(&reply),
+                    Err(err) => runtime.renderer.print_error(&err),
+                }
+            }
+            Err(err) => {
+                runtime.renderer.print_error(&format!("input error: {err}"));
+                break;
+            }
+        }
+    }
 }
 
 fn main() {
     let cli = Cli::parse();
 
+    // Ultra-fast path: zero hardware probe, zero .env load, zero tokio init.
     if cli.version {
         println!("{LOCODE_VERSION}");
         return;
     }
 
-    if let Err(err) = Cli::command().print_help() {
-        eprintln!("{err}");
-        std::process::exit(1);
+    let _ = crate::theme::load_persisted_theme();
+    let mut prompt_text = cli.prompt.join(" ").trim().to_string();
+    if let Some(ref file) = cli.file {
+        match std::fs::read_to_string(file) {
+            Ok(contents) => prompt_text = contents.trim().to_string(),
+            Err(err) => {
+                let mut renderer = TerminalRenderer::new();
+                renderer.print_error(&format!("Failed to load prompt file \"{file}\": {err}"));
+                std::process::exit(1);
+            }
+        }
     }
-    println!();
+
+    let mut runtime = match CliRuntime::from_cli(&cli) {
+        Ok(rt) => rt,
+        Err(err) => {
+            let mut renderer = TerminalRenderer::new();
+            renderer.print_error(&err);
+            std::process::exit(1);
+        }
+    };
+
+    if cli.resume {
+        runtime.print_banner();
+        let journal_dir = runtime.cwd_path().join(".locode").join("journal");
+        if !journal_dir.exists() {
+            runtime
+                .renderer
+                .print_warning("No durable execution journal found in .locode/journal.");
+        } else {
+            runtime.renderer.print_error(
+                "Journal resume execution requires AgentLoop (locode_core::agent::loop_runner::AgentLoop), which is not yet linked in this build.",
+            );
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if !prompt_text.is_empty() {
+        if prompt_text.starts_with('/') {
+            if let Some(outcome) = dispatch_slash_line(&prompt_text, &mut runtime) {
+                runtime.print_outcome(outcome);
+                return;
+            }
+        }
+        runtime.print_banner();
+        println!(
+            "  {} {}\n",
+            runtime.theme().prompt_glyph(),
+            runtime.theme().strong(&prompt_text)
+        );
+        match runtime.run_prompt(&prompt_text) {
+            Ok(reply) => runtime.renderer.print_assistant_message(&reply),
+            Err(err) => {
+                runtime.renderer.print_error(&err);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    let _ = default_global_env_path();
+    run_repl(&mut runtime);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn clap_definition_has_no_conflicts() {
+        Cli::command().debug_assert();
+    }
 
     #[test]
     fn parses_long_and_short_version_flags() {
@@ -42,9 +1222,82 @@ mod tests {
     }
 
     #[test]
-    fn parses_no_args_cleanly() {
+    fn parses_all_cli_flags_from_ts_parity_spec() {
+        let cli = Cli::try_parse_from([
+            "locode",
+            "-p",
+            "anthropic",
+            "-m",
+            "claude-sonnet-5.5",
+            "-c",
+            "64k",
+            "--profile",
+            "performance",
+            "--model-path",
+            "/models/qwen.gguf",
+            "--llama-server",
+            "/bin/llama-server",
+            "--port",
+            "9090",
+            "--no-auto-start",
+            "--api-base",
+            "http://127.0.0.1:9090/v1",
+            "--api-key",
+            "sk-ant-test",
+            "-y",
+            "--auto",
+            "--resume",
+            "-f",
+            "prompt.md",
+            "-d",
+            "/workspace",
+            "--architect",
+            "claude-opus",
+            "--allow-test-edits",
+            "--mode",
+            "architect",
+            "--host",
+            "http://127.0.0.1:11435",
+            "fix",
+            "the",
+            "bug",
+        ])
+        .expect("all flags parse");
+
+        assert_eq!(cli.provider.as_deref(), Some("anthropic"));
+        assert_eq!(cli.model.as_deref(), Some("claude-sonnet-5.5"));
+        assert_eq!(cli.ctx.as_deref(), Some("64k"));
+        assert_eq!(cli.profile.as_deref(), Some("performance"));
+        assert_eq!(cli.model_path.as_deref(), Some("/models/qwen.gguf"));
+        assert_eq!(cli.llama_server.as_deref(), Some("/bin/llama-server"));
+        assert_eq!(cli.port, Some(9090));
+        assert!(cli.no_auto_start);
+        assert_eq!(cli.api_base.as_deref(), Some("http://127.0.0.1:9090/v1"));
+        assert_eq!(cli.api_key.as_deref(), Some("sk-ant-test"));
+        assert!(cli.yes);
+        assert!(cli.auto);
+        assert!(cli.resume);
+        assert_eq!(cli.file.as_deref(), Some("prompt.md"));
+        assert_eq!(cli.dir.as_deref(), Some("/workspace"));
+        assert_eq!(cli.architect.as_deref(), Some("claude-opus"));
+        assert!(cli.allow_test_edits);
+        assert_eq!(cli.mode, "architect");
+        assert_eq!(cli.host, "http://127.0.0.1:11435");
+        assert_eq!(cli.prompt, vec!["fix", "the", "bug"]);
+    }
+
+    #[test]
+    fn parses_no_args_and_defaults() {
         let cli = Cli::try_parse_from(["locode"]).expect("no args parses");
         assert!(!cli.version);
+        assert!(!cli.yes);
+        assert!(!cli.auto);
+        assert!(!cli.no_auto_start);
+        assert!(!cli.resume);
+        assert!(!cli.allow_test_edits);
+        assert_eq!(cli.mode, "worker");
+        assert_eq!(cli.host, "http://127.0.0.1:11434");
+        assert!(cli.prompt.is_empty());
     }
 
     #[test]
@@ -55,8 +1308,88 @@ mod tests {
     }
 
     #[test]
-    fn version_constant_is_expected_format() {
+    fn version_constant_is_expected_format_and_not_hardcoded() {
         assert_eq!(LOCODE_VERSION, env!("CARGO_PKG_VERSION"));
         assert!(!LOCODE_VERSION.is_empty());
+        let src = include_str!("main.rs");
+        assert!(src.contains("LOCODE_VERSION"));
+        assert!(!src.contains("\"0.5.0\""));
+    }
+
+    #[test]
+    fn cli_runtime_executes_real_core_commands_and_errors_without_agent_loop() {
+        let tmp = std::env::temp_dir().join(format!("locode-cli-rt-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+
+        let cli = Cli::try_parse_from([
+            "locode",
+            "-p",
+            "ollama",
+            "-m",
+            "test-model",
+            "-c",
+            "32k",
+            "-d",
+            tmp.to_str().unwrap_or("."),
+        ])
+        .expect("parse cli");
+
+        let mut rt = CliRuntime::from_cli(&cli).expect("runtime init");
+        assert_eq!(rt.context.model, "test-model");
+        assert_eq!(rt.context.num_ctx, Some(32_768));
+
+        // Tools lists real 12 canonical tools from locode-core.
+        match rt.cmd_tools() {
+            CommandOutcome::Handled { output } => {
+                assert!(output.contains("view_file"));
+                assert!(output.contains("edit_file"));
+                assert!(output.contains("delegate_task"));
+            }
+            other => panic!("unexpected tools outcome: {other:?}"),
+        }
+
+        // Auto toggle updates live AgentContext.
+        assert!(!rt.context.auto_approve);
+        let _ = rt.cmd_auto(None);
+        assert!(rt.context.auto_approve);
+        let _ = rt.cmd_auto(Some(false));
+        assert!(!rt.context.auto_approve);
+
+        // Context & profile updates live AgentContext.
+        let _ = rt.cmd_context(Some("64k"));
+        assert_eq!(rt.context.num_ctx, Some(65_536));
+        let _ = rt.cmd_profile(Some("performance"));
+        assert_eq!(rt.context.num_ctx, Some(32_768));
+
+        // Hardware, stats, mcp, memory, help all return Handled cleanly.
+        assert!(matches!(rt.cmd_hardware(), CommandOutcome::Handled { .. }));
+        assert!(matches!(rt.cmd_stats(), CommandOutcome::Handled { .. }));
+        assert!(matches!(rt.cmd_mcp(), CommandOutcome::Handled { .. }));
+        assert!(matches!(rt.cmd_memory(), CommandOutcome::Handled { .. }));
+        assert!(matches!(rt.cmd_help(), CommandOutcome::Handled { .. }));
+        assert!(matches!(rt.cmd_exit(), CommandOutcome::Exit { .. }));
+
+        // No fake agent response when AgentLoop is unlinked.
+        let err = rt
+            .run_prompt("hello")
+            .expect_err("must error without AgentLoop");
+        assert!(err.contains("AgentLoop"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_runtime_seam_plugs_in_custom_agent_runner() {
+        struct TestRunner;
+        impl AgentRunner for TestRunner {
+            fn run_prompt(&mut self, prompt: &str, ctx: &AgentContext) -> Result<String, String> {
+                Ok(format!("ran:{prompt}:{}", ctx.model))
+            }
+        }
+
+        let cli = Cli::try_parse_from(["locode", "-p", "ollama", "-m", "m1"]).expect("parse cli");
+        let mut rt = CliRuntime::from_cli(&cli).expect("runtime init");
+        rt.agent_runner = Some(Box::new(TestRunner));
+        assert_eq!(rt.run_prompt("ping").expect("ok"), "ran:ping:m1");
     }
 }

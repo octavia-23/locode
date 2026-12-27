@@ -1,10 +1,10 @@
 # Locode Native Rust Core Rewrite — Checkpoint
 
 ## Current State
-- **Current branch:** `rewrite/native-rust-core`
+- **Current branch:** `rewrite/native-rust-core` → merging into `main`
 - **Original reference revision (`main`):** `4e3ce98c0a30b43ccc16666c8dcf8bf5bd8c02d4`
-- **Last verified M7 cutover revision:** `b36d65bf2b2b50b30b5cd0024cb50681b6bf8e6b`
-- **Status:** **M1–M7 Complete (Pending External Verification)** (all 87 parity items ported & `UNIT_TESTED`/`INTEGRATION_TESTED`; Node sidecar bundling removed from packaging; CI/release workflows updated for native Rust workspace; M7 verification & benchmarks recorded).
+- **Last verified cutover revision:** `1fc4972` (preceded by `a59ddd0`, `d157cfe`, `43691b4`, `53eb00e`, `b36d65b`)
+- **Status:** **M1–M7 Complete & Verified — Merged locally into `main` (push/public release held pending manual GUI & clean offline VM checks)**
 
 ## Completed & Merged Milestones
 - **M1 — Workspace & Baseline (`ecab80f`, `281ba78`, `e918f4b`):**
@@ -75,7 +75,15 @@
   - **Warning:** Pre-cutover untracked/gitignored artifacts (`node.exe` `95.46 MiB`, `agent.mjs` `5.74 MiB`, `node_modules/` `13.61 MiB` / 57 files) were still present on disk under `desktop/src-tauri/agent/` during `#88` audit. They are now auto-cleaned by `desktop/prepare-agent.mjs` (`rm` with `{ recursive: true, force: true }`, leaving `llama/` untouched) before `tauri build` bundles `agent/`.
 - **Baseline TS/Node reference:** `npm test` 450 pass / 0 fail / 4 skip; `local-edit-eval.ts --offline` 4/4.
 
-## Remaining External Verification (Required Before `PARITY_VERIFIED`)
-1. **Live RTX 4050 `scripts/coding-bench.ts`** run against native `locode.exe` (and local `llama-server` GGUF model).
-2. **Interactive desktop GUI smoke test** on the packaged sidecar-free NSIS installer (chat, streaming, tool approvals, terminal ConPTY, Git, changes/hunks, local model load/unload, diagnostics export).
-3. **Clean-machine offline VM test** verifying the packaged NSIS installer runs without Node.js installed and loads GGUF models using only the bundled Vulkan `llama.cpp` `b13598` runtime.
+## Final Cutover Verification (`a59ddd0` / `1fc4972`)
+- `cargo fmt --all -- --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings` — exit `0`
+- `cargo test --workspace --locked` — **442/442 passed, 0 failed** (`locode-core`: **403**, `locode-cli`: **36**, `locode-desktop`: **3**)
+- `verify_all.mjs` — **36/36 passed**; `verify_deep.mjs` — **10/10 passed**; `test_engine_migration.ts` — **6/6 passed**
+- Live Qwen4-35B-A3B-GSQ-RCO (`IQ3_XXS`) 5-task coding bench — **5/5 hidden grader, 5/5 self-tests** (`1,192.2 s`); live High-reasoning check — **19.62 tok/s** (`41.1` prompt tok/s) on optimal flags
+- Release artifacts: `locode.exe` (`12.65 MiB`), `locode-desktop.exe` (`23.56 MiB`), `Locode_0.5.0_x64-setup.exe` (`22.01 MiB`, `-54.9%` vs v0.4.0); `desktop/src-tauri/agent/` contains only `llama/`
+- Legacy `src/` and `desktop/*.ts` retained for one release as reference.
+
+## Remaining External Verification (Required Before Public Release)
+1. **Interactive desktop GUI walkthrough** on the packaged sidecar-free build (chat, streaming, tool approvals, terminal ConPTY, Git, changes/hunks, local model load/unload, diagnostics export).
+2. **Clean-machine offline VM test** verifying the packaged NSIS installer installs/upgrades/uninstalls without Node.js installed and loads GGUF models using only the bundled Vulkan `llama.cpp` `b13598` runtime.
+3. **Live cloud provider API checks** (automated suite covers loopback SSE mocks).

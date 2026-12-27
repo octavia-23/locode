@@ -209,3 +209,40 @@ Diffing `req0-ts.json` vs. `req0-rust.json` revealed three remaining causes of t
 | Locode Rust pre-RepoMap (`6cbef19`) | 5 / 5 | 4 / 5 | 4 / 5 | 52 turns | 16,108 | 1,279.6 s |
 | **Locode Rust full parity** | **5 / 5** | **5 / 5** | 4 / 5* | **42 turns** | **13,674** | **1,192.2 s** |
 | **Locode TS (`v0.5.0`, prior baseline)** | **5 / 5** | **5 / 5** | **5 / 5** | 30 tools | **13,431** | **1,032.8 s** |
+
+### 6. Final Release Cutover Verification (`a59ddd0` / `1fc4972`)
+
+Three additional issues caught during end-to-end verification and live desktop testing were fixed prior to merging `rewrite/native-rust-core` → `main`:
+1. **`multi_edit_file` (`a59ddd0`):** Wired `validate_syntax: true` directly to `CodeVerifier::verify_content_fast` (`oxc_parser 0.164` / `serde_json`) instead of balanced-delimiter checks for JS/TS/JSON.
+2. **`TestAssertionGuard` (`a59ddd0`):** Blocked tautological Node `assert.(strictEqual|equal|deepEqual|deepStrictEqual)` and matching `expect(lit).to(Be|Equal|StrictEqual)(lit)` replacements, and gated debug-build `oxc_parser` timing test to `<250ms` (`<50ms` in release).
+3. **Stale `--moe-cache-fit` migration & Reset button (`1fc4972`):** One-shot `localStorage` migration (`locode.migratedMoeCacheFitV1`) strips legacy `--moe-cache-fit` / `--moe-cache-cpu-share` / `--n-cpu-moe 41` / `-b 2048 -ub 2048` overrides while preserving unrelated flags, plus a **Reset to Auto** button in Model settings.
+
+#### Final Automated Suite & Artifact Checksums
+| Check / Artifact | Result | Details |
+| :--- | :---: | :--- |
+| `cargo fmt --all -- --check` | PASS | Clean |
+| `cargo check --workspace --all-targets` | PASS | Clean |
+| `cargo clippy --workspace --all-targets -- -D warnings` | PASS | 0 warnings |
+| `cargo test --workspace --locked` | **PASS (442/442)** | `locode-core`: **403**, `locode-cli`: **36**, `locode-desktop`: **3** |
+| `verify_all.mjs` (release `locode.exe`) | **PASS (36/36)** | Static RPC parity (80 ops), flags, 12 REPL cmds, tool E2E, security blocks, journal |
+| `verify_deep.mjs` (release `locode.exe`) | **PASS (10/10)** | 98/98 bridge ops, 13/13 namespaces, 26/26 events, `oxc_parser` rollback, `TestAssertionGuard`, `/undo`, `--resume` completed/interrupted, approval fail-closed |
+| `test_engine_migration.ts` | **PASS (6/6)** | Exact stale preset, inline `=`, all-stale, clean flags, empty, one-shot guard |
+| `npm --prefix desktop run build` | PASS | `tsc --noEmit && vite build` (`5.45s`) |
+| `target/release/locode.exe` | Built | `13,267,968` B (`12.65 MiB`), SHA-256 `5A39498A1BE095293E38EE1508461B2FC55CBC7D0526678BE4C144C8635922E8` |
+| `target/release/locode-desktop.exe` | Built | `24,704,512` B (`23.56 MiB`), SHA-256 `8F1A57FBA3C2FFC301B9FF4CEA12594F7D5B5A5906C6C006359669C4C9C71846` |
+| `target/release/bundle/nsis/Locode_0.5.0_x64-setup.exe` | Built | `23,082,967` B (`22.01 MiB`), SHA-256 `A376B27F7460DE0F14BE6D2368E268345D9BC6C854A15370E4AF77294B15A202` |
+| Isolated `locode-desktop.exe` smoke launch | PASS | Window visible in `1,538 ms` (cold) / `388 ms` (warm), `37.43 MiB` WS / `13.26 MiB` private, `0` `node.exe` children, `0` orphans |
+
+#### Live High-Reasoning Check (`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, `llama-server b13598`, `-c 65536`, `q4_0` KV)
+| Config | Reasoning | Load | Prompt tok/s | Decode tok/s | Wall (`768` tok) | VRAM Used / Free | Free RAM |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Legacy `--moe-cache-fit --moe-cache-cpu-share 0.75 --n-cpu-moe 41 -b 2048 -ub 2048` | High | `7.78 s` | `16.9` | `16.89` | `48.6 s` | `4,105 / 1,816 MiB` | `0.60 GB` |
+| Optimal `--n-cpu-moe 34 -b 512 -ub 128` *(cold mmap)* | Off | `7.10 s` | `11.6` | `16.55` *(537 tok)* | `37.2 s` | `4,553 / 1,368 MiB` | `0.27 GB` |
+| **Optimal `--n-cpu-moe 34 -b 512 -ub 128` *(warm)*** | **High** | **`7.10 s`** | **`41.1`** | **`19.62`** | **`40.4 s`** | `4,553 / 1,368 MiB` | **`0.80 GB`** |
+
+*Note: On `15.65 GB` RAM, the `14.8 GB` GGUF + lazy mmap brings free RAM down to `0.27–0.80 GB`; cold runs with heavy background apps open can dip toward `~13–16 tok/s` due to page faults.*
+
+#### Remaining Manual / External Verification
+- Interactive manual GUI walkthrough (chat streaming UI, CodeMirror, xterm ConPTY, Hardware tab, PromptManager, approval modal, live model switch).
+- Clean offline Windows 10/11 VM install / upgrade / uninstall of `Locode_0.5.0_x64-setup.exe` without Node.js installed.
+- Live cloud provider API checks (automated tests use loopback SSE mocks).

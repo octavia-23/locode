@@ -22,7 +22,16 @@ See the [v0.5.0 release notes](https://github.com/octavia-23/locode/releases/tag
 - **Lossless decode speed sweep** (16 single-variable configs + 5-task `scripts/coding-bench.ts` validation):
   - Locked RTX 4050 defaults: `--n-cpu-moe 34`, `-t 8`, `--cache-type-k q4_0 --cache-type-v q4_0`, `--poll 50`, speculative decoding **off** by default.
   - Real multi-turn validation showed `ngram-simple` dropped aggregate decode by **-26%** (`15.43 tok/s`) and `ngram-mod` (`n-match=24`) broke even (`20.11 tok/s`) vs. baseline (`~20.8 tok/s`), despite inflated verbatim-copy microbenchmarks (`43.26–44.21 tok/s`).
-- **Automated suite (`main` at `4e3ce98`):** `npm test` **448 passed, 0 failed, 4 skipped** (`452` total) · `cargo test --locked` **7/7 passed** · `scripts/local-edit-eval.ts --offline` **4/4 passing**.
+- **Automated suite (Native Rust core cutover, `1fc4972`):** `cargo test --workspace --locked` **442 passed, 0 failed** (`locode-core`: **403**, `locode-cli`: **36**, `locode-desktop`: **3**) · `verify_all.mjs` **36/36** · `verify_deep.mjs` **10/10** · desktop migration tests **6/6** · `tsc --noEmit && vite build` clean · prior TS reference `npm test` **448 passed, 0 failed, 4 skipped** (`main` at `4e3ce98`) · `scripts/local-edit-eval.ts --offline` **4/4 passing**.
+- **Native Rust vs. TS/Node (`v0.5.0`, RTX 4050 6 GB, Qwen4-35B-A3B-GSQ-RCO `IQ3_XXS`):**
+  - **5-task coding bench (full prompt parity):** **5/5 hidden grader, 5/5 self-tests** (`42` turns, `13,674` gen tok, `19.40–20.47 tok/s`, `1,192.2 s`).
+  - **High-reasoning live comparison (`768` tok):** optimal `--n-cpu-moe 34 -b 512 -ub 128` achieved **19.62 tok/s** (`41.1` prompt tok/s, `40.4 s`) vs. legacy saved `--moe-cache-fit --n-cpu-moe 41 -b 2048 -ub 2048` (`16.89 tok/s`, `16.9` prompt tok/s, `48.6 s`).
+  - **Footprint & startup:** `114.81 MiB` Node sidecar eliminated · desktop payload excl. `llama/` **22.41–23.56 MiB** (`-82.1%`) · NSIS installer **22.01 MiB** (`-54.9%` vs. v0.4.0's `48.83 MiB`) · CLI `--version` **8.4 ms** (~128–372× faster) · CLI `--help` PeakWS **5.49 MiB** (~19.6× lower).
+
+### Shipped in Native Rust Core Cutover *(Post-`v0.5.0` `main`)*
+- **Shared 3-crate native Rust architecture (`locode-core`, `locode-cli`, `locode-desktop`):** Replaced the Node.js agent backend, CLI, and sidecar IPC with an in-process Rust core shared by the standalone `locode.exe` (`12.65 MiB`) and Tauri desktop app (`locode-desktop.exe`, `23.56 MiB`). Eliminated `node.exe`, `agent.mjs`, and `node_modules/` from `desktop/src-tauri/agent/` (`llama/` `b13598` only). Legacy `src/` and `desktop/*.ts` are temporarily retained for one release as reference.
+- **Full agent & tool parity:** Ported all 64 `src/**/*.ts` and 23 `desktop/*.ts` modules (87/87 feature parity items), including cached `RepoMapGenerator` in Turn 1 prompts, Windows `\\?\` prefix stripping, anti-procrastination nudge, project-only skill discovery in `AgentLoop`, compaction gating, `oxc_parser 0.164` pre-write syntax rollback in `multi_edit_file`, hardened `TestAssertionGuard` (blocking tautological `assert.equal` / `assert.strictEqual` / `assert.deepEqual` / `expect` literals), durable journal `--resume` safety, ConPTY terminal (`portable-pty`), and Win32 Job Object cleanup.
+- **Automatic stale-flag migration & Engine Reset:** One-shot migration strips legacy `--moe-cache-fit` / `--moe-cache-cpu-share` / `--n-cpu-moe 41` / `-b 2048 -ub 2048` overrides from saved `localStorage` so `autotune.rs` takes over automatically, plus a **Reset to Auto** button in Model settings.
 
 ### Shipped in `v0.5.0` & Post-`v0.5.0` `main`
 - **On-demand CUDA runtime manager & UI:** Download, verify, and manage CUDA runtimes independently of desktop releases, with hardened runtime RPC guards, typed bridge methods, and a minimal CUDA runtime row in Engine Settings.
@@ -73,7 +82,6 @@ See the [v0.5.0 release notes](https://github.com/octavia-23/locode/releases/tag
 
 ## Later / Under Exploration
 
-- **Rust core evaluation (`locode-core`):** Consolidate the agent engine, runtime/GGUF planner, providers, tools, and MCP client into a native Rust crate shared by CLI and Tauri desktop to eliminate the bundled `node.exe` (~95.5 MB) sidecar, `agent.mjs`, and stdio IPC overhead.
 - **MCP management UI:** Visual server discovery, configuration, health status, and per-tool permissions inside the desktop app.
 - **LSP integration:** Go-to-definition, find references, rename, and real-time language diagnostics wired into both the editor and agent loop.
 - **Persistent cross-restart prompt/KV cache & external draft models:** Reuse slot/KV state across app restarts and support optional separate draft models beyond built-in `draft-mtp` / `ngram-mod`.

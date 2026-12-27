@@ -120,6 +120,7 @@ Two controlled single-variable sweeps (16 configs, `-c 65536`, `CUDA0`, `--lazy-
 | Node sidecar (`node.exe` + `agent.mjs` + `node_modules/`) | `120,382,549` B (**114.81 MiB**) | **`0` B** (eliminated) | **`-114.81 MiB` (-100%)** |
 | **Desktop payload total** *(excl. `llama/`)* | **`130,944,085` B (124.88 MiB)** | **`23,499,776` B (22.41 MiB)** | **`-102.47 MiB` (-82.1%)** |
 | `desktop/src-tauri/agent/llama/` *(stays)* | `64,865,107` B (61.86 MiB, 33 files) | `64,865,107` B (61.86 MiB, 33 files) | Unchanged |
+| **NSIS installer** (`Locode_*_x64-setup.exe`) | `51,197,709` B (**48.83 MiB**) *(v0.4.0)* | **`23,079,856` B (22.01 MiB)** *(v0.5.0)* | **`-26.82 MiB` (-54.9%)** |
 
 ### 3. Before vs. After — CLI Startup & Memory
 | Metric | v0.5.0 TS/Node | Native Rust (`target\release\locode.exe`) | Speedup / Reduction |
@@ -133,7 +134,14 @@ Two controlled single-variable sweeps (16 configs, `-c 65536`, `CUDA0`, `--lazy-
 
 ### Caveats & Sidecar Cleanup
 - **Sidecar cleanup:** Pre-cutover untracked/gitignored artifacts under `desktop/src-tauri/agent/{node.exe,agent.mjs,node_modules}` are automatically removed by `desktop/prepare-agent.mjs` (while preserving `llama/`).
-- **Still pending external validation:** Interactive GUI smoke test on a freshly built NSIS installer, and clean-machine offline Windows 10/11 VM install/upgrade/uninstall check.
+- **Still pending external validation:** Interactive manual UI walkthrough inside an installed copy on a clean offline Windows 10/11 VM (install/upgrade/uninstall).
+
+#### Native Desktop Smoke Launch (`target/release/locode-desktop.exe`, isolated temp profile)
+- **NSIS installer SHA-256:** `F55ABB249F3CAE24606EA40394C205AA37D3776803D901F682F125FB3DDFEAEC` (`23,079,856` B / `22.01 MiB`).
+- **Window created:** **`1,969 ms`** (`MainWindowTitle: "Locode"`, `Alive: True`).
+- **Host process memory:** **`36.94 MiB`** Working Set / **`11.52 MiB`** Private Bytes (contains full Rust agent core + Tauri shell).
+- **Node sidecar processes:** **`0`** (`msedgewebview2.exe` × 1 + short-lived `llama-server.exe` probe processes).
+- **Orphans after close:** **`0`**.
 
 ### 4. Post-Fix Parity Differential & Live Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS Validation
 

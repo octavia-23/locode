@@ -1,25 +1,54 @@
 # Locode
 
-Locode is a local-first AI coding agent designed for running open-weight models — from compact 1B models to larger MoE models — on modest consumer hardware (including 6 GB VRAM laptops). Available as both a **Windows desktop app** (Tauri + Rust + bundled Vulkan `llama.cpp`) and a **terminal CLI**, it pairs GPU/RAM offloading, KV cache tuning, context budgeting, and local-first privacy with multi-strategy file editing, approval gates, pre-edit rollback snapshots, automated verification, and live hardware telemetry (plus optional cloud APIs).
+Locode is a local-first AI coding agent built around a **native Rust core** (`locode-core`) shared by a **Windows desktop app** (Tauri + React + bundled Vulkan `llama.cpp`) and a **standalone terminal CLI** (`locode.exe`). It requires no Node.js runtime and is tuned for running larger quantized MoE models like **`Qwen4 35B A3B GSQ-RCO` (`IQ3_XXS`)** at `64K` context on modest consumer hardware (including 6 GB VRAM laptops), while also supporting compact 1B–9B dense models and optional cloud APIs.
 
-See **[ROADMAP.md](ROADMAP.md)** for what has shipped, what is in progress, and what is planned next.
+See **[ROADMAP.md](ROADMAP.md)** for shipped milestones and plans, and **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for full benchmark methodology and raw results.
 
-[![Release](https://img.shields.io/github/v/release/octavia-23/locode?color=ed6231&label=Desktop)](https://github.com/octavia-23/locode/releases/tag/v0.5.0)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.0+-blue.svg)](https://www.typescriptlang.org/)
-[![Rust](https://img.shields.io/badge/Tauri%20%2B%20Rust-Desktop-orange.svg)](https://tauri.app/)
-[![Tests: 417 Passing](https://img.shields.io/badge/Tests-417%20Passing-brightgreen.svg)](#testing)
+[![Release](https://img.shields.io/github/v/release/octavia-23/locode?color=ed6231&label=Release)](https://github.com/octavia-23/locode/releases/tag/v0.6.0)
+[![Rust](https://img.shields.io/badge/Core%20%2B%20CLI-Rust-orange.svg)](https://www.rust-lang.org/)
+[![Desktop UI](https://img.shields.io/badge/Desktop%20UI-React%20%2B%20TypeScript-blue.svg)](https://tauri.app/)
+[![Tests: 442 Passing](https://img.shields.io/badge/Tests-442%20Passing-brightgreen.svg)](#testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 <p align="center">
-  <img src="docs/screenshots/desktop-dark-home.png" alt="Locode Desktop in espresso dark mode with Spark X2.6 4B loaded at 64K context" width="900">
+  <img src="docs/screenshots/desktop-dark-home.png" alt="Locode Desktop in espresso dark mode" width="900">
 </p>
+
+---
+
+## Benchmarks
+
+All local runs below were measured on the same machine (**RTX 4050 Laptop 6 GB VRAM, i5-13420H, 15.65 GB RAM, Windows 11**) using **`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`** (`llama-server b13598`, CUDA 12.4, `-c 65536`, `q4_0` KV cache, `--n-cpu-moe 34`, `-t 8`, `--lazy-mode on --load-mode mmap --no-repack --fit off --cache-ram 0`).
+
+### 5-task coding benchmark (`thinking: off`)
+
+| Harness | Hidden Grader | Self-Tests | Completed `<420s` | Turns / Tool Calls | Gen Tokens | Wall Time |
+| :--- | :---: | :---: | :---: | ---: | ---: | ---: |
+| **Locode (`v0.6.0`)** | **5 / 5** | **5 / 5** | 4 / 5\* | 42 turns | 13,674 | 1,192.2 s |
+| **OpenCode `v2.2.7`** | 5 / 5 | 4 / 5 *(1 timeout)* | 4 / 5 | 44 tools | 17,685 | 1,507.4 s |
+
+*\*On `retry-queue-scheduler`, Locode passed both the hidden grader and `node --test` self-tests (`4,455` generated tokens), hitting the external `420 s` harness timer while finishing its final turn. OpenCode ran isolated (`OPENCODE_CONFIG_DIR`, MCP disabled, `--reasoning off`). Sample size is 5 tasks on one GPU — full per-task breakdowns and caveats are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).*
+
+On the same RTX 4050 (`768` generated tokens, warm mmap, `--n-cpu-moe 34 -b 512 -ub 128`), **`Qwen4 35B A3B`** with **High reasoning** enabled ran at **19.62 tok/s decode** and **41.1 tok/s prefill** (`40.4 s` wall), compared to **16.89 tok/s** and **16.9 tok/s** (`48.6 s` wall) under older `--moe-cache-fit --n-cpu-moe 41 -b 2048 -ub 2048` flags.
+
+### Footprint & startup (`v0.6.0`)
+
+| Metric | Measurement |
+| :--- | ---: |
+| **NSIS installer** | **`21.97 MiB`** *(incl. Vulkan `llama.cpp`)* |
+| **Desktop payload** *(excl. `llama/`)* | **`23.56 MiB`** |
+| **Standalone CLI binary** | **`12.51 MiB`** |
+| **CLI `--version` startup** *(cold / warm)* | **`8.48 ms` / `8.39 ms`** |
+| **CLI `--help` peak working set**\* | **`5.49 MiB`** |
+
+*\*Win32 `GetProcessMemoryInfo().PeakWorkingSetSize` post-exit; not WebView2 desktop idle RSS. Full tables, historical comparisons, and SHA-256 checksums are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).*
 
 ---
 
 ## Screenshots
 
-### Writing & verifying code with a local 4B model
-Running `Spark X2.6 4B` locally on an RTX 4050 Laptop GPU (`Vulkan`, `64K` context) inspecting and fixing `windows/src/core/protocol.cpp` (`parseNumber()` handling `nan`, `inf`, and overflow + adding `<cerrno>` / `<cmath>`), with collapsible reasoning, approval-gated `edit_file` calls, and live prefill/generation speed metrics (**1392.9 tok/s prefill · 48.1 tok/s gen**):
+### Live coding session (example with optional compact 4B model)
+Locode also works with smaller models when you want faster token speeds or lower RAM usage. Below is `Spark X2.6 4B` running locally on an RTX 4050 (`Vulkan`, `64K` context) fixing `windows/src/core/protocol.cpp` (`nan`/`inf`/overflow handling), with collapsible reasoning, approval-gated `edit_file` calls, and live speed metrics (**1392.9 tok/s prefill · 48.1 tok/s gen**):
 
 <p align="center">
   <img src="docs/screenshots/desktop-dark-coding.png" alt="Locode Desktop live coding session with Spark X2.6 4B showing reasoning, tool calls, and token speeds" width="900">
@@ -43,7 +72,7 @@ Running `Spark X2.6 4B` locally on an RTX 4050 Laptop GPU (`Vulkan`, `64K` conte
 
 ## What's Inside
 
-- **Zero-setup local desktop app (Windows x64):** Download [`Locode_0.5.0_x64-setup.exe`](https://github.com/octavia-23/locode/releases/tag/v0.5.0) — ships with Node and a pinned Vulkan `llama.cpp` (`b13598`) runtime. No Ollama required.
+- **Zero-setup local desktop app (Windows x64):** Download [`Locode_0.6.0_x64-setup.exe`](https://github.com/octavia-23/locode/releases/tag/v0.6.0) (`21.97 MiB`) — runs the entire agent core natively in Rust with a pinned Vulkan `llama.cpp` (`b13598`) runtime. No Node.js or Ollama required.
 - **8-model GGUF catalog with multi-quant picker & split-GGUF downloads:** Verified SHA-256 resumable downloads across 8 curated models (`LFM3 1.7B`, `Spark X2.6 4B`, `Qwen3.5 4B`, `Gemma 4 E4B`, `Qwen3.5 9B`, `Inkling 2 Mini`, `Muse Glimmer 1.5 30B`, `Qwen4 35B A3B`) with hardware-aware fit labels (`Fits VRAM`, `Tight VRAM`, `RAM offload`, `Very tight`), multi-part shard support, or **Open GGUF** for any local file.
 - **Vision projector support (`mmproj`):** Auto-detects matching `mmproj*.gguf` files or lets you attach one manually for multimodal prompts in chat.
 - **Adaptive thinking levels:** Queries `llama-server`'s `/props` (`chat_template_caps`) and switches per-request `enable_thinking` and `reasoning_effort` (`Off`, `Min`, `Low`, `Med`, `High`, `XHigh`, `Max`) with zero server reload. Streams live reasoning cleanly and automatically disables thinking for one recovery turn if a model exhausts its output budget inside reasoning.
@@ -70,48 +99,22 @@ Running `Spark X2.6 4B` locally on an RTX 4050 Laptop GPU (`Vulkan`, `64K` conte
 ## Architecture
 
 ```text
-                       Locode Desktop (Tauri / Rust / React)
-                        ├── Native Hardware Monitor (PDH VRAM)
-                        └── Node Agent Sidecar (managed llama.cpp)
-                                      │
-                           ┌──────────┴──────────┐
-                           │   Core Agent Loop   │   ◄── Terminal CLI (`locode`)
-                           └──────────┬──────────┘
-                                      │
-                    ┌─────────────────┴─────────────────┐
-                    │  Context Engine & Memory          │
-                    │  (repo map, slice-aware pruning,  │
-                    │   line-boundary file truncation)  │
-                    └─────────────────┬─────────────────┘
-                                      │
-                    ┌─────────────────┴─────────────────┐
-                    │  LLM Streaming & Thinking Control │
-                    │  (llama.cpp / Groq / Gemini /     │
-                    │   Claude / OpenAI / OpenRouter)   │
-                    └─────────────────┬─────────────────┘
-                                      │
-                         Tool Calls Requested?
-                          ┌───────────┴───────────┐
-                        [Yes]                    [No]
-                          │                       │
-                          ▼                       ▼
-     ┌────────────────────────────────┐  ┌──────────────────┐
-     │ Stagnation & Recovery Guard    │  │ Session Memory   │
-     │ (cycle detection, thinking     │  │ & Journal Saved  │
-     │  budget fallback on length)    │  └──────────────────┘
-     └────────────────┬───────────────┘
-                      ▼
-     ┌────────────────────────────────┐
-     │ Permission & Sandbox Pipeline  │
-     │ - Path containment check       │
-     │ - Ask first / Auto approve     │
-     │ - Pre-edit snapshot recorded   │
-     └────────────────┬───────────────┘
-                      ▼
-     ┌────────────────────────────────┐
-     │ Verification & Fast-Lint Gate  │
-     │ (tsc, npm test, pytest, cargo) │
-     └────────────────────────────────┘
+              Desktop UI (React / TypeScript)       Native CLI (`locode.exe`)
+                            │                                  │
+                            ▼                                  │
+                 Tauri Shell (Rust)                            │
+                  └── Native Hardware Monitor (PDH VRAM)       │
+                            │                                  │
+                            └──────────────┬───────────────────┘
+                                           ▼
+                               Shared Rust Core (`locode-core`)
+                   (AgentLoop, Context Engine, RepoMap, Tools, MCP,
+                    Permissions, Journal, GGUF/Autotune, llama.cpp)
+                                           │
+                    ┌──────────────────────┴──────────────────────┐
+                    │                                             │
+            Local Inference                               Optional Cloud
+    (llama.cpp Vulkan/CUDA/Strata, Ollama)     (Gemini / Anthropic / OpenAI / Groq / OR)
 ```
 
 ---
@@ -124,26 +127,35 @@ Locode runs local-first with the bundled **llama.cpp** runtime (`.gguf` models w
 
 ## Getting Started
 
-### Desktop App (Windows x64)
+### Desktop App & CLI (Windows x64)
 
-Download the pre-built installer from [GitHub Releases (`v0.5.0`)](https://github.com/octavia-23/locode/releases/tag/v0.5.0):
+Download pre-built binaries from [GitHub Releases (`v0.6.0`)](https://github.com/octavia-23/locode/releases/tag/v0.6.0):
 
-- **Installer:** `Locode_0.5.0_x64-setup.exe` (`SHA256SUMS.txt` attached to each GitHub Release)
+- **Desktop installer:** `Locode_0.6.0_x64-setup.exe` (`21.97 MiB`)
+- **Standalone CLI:** `locode.exe` (`12.51 MiB`)
+- **Checksums:** `SHA256SUMS.txt` attached to every release
 
 See [desktop/README.md](desktop/README.md) for building the desktop app from source.
 
-### CLI from Source
+### Building from Source
 
 #### Prerequisites
-- [Node.js](https://nodejs.org/) v20 or higher (v22.12+ recommended for desktop builds)
-- An API key for cloud providers, or a local `.gguf` / `llama-server` / Ollama runtime
+- Stable [Rust](https://rustup.rs/) toolchain (`cargo`, `rustc`)
+- [Node.js](https://nodejs.org/) v22+ (build-time only for the React desktop frontend; not required at runtime)
+- A local `.gguf` / `llama-server` / Ollama runtime, or an API key for cloud providers
 
 #### Install & Build
 ```bash
 git clone https://github.com/octavia-23/locode.git
 cd locode
-npm install
-npm run build
+
+# Standalone native CLI
+cargo build --release -p locode-cli --locked
+# -> target/release/locode.exe
+
+# Desktop frontend + Tauri app
+npm --prefix desktop ci
+npm --prefix desktop run build
 ```
 
 #### Configuration
@@ -173,12 +185,10 @@ Environment loading order: workspace `.env` → `~/.locode/.env` → system envi
 
 ```bash
 # Interactive mode
-npm start
-# or:
-node dist/cli.js
+./target/release/locode
 
 # Autonomous / non-interactive mode
-node dist/cli.js --auto "Fix failing tests in tests/auth.test.ts"
+./target/release/locode --auto "Fix failing tests in tests/auth.test.ts"
 ```
 
 ### Command Line Options
@@ -262,30 +272,25 @@ See **[docs/PRIVACY.md](docs/PRIVACY.md)** for the complete privacy and security
 ## Testing
 
 ```bash
-# Run full unit and integration test suite (417 passed, 3 skipped live-web tests)
-npm test
-
-# Run full CI-matching verification (typecheck, build, test, sidecar, desktop, Rust)
+# Full CI-matching verification (fmt, check, clippy -D warnings, tests, desktop build)
 npm run verify
 
-# Typecheck core package
-npm run typecheck
+# Rust workspace tests individually (442 passed, 0 failed)
+cargo fmt --all -- --check
+cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
 
-# Build CLI distribution bundle
-npm run build
-
-# Offline local-edit eval smoke check (4/4 passing)
-npx tsx scripts/local-edit-eval.ts --offline
+# Build release CLI
+cargo build --release -p locode-cli --locked
 ```
 
-For desktop development and bundling:
+For desktop packaging:
 
 ```powershell
 Set-Location desktop
 npm run build                      # tsc --noEmit && vite build
-npm run tauri -- build --no-bundle # builds locode-desktop.exe
-Set-Location src-tauri
-cargo test --locked                # 7/7 Rust tests (Job Object, stderr reader, PDH bounds)
+npx tauri build --bundles nsis     # stages Vulkan llama.cpp b13598 & builds NSIS installer
 ```
 
 ---

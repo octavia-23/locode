@@ -13,7 +13,7 @@ See **[ROADMAP.md](ROADMAP.md)** for shipped milestones and plans, and **[docs/B
 <p align="center">
   <img src="docs/screenshots/demo-qwen4-bugfix.gif" alt="Locode running Qwen4 35B A3B GSQ-RCO locally on an RTX 4050 6 GB laptop, diagnosing and fixing failing tests in src/rate-limiter.js (122.2 tok/s prefill, 15.6 tok/s gen)" width="900">
   <br>
-  <sub><code>Qwen4 35B A3B GSQ-RCO</code> (<code>IQ3_XXS</code>, 64K context, High reasoning) running locally on an RTX 4050 6 GB laptop — runs <code>npm test</code>, finds both bugs in <code>src/rate-limiter.js</code>, edits the file, and re-runs tests to green (<code>122.2 tok/s prefill · 15.6 tok/s gen</code>, sped up ~12×).</sub>
+  <sub><code>Qwen4 35B A3B GSQ-RCO</code> (<code>IQ3_XXS</code>, 64K context, High reasoning) running locally on an RTX 4050 6 GB laptop — runs <code>npm test</code>, finds both bugs in <code>src/rate-limiter.js</code>, edits the file, and re-runs tests to green (<code>122.2 tok/s prefill · 15.6 tok/s gen</code>, sped up ~7.7×).</sub>
 </p>
 
 ---

@@ -1472,11 +1472,14 @@ impl TurnExecutor {
                                 p.consecutive_cycle_detections = 0;
                                 p.recent_tool_signatures.clear();
                             }
-                            if let Some(sd) = opts.stagnation_detector.as_deref_mut() {
-                                sd.reset_recovery_attempts();
-                            }
-                            if let Some(rc) = opts.recovery_controller.as_deref_mut() {
-                                rc.reset_repetition_on_real_change();
+                            match (
+                                opts.recovery_controller.as_deref_mut(),
+                                opts.stagnation_detector.as_deref_mut(),
+                            ) {
+                                (Some(rc), Some(sd)) => rc.reset_repetition_on_real_change_with(sd),
+                                (Some(rc), None) => rc.reset_repetition_on_real_change(),
+                                (None, Some(sd)) => sd.reset_recovery_attempts(),
+                                (None, None) => {}
                             }
                             if (is_cloud || max_target_edit_count <= 4)
                                 && safety_ceiling < absolute_max_steps

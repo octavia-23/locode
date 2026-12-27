@@ -26,14 +26,23 @@ const PASSIVE_TOOLS: &[&str] = &[
     "search_code",
     "batch_read_files",
     "list_dir",
+    "dir_list",
+    "dir_tree",
+    "file_info",
     "find_by_name",
     "grep_search",
     "file_search",
+    "semantic_search",
+    "fetch_web",
+    "web_fetch",
+    "search_web",
+    "web_search",
 ];
 
 const IGNORED_DIRS: &[&str] = &[
     ".git",
     ".locode",
+    ".locode_sessions",
     "node_modules",
     ".venv",
     "venv",
@@ -66,8 +75,8 @@ static COLON_LINE_COL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r":\d+:\d+").expect("static regex"));
 static PAREN_LINE_COL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\(\d+:\d+\)").expect("static regex"));
-static WHITESPACE_RUN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\s+").expect("static regex"));
+static HORIZONTAL_WS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[ \t]+").expect("static regex"));
 
 /// Test/verification outcome attached to a [`SignalHistoryRecord`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +165,7 @@ pub enum StagnationReason {
     UnchangedTestFailure,
     InspectionWithoutAction,
     RepeatedUnsuccessfulEdits,
+    CommandSnowball,
 }
 
 /// Diagnostic report emitted by [`StagnationDetector::diagnose`].
@@ -419,10 +429,16 @@ impl StagnationDetector {
             return eq_diag;
         }
 
-        // 3. Periodic cycles (period 1-4) without workspace change
+        // 2b. Periodic cycles (period 1-4) without workspace change (more specific than snowball)
         let cycle_diag = self.check_periodic_cycles();
         if cycle_diag.stagnated {
             return cycle_diag;
+        }
+
+        // 3. Growing / snowballing shell command repeats (e.g. appending one more filter/flag per turn)
+        let snowball_diag = self.check_command_snowball();
+        if snowball_diag.stagnated {
+            return snowball_diag;
         }
 
         // 4. Repeated inspections without workspace modification
@@ -456,17 +472,12 @@ impl StagnationDetector {
                     .test_outcome
                     .as_ref()
                     .and_then(|o| o.command.as_deref())
-                    .or_else(|| {
-                        latest
-                            .normalized_args
-                            .get("command")
-                            .and_then(Value::as_str)
-                    })
+                    .or_else(|| command_arg(&latest.normalized_args))
                     .unwrap_or("");
                 for tc in tool_calls {
                     if tc.name == "run_command" {
                         let norm = Self::normalize_arguments(&tc.arguments);
-                        let cmd = norm.get("command").and_then(Value::as_str).unwrap_or("");
+                        let cmd = command_arg(&norm).unwrap_or("");
                         if cmd == failing_command {
                             return true;
                         }
@@ -490,10 +501,7 @@ impl StagnationDetector {
                 false
             }
             Some(StagnationReason::InspectionWithoutAction) => {
-                if !tool_calls
-                    .iter()
-                    .all(|tc| PASSIVE_TOOLS.contains(&tc.name.as_str()))
-                {
+                if !tool_calls.iter().all(is_passive_tool_call) {
                     return false;
                 }
 
@@ -512,8 +520,48 @@ impl StagnationDetector {
                     {
                         return true;
                     }
+                    if tc.name == "run_command" {
+                        let cmd = command_arg(&norm).unwrap_or("");
+                        if is_read_only_shell_command(cmd) && !cmd.is_empty() {
+                            if let Some(prev) = self
+                                .history
+                                .iter()
+                                .rev()
+                                .find(|h| h.normalized_tool == "run_command")
+                            {
+                                let prev_cmd = command_arg(&prev.normalized_args).unwrap_or("");
+                                if command_similarity_ratio(prev_cmd, cmd) >= 0.5 {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
                 }
                 false
+            }
+            Some(StagnationReason::CommandSnowball) => {
+                if tool_calls.is_empty()
+                    || tool_calls.iter().any(|tc| is_mutating_edit_tool(&tc.name))
+                {
+                    return false;
+                }
+                let Some(prev_cmd) = self
+                    .history
+                    .iter()
+                    .rev()
+                    .find(|h| h.normalized_tool == "run_command")
+                    .and_then(|h| command_arg(&h.normalized_args))
+                else {
+                    return false;
+                };
+                tool_calls.iter().all(|tc| {
+                    if tc.name != "run_command" {
+                        return false;
+                    }
+                    let norm = Self::normalize_arguments(&tc.arguments);
+                    let cmd = command_arg(&norm).unwrap_or("");
+                    command_similarity_ratio(prev_cmd, cmd) >= 0.5
+                })
             }
             Some(StagnationReason::PeriodicCycle) => {
                 let recent_sigs: HashSet<String> = self
@@ -773,9 +821,7 @@ impl StagnationDetector {
         }
 
         let recent = &self.history[len - threshold..];
-        let all_passive = recent
-            .iter()
-            .all(|r| PASSIVE_TOOLS.contains(&r.normalized_tool.as_str()));
+        let all_passive = recent.iter().all(is_passive_record);
         let unique_ws: HashSet<&str> = recent
             .iter()
             .map(|r| r.workspace_fingerprint.as_str())
@@ -786,7 +832,7 @@ impl StagnationDetector {
         let is_high_volume = len >= high_volume_window
             && self.history[len - high_volume_window..]
                 .iter()
-                .all(|r| PASSIVE_TOOLS.contains(&r.normalized_tool.as_str()))
+                .all(is_passive_record)
             && self.history[len - high_volume_window..]
                 .iter()
                 .map(|r| r.workspace_fingerprint.as_str())
@@ -840,6 +886,136 @@ impl StagnationDetector {
                     suggested_action: "Stop repeating inspections. If the user asked a question or review, report your concrete findings now; if an edit is required, apply it with 'edit_file' or 'write_file'.".to_string(),
                 };
             }
+        }
+
+        StagnationDiagnosis::clear()
+    }
+
+    fn check_command_snowball(&self) -> StagnationDiagnosis {
+        if self.thresholds.max_equivalent_tool_calls == 0 {
+            return StagnationDiagnosis::clear();
+        }
+        let threshold = self.thresholds.max_equivalent_tool_calls.max(3);
+        let Some(latest) = self.history.last() else {
+            return StagnationDiagnosis::clear();
+        };
+        if latest.normalized_tool != "run_command" {
+            return StagnationDiagnosis::clear();
+        }
+        let latest_ws = latest.workspace_fingerprint.as_str();
+
+        // Collect contiguous trailing run_command records in the same workspace,
+        // keeping one representative record (the latest) per distinct turn so
+        // parallel run_command calls within a single turn cannot trip snowballing.
+        let mut per_turn_rev: Vec<&SignalHistoryRecord> = Vec::new();
+        for rec in self.history.iter().rev() {
+            if rec.normalized_tool != "run_command" || rec.workspace_fingerprint != latest_ws {
+                break;
+            }
+            if per_turn_rev
+                .last()
+                .is_some_and(|prev| prev.turn == rec.turn)
+            {
+                continue;
+            }
+            per_turn_rev.push(rec);
+            if per_turn_rev.len() >= threshold {
+                break;
+            }
+        }
+        if per_turn_rev.len() < threshold {
+            return StagnationDiagnosis::clear();
+        }
+        per_turn_rev.reverse();
+        let recent = per_turn_rev;
+
+        // Skip when error outcomes are actively changing or transitioning to pass.
+        let error_sigs: Vec<&str> = recent
+            .iter()
+            .filter_map(|r| {
+                r.test_outcome
+                    .as_ref()
+                    .filter(|o| !o.passed && !o.error_signature.is_empty())
+                    .map(|o| o.error_signature.as_str())
+            })
+            .collect();
+        if error_sigs.iter().collect::<HashSet<_>>().len() >= 2 {
+            return StagnationDiagnosis::clear();
+        }
+        let any_passed = recent
+            .iter()
+            .any(|r| r.test_outcome.as_ref().is_some_and(|o| o.passed));
+        let any_failed = recent
+            .iter()
+            .any(|r| r.is_error || r.test_outcome.as_ref().is_some_and(|o| !o.passed));
+        if any_passed && any_failed {
+            return StagnationDiagnosis::clear();
+        }
+        let all_errored = recent.iter().all(|r| r.is_error);
+        if all_errored && error_sigs.is_empty() {
+            let unique_results: HashSet<&str> = recent
+                .iter()
+                .map(|r| r.result_fingerprint.as_str())
+                .collect();
+            let latest_fp = latest.result_fingerprint.as_str();
+            let latest_is_new_error = !recent[..recent.len() - 1]
+                .iter()
+                .any(|r| r.result_fingerprint == latest_fp);
+            if unique_results.len() == recent.len() || latest_is_new_error {
+                return StagnationDiagnosis::clear();
+            }
+        }
+
+        let cmds: Vec<&str> = recent
+            .iter()
+            .map(|r| command_arg(&r.normalized_args).unwrap_or(""))
+            .collect();
+        let body_cmds: Vec<String> = cmds
+            .iter()
+            .map(|c| non_boilerplate_clauses(c).join("; "))
+            .collect();
+        let char_lens: Vec<usize> = body_cmds.iter().map(|c| c.chars().count()).collect();
+        if char_lens.iter().any(|&n| n < 40) {
+            return StagnationDiagnosis::clear();
+        }
+        let adjacent_sims: Vec<f64> = cmds
+            .windows(2)
+            .map(|w| command_similarity_ratio(w[0], w[1]))
+            .collect();
+        let all_similar = adjacent_sims.iter().all(|&s| s >= 0.5);
+        let has_growth =
+            char_lens.windows(2).all(|w| w[1] >= w[0]) && char_lens.last() > char_lens.first();
+        let high_similarity = adjacent_sims.iter().all(|&s| s >= 0.75);
+        let all_read_only = cmds.iter().all(|c| is_read_only_shell_command(c));
+
+        if all_similar && (has_growth || (all_read_only && high_similarity)) {
+            let evidence = recent
+                .iter()
+                .zip(body_cmds.iter().zip(char_lens.iter()))
+                .map(|(r, (c, clen))| {
+                    format!(
+                        "Turn {}: run_command ({} chars): {}",
+                        r.turn,
+                        clen,
+                        truncate_chars(c, 90)
+                    )
+                })
+                .collect();
+            let progression = char_lens
+                .iter()
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(" → ");
+            return StagnationDiagnosis {
+                stagnated: true,
+                reason: Some(StagnationReason::CommandSnowball),
+                summary: format!(
+                    "Detected {} consecutive similar/growing shell commands without workspace changes ({progression} chars).",
+                    recent.len()
+                ),
+                evidence,
+                suggested_action: "Stop re-running variations of the same shell command. Use the output you already received and move straight to implementing the requested change, or state clearly what is missing.".to_string(),
+            };
         }
 
         StagnationDiagnosis::clear()
@@ -948,6 +1124,372 @@ fn normalize_rel_path(raw: &str) -> String {
     s.strip_prefix("./").unwrap_or(&s).to_string()
 }
 
+fn command_arg(args: &Map<String, Value>) -> Option<&str> {
+    args.get("command")
+        .or_else(|| args.get("cmd"))
+        .and_then(Value::as_str)
+}
+
+fn is_mutating_edit_tool(name: &str) -> bool {
+    matches!(name, "edit_file" | "write_file" | "multi_edit_file")
+}
+
+/// Normalizes a web URL to a host-aware research scope (stripping query/fragment)
+/// so endless crawling across pages of the same crate/repo/article is recognized
+/// as repeating the same research scope without collapsing unrelated repos/pages.
+fn normalize_url_scope(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (scheme, rest_full) = trimmed.split_once("://")?;
+    let rest = rest_full.split(['?', '#']).next().unwrap_or(rest_full);
+    let mut parts = rest.split('/').filter(|s| !s.is_empty());
+    let host = parts.next()?.to_ascii_lowercase();
+    let segs: Vec<String> = parts.map(|s| s.to_ascii_lowercase()).collect();
+    let depth = match host.as_str() {
+        "github.com"
+        | "gitlab.com"
+        | "bitbucket.org"
+        | "crates.io"
+        | "stackoverflow.com"
+        | "learn.microsoft.com"
+        | "developer.mozilla.org"
+        | "doc.rust-lang.org" => 2,
+        h if h.ends_with(".wikipedia.org") || h.ends_with(".stackexchange.com") => 2,
+        _ => 1,
+    };
+    let take = segs.len().min(depth);
+    if take == 0 {
+        Some(format!("{}://{host}", scheme.to_ascii_lowercase()))
+    } else {
+        Some(format!(
+            "{}://{}/{}",
+            scheme.to_ascii_lowercase(),
+            host,
+            segs[..take].join("/")
+        ))
+    }
+}
+
+fn is_passive_record(rec: &SignalHistoryRecord) -> bool {
+    if PASSIVE_TOOLS.contains(&rec.normalized_tool.as_str()) {
+        return true;
+    }
+    if rec.normalized_tool == "run_command" {
+        if let Some(cmd) = command_arg(&rec.normalized_args) {
+            return is_read_only_shell_command(cmd);
+        }
+    }
+    false
+}
+
+fn is_passive_tool_call(tc: &ToolCallInput) -> bool {
+    if PASSIVE_TOOLS.contains(&tc.name.as_str()) {
+        return true;
+    }
+    if tc.name == "run_command" {
+        let norm = StagnationDetector::normalize_arguments(&tc.arguments);
+        if let Some(cmd) = command_arg(&norm) {
+            return is_read_only_shell_command(cmd);
+        }
+    }
+    false
+}
+
+/// Splits a shell command into unquoted clauses separated by `;`, `\n`, `\r`,
+/// `&&`, `||`, `&`, or `|`, replacing quoted literal contents with `""` so
+/// operators/keywords inside quoted search patterns do not cause false positives.
+/// Returns `None` if quoting is unclosed or contains dynamic subexpressions.
+fn split_shell_clauses_neutralizing_quotes(
+    command: &str,
+    backslash_escapes_in_double: bool,
+) -> Option<Vec<String>> {
+    if command.contains("$(") || command.contains('`') {
+        return None;
+    }
+    let mut clauses = Vec::new();
+    let mut current = String::new();
+    let mut chars = command.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    let _ = chars.next();
+                } else {
+                    in_single = false;
+                }
+            }
+            continue;
+        }
+        if in_double {
+            if backslash_escapes_in_double && ch == '\\' {
+                let _ = chars.next();
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                current.push_str("\"\"");
+            }
+            '"' => {
+                in_double = true;
+                current.push_str("\"\"");
+            }
+            ';' | '\n' | '\r' => {
+                let t = current.trim();
+                if !t.is_empty() {
+                    clauses.push(t.to_string());
+                }
+                current.clear();
+            }
+            '|' => {
+                if chars.peek() == Some(&'|') {
+                    let _ = chars.next();
+                }
+                let t = current.trim();
+                if !t.is_empty() {
+                    clauses.push(t.to_string());
+                }
+                current.clear();
+            }
+            '&' => {
+                if chars.peek() == Some(&'&') {
+                    let _ = chars.next();
+                }
+                let t = current.trim();
+                if !t.is_empty() {
+                    clauses.push(t.to_string());
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+
+    if in_single || in_double {
+        return None;
+    }
+    let t = current.trim();
+    if !t.is_empty() {
+        clauses.push(t.to_string());
+    }
+    if clauses.is_empty() {
+        None
+    } else {
+        Some(clauses)
+    }
+}
+
+fn is_read_only_shell_command(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Evaluate under both Bash (`\"` escapes) and PowerShell (`\` is literal)
+    // double-quote rules and require BOTH parses to succeed and be read-only,
+    // eliminating cross-shell quote-injection bypasses.
+    [true, false].into_iter().all(|bs_escape| {
+        let Some(clauses) = split_shell_clauses_neutralizing_quotes(trimmed, bs_escape) else {
+            return false;
+        };
+        clauses
+            .iter()
+            .all(|clause| is_read_only_shell_clause(clause))
+    })
+}
+
+fn is_read_only_shell_clause(clause: &str) -> bool {
+    // Reject unquoted redirection, scriptblocks, and subexpressions.
+    if clause.contains('>') || clause.contains('{') || clause.contains('(') {
+        return false;
+    }
+    let tokens: Vec<String> = clause
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    let Some(first) = tokens.first().map(String::as_str) else {
+        return false;
+    };
+    match first {
+        "get-childitem" | "gci" | "dir" | "ls" | "get-content" | "gc" | "cat" | "type"
+        | "select-string" | "sls" | "get-command" | "get-location" | "pwd" | "where"
+        | "where.exe" | "which" | "grep" | "findstr" | "select-object" | "select"
+        | "where-object" | "sort-object" | "measure-object" | "measure" | "format-table"
+        | "format-list" | "ft" | "fl" | "head" | "tail" | "wc" | "cut" | "uniq" | "tr" => true,
+        "sort" => !tokens.iter().skip(1).any(|t| {
+            t == "-o"
+                || t == "--output"
+                || t.starts_with("--output=")
+                || t == "--compress-program"
+                || t.starts_with("--compress-program=")
+                || (t.starts_with("-o")
+                    && !matches!(t.as_str(), "-ov" | "-ob" | "-outvariable" | "-outbuffer"))
+        }),
+        "rg" => !tokens.iter().skip(1).any(|t| {
+            t == "--pre"
+                || t.starts_with("--pre=")
+                || t == "--pre-glob"
+                || t.starts_with("--pre-glob=")
+        }),
+        "find" => !tokens.iter().skip(1).any(|t| {
+            matches!(
+                t.as_str(),
+                "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-delete"
+                    | "-fprint"
+                    | "-fprint0"
+                    | "-fprintf"
+                    | "-fls"
+            )
+        }),
+        "git" => {
+            matches!(
+                tokens.get(1).map(String::as_str),
+                Some("status" | "diff" | "log" | "show")
+            ) && !tokens
+                .iter()
+                .skip(2)
+                .any(|t| t == "--output" || t.starts_with("--output=") || t == "--ext-diff")
+        }
+        "rustc" | "cargo" | "node" | "python" | "python3" => {
+            tokens.len() == 2 && matches!(tokens[1].as_str(), "--version" | "-v")
+        }
+        "rustup" => match tokens.get(1).map(String::as_str) {
+            Some("show") => true,
+            Some("target") => tokens.get(2).map(String::as_str) == Some("list"),
+            _ => false,
+        },
+        // Fail closed on everything else (including rm, rd, del, ri, erase, sc, ac,
+        // tee, tee-object, %, foreach-object, invoke-expression, iex, cmake, ninja, etc.).
+        _ => false,
+    }
+}
+
+fn is_boilerplate_shell_clause(clause: &str) -> bool {
+    let lower = clause.trim().to_ascii_lowercase();
+    lower == "cd"
+        || lower.starts_with("cd ")
+        || lower == "set-location"
+        || lower.starts_with("set-location ")
+        || lower.starts_with("sl ")
+        || lower.starts_with("pushd ")
+        || lower.starts_with("push-location ")
+        || lower.starts_with("$env:")
+        || lower.starts_with("export ")
+        || lower.starts_with("set ")
+        || lower.starts_with("chcp ")
+        || lower.starts_with("[console]::")
+}
+
+fn split_clauses_preserving_quotes(cmd: &str) -> Vec<&str> {
+    let mut clauses = Vec::new();
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let bytes = cmd.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b';' | b'\n' | b'\r' => {
+                let seg = cmd[start..i].trim();
+                if !seg.is_empty() {
+                    clauses.push(seg);
+                }
+                start = i + 1;
+            }
+            b'&' if bytes.get(i + 1) == Some(&b'&') => {
+                let seg = cmd[start..i].trim();
+                if !seg.is_empty() {
+                    clauses.push(seg);
+                }
+                i += 2;
+                start = i;
+                continue;
+            }
+            b'|' if bytes.get(i + 1) == Some(&b'|') => {
+                let seg = cmd[start..i].trim();
+                if !seg.is_empty() {
+                    clauses.push(seg);
+                }
+                i += 2;
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = cmd[start..].trim();
+    if !tail.is_empty() {
+        clauses.push(tail);
+    }
+    clauses
+}
+
+fn non_boilerplate_clauses(cmd: &str) -> Vec<&str> {
+    split_clauses_preserving_quotes(cmd)
+        .into_iter()
+        .filter(|s| !is_boilerplate_shell_clause(s))
+        .collect()
+}
+
+fn command_similarity_ratio(a: &str, b: &str) -> f64 {
+    let list_a = non_boilerplate_clauses(a);
+    let list_b = non_boilerplate_clauses(b);
+    if list_a.is_empty() || list_b.is_empty() {
+        return 0.0;
+    }
+    let joined_a = list_a.join("; ");
+    let joined_b = list_b.join("; ");
+    let min_len = joined_a.chars().count().min(joined_b.chars().count()) as f64;
+    let prefix_len = joined_a
+        .chars()
+        .zip(joined_b.chars())
+        .take_while(|(ca, cb)| ca == cb)
+        .count() as f64;
+    let prefix_ratio = if prefix_len >= 32.0 && min_len > 0.0 {
+        prefix_len / min_len
+    } else {
+        0.0
+    };
+
+    let clauses_a: HashSet<&str> = list_a.into_iter().collect();
+    let clauses_b: HashSet<&str> = list_b.into_iter().collect();
+    let overlap = clauses_a.intersection(&clauses_b).count() as f64;
+    let union = clauses_a.union(&clauses_b).count() as f64;
+    let jaccard_ratio = if union > 0.0 { overlap / union } else { 0.0 };
+
+    prefix_ratio.max(jaccard_ratio)
+}
+
 fn normalize_map(map: &Map<String, Value>) -> Map<String, Value> {
     let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
     keys.sort_unstable();
@@ -965,7 +1507,14 @@ fn normalize_map(map: &Map<String, Value>) -> Map<String, Value> {
                 if matches!(key, "path" | "file" | "cwd") {
                     s = normalize_rel_path(&s);
                 } else if matches!(key, "command" | "cmd") {
-                    s = WHITESPACE_RUN_RE.replace_all(&s, " ").into_owned();
+                    s = s
+                        .replace("\r\n", "\n")
+                        .replace('\r', "\n")
+                        .split('\n')
+                        .map(|line| HORIZONTAL_WS_RE.replace_all(line.trim(), " ").into_owned())
+                        .filter(|line| !line.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
                 }
                 Value::String(s)
             }
@@ -1010,6 +1559,11 @@ fn collect_inspection_targets(args: &Map<String, Value>, out: &mut HashSet<Strin
             }
         }
     }
+    if let Some(url) = args.get("url").and_then(Value::as_str) {
+        if let Some(scope) = normalize_url_scope(url) {
+            out.insert(scope);
+        }
+    }
     for key in ["paths", "files"] {
         if let Some(arr) = args.get(key).and_then(Value::as_array) {
             for item in arr {
@@ -1045,6 +1599,12 @@ fn extract_primary_targets(args: &Map<String, Value>, out: &mut Vec<String>) {
     if let Some(s) = args.get("query").and_then(Value::as_str) {
         if !s.is_empty() {
             out.push(s.to_string());
+            return;
+        }
+    }
+    if let Some(url) = args.get("url").and_then(Value::as_str) {
+        if let Some(scope) = normalize_url_scope(url) {
+            out.push(scope);
             return;
         }
     }
@@ -1096,6 +1656,14 @@ fn compute_git_workspace_fingerprint(cwd: &Path) -> Option<String> {
     let mut untracked_paths: Vec<String> = String::from_utf8_lossy(&untracked_out.stdout)
         .split('\0')
         .filter(|s| !s.is_empty())
+        .filter(|rel| {
+            let norm_rel = rel.replace('\\', "/");
+            !(norm_rel == ".locode"
+                || norm_rel.starts_with(".locode/")
+                || norm_rel == ".locode_sessions"
+                || norm_rel.starts_with(".locode_sessions/")
+                || norm_rel.starts_with(".git/"))
+        })
         .map(str::to_string)
         .collect();
     untracked_paths.sort();
@@ -1110,13 +1678,6 @@ fn compute_git_workspace_fingerprint(cwd: &Path) -> Option<String> {
     manifest.extend_from_slice(sha256_hex(&diff_out.stdout).as_bytes());
 
     for rel in untracked_paths {
-        let norm_rel = rel.replace('\\', "/");
-        if norm_rel == ".locode"
-            || norm_rel.starts_with(".locode/")
-            || norm_rel.starts_with(".git/")
-        {
-            continue;
-        }
         let full = cwd.join(&rel);
         let Ok(canon_file) = fs::canonicalize(&full) else {
             continue;
@@ -1558,5 +2119,512 @@ mod tests {
         assert!(directive.contains("ATTEMPT 1/2"));
         assert!(directive.contains("Fix src/broken.rs"));
         assert!(directive.contains("edit_file"));
+    }
+
+    #[test]
+    fn command_snowball_catches_growing_windows_kits_header_loop() {
+        let mut det = StagnationDetector::new(StagnationThresholds::default());
+        let base = r#"Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\um" -Filter"#;
+        let cmds = [
+            format!(r#"{base} "mf.h" | Select-Object Name; {base} "mfapi.h" | Select-Object Name"#),
+            format!(
+                r#"{base} "mf.h" | Select-Object Name; {base} "mfapi.h" | Select-Object Name; {base} "mfobjects.h" | Select-Object Name"#
+            ),
+            format!(
+                r#"{base} "mf.h" | Select-Object Name; {base} "mfapi.h" | Select-Object Name; {base} "mfobjects.h" | Select-Object Name; {base} "mfreadwrite.h" | Select-Object Name"#
+            ),
+        ];
+        for (idx, cmd) in cmds.iter().enumerate() {
+            det.record_step(SignalHistoryRecord {
+                turn: (idx + 1) as u64,
+                tool_call_id: format!("cmd-{idx}"),
+                normalized_tool: "run_command".to_string(),
+                normalized_args: args_map(json!({ "command": cmd })),
+                result_fingerprint: format!("out-{idx}"),
+                workspace_fingerprint: "clean".to_string(),
+                is_error: false,
+                test_outcome: None,
+                telemetry: None,
+            });
+        }
+        let diag = det.diagnose();
+        assert!(
+            diag.stagnated,
+            "Expected CommandSnowball on growing mf*.h loop"
+        );
+        assert_eq!(diag.reason, Some(StagnationReason::CommandSnowball));
+
+        let next_variant = format!(r#"{}; {base} "mfidl.h" | Select-Object Name"#, cmds[2]);
+        assert!(det.is_continuing_stagnation(&[ToolCallInput {
+            name: "run_command".to_string(),
+            arguments: json!({ "command": next_variant }),
+        }]));
+        // Moving to an actual file edit breaks out of stagnation cleanly.
+        assert!(!det.is_continuing_stagnation(&[ToolCallInput {
+            name: "write_file".to_string(),
+            arguments: json!({ "path": "Cargo.toml", "content": "[package]" }),
+        }]));
+    }
+
+    #[test]
+    fn read_only_shell_classification_distinguishes_probes_from_mutations() {
+        assert!(is_read_only_shell_command(
+            r#"Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" | Select-Object Name"#
+        ));
+        assert!(is_read_only_shell_command(
+            "rustc --version; cargo --version"
+        ));
+        assert!(!is_read_only_shell_command("cargo build --release"));
+        assert!(!is_read_only_shell_command(r#"Set-Content foo.txt "hi""#));
+        assert!(!is_read_only_shell_command("Get-ChildItem . > listing.txt"));
+    }
+
+    #[test]
+    fn fetch_web_docs_crawl_triggers_inspection_without_action() {
+        let mut det = StagnationDetector::new(StagnationThresholds::default());
+        let urls = [
+            "https://docs.rs/gpui/0.3.0/gpui/",
+            "https://docs.rs/gpui/0.3.0/gpui/struct.Application.html",
+            "https://docs.rs/gpui/0.3.0/gpui/struct.Window.html",
+            "https://docs.rs/gpui/0.3.0/gpui/struct.App.html",
+            "https://docs.rs/gpui/0.3.0/gpui/struct.WindowOptions.html",
+            "https://docs.rs/gpui/0.3.0/gpui/struct.WindowBounds.html",
+            "https://docs.rs/gpui/0.3.0/gpui/trait.Render.html",
+            "https://docs.rs/gpui/0.3.0/gpui/struct.Div.html",
+        ];
+        for (idx, url) in urls.iter().enumerate() {
+            det.record_step(SignalHistoryRecord {
+                turn: (idx + 1) as u64,
+                tool_call_id: format!("web-{idx}"),
+                normalized_tool: "fetch_web".to_string(),
+                normalized_args: args_map(json!({ "url": url })),
+                result_fingerprint: format!("html-{idx}"),
+                workspace_fingerprint: "clean".to_string(),
+                is_error: false,
+                test_outcome: None,
+                telemetry: None,
+            });
+        }
+        let diag = det.diagnose();
+        assert!(
+            diag.stagnated,
+            "Expected InspectionWithoutAction on docs.rs crawl"
+        );
+        assert_eq!(diag.reason, Some(StagnationReason::InspectionWithoutAction));
+
+        assert!(det.is_continuing_stagnation(&[ToolCallInput {
+            name: "fetch_web".to_string(),
+            arguments: json!({ "url": "https://docs.rs/gpui/0.3.0/gpui/struct.Entity.html" }),
+        }]));
+        assert!(!det.is_continuing_stagnation(&[ToolCallInput {
+            name: "write_file".to_string(),
+            arguments: json!({ "path": "Cargo.toml", "content": "[package]" }),
+        }]));
+    }
+
+    #[test]
+    fn command_snowball_requires_distinct_turns_and_respects_thresholds() {
+        let base = r#"Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\um" -Filter"#;
+        let cmds = [
+            format!(r#"{base} "a.h" | Select-Object Name; {base} "b.h" | Select-Object Name"#),
+            format!(
+                r#"{base} "a.h" | Select-Object Name; {base} "b.h" | Select-Object Name; {base} "c.h" | Select-Object Name"#
+            ),
+            format!(
+                r#"{base} "a.h" | Select-Object Name; {base} "b.h" | Select-Object Name; {base} "c.h" | Select-Object Name; {base} "d.h" | Select-Object Name"#
+            ),
+            format!(
+                r#"{base} "a.h" | Select-Object Name; {base} "b.h" | Select-Object Name; {base} "c.h" | Select-Object Name; {base} "d.h" | Select-Object Name; {base} "e.h" | Select-Object Name"#
+            ),
+        ];
+
+        // 3 parallel run_command calls in a SINGLE turn must NOT trigger CommandSnowball.
+        let mut parallel = StagnationDetector::new(StagnationThresholds::default());
+        for (idx, cmd) in cmds[..3].iter().enumerate() {
+            parallel.record_step(SignalHistoryRecord {
+                turn: 1,
+                tool_call_id: format!("par-{idx}"),
+                normalized_tool: "run_command".to_string(),
+                normalized_args: args_map(json!({ "command": cmd })),
+                result_fingerprint: format!("out-{idx}"),
+                workspace_fingerprint: "clean".to_string(),
+                is_error: false,
+                test_outcome: None,
+                telemetry: None,
+            });
+        }
+        assert!(!parallel.diagnose().stagnated);
+
+        // Cloud thresholds (max_equivalent_tool_calls = 4) require 4 distinct turns.
+        let mut cloud = StagnationDetector::new(CLOUD_STAGNATION_THRESHOLDS);
+        for (idx, cmd) in cmds[..3].iter().enumerate() {
+            cloud.record_step(SignalHistoryRecord {
+                turn: (idx + 1) as u64,
+                tool_call_id: format!("cld-{idx}"),
+                normalized_tool: "run_command".to_string(),
+                normalized_args: args_map(json!({ "cmd": cmd })),
+                result_fingerprint: format!("out-{idx}"),
+                workspace_fingerprint: "clean".to_string(),
+                is_error: false,
+                test_outcome: None,
+                telemetry: None,
+            });
+        }
+        assert!(!cloud.diagnose().stagnated);
+        cloud.record_step(SignalHistoryRecord {
+            turn: 4,
+            tool_call_id: "cld-3".to_string(),
+            normalized_tool: "run_command".to_string(),
+            normalized_args: args_map(json!({ "cmd": &cmds[3] })),
+            result_fingerprint: "out-3".to_string(),
+            workspace_fingerprint: "clean".to_string(),
+            is_error: false,
+            test_outcome: None,
+            telemetry: None,
+        });
+        let diag = cloud.diagnose();
+        assert!(diag.stagnated);
+        assert_eq!(diag.reason, Some(StagnationReason::CommandSnowball));
+        assert_eq!(diag.evidence.len(), 4);
+    }
+
+    #[test]
+    fn command_snowball_skips_changing_errors_and_boilerplate_setup() {
+        let base = r#"Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\um" -Filter"#;
+        let cmds = [
+            format!(r#"{base} "a.h" | Select-Object Name; {base} "b.h" | Select-Object Name"#),
+            format!(
+                r#"{base} "a.h" | Select-Object Name; {base} "b.h" | Select-Object Name; {base} "c.h" | Select-Object Name"#
+            ),
+            format!(
+                r#"{base} "a.h" | Select-Object Name; {base} "b.h" | Select-Object Name; {base} "c.h" | Select-Object Name; {base} "d.h" | Select-Object Name"#
+            ),
+        ];
+
+        // Actively changing error signatures must NOT trip CommandSnowball.
+        let mut changing = StagnationDetector::new(StagnationThresholds::default());
+        for (idx, cmd) in cmds.iter().enumerate() {
+            changing.record_step(SignalHistoryRecord {
+                turn: (idx + 1) as u64,
+                tool_call_id: format!("err-{idx}"),
+                normalized_tool: "run_command".to_string(),
+                normalized_args: args_map(json!({ "command": cmd })),
+                result_fingerprint: format!("err-out-{idx}"),
+                workspace_fingerprint: "clean".to_string(),
+                is_error: true,
+                test_outcome: Some(TestOutcome {
+                    passed: false,
+                    error_signature: format!("error[E000{idx}]: distinct error {idx}"),
+                    command: Some(cmd.clone()),
+                }),
+                telemetry: None,
+            });
+        }
+        assert!(!changing.diagnose().stagnated);
+
+        // Distinct non-test_outcome errors must NOT trip CommandSnowball either.
+        let mut distinct_err = StagnationDetector::new(StagnationThresholds::default());
+        for (idx, cmd) in cmds.iter().enumerate() {
+            distinct_err.record_step(SignalHistoryRecord {
+                turn: (idx + 1) as u64,
+                tool_call_id: format!("derr-{idx}"),
+                normalized_tool: "run_command".to_string(),
+                normalized_args: args_map(json!({ "command": cmd })),
+                result_fingerprint: format!("unique-err-fp-{idx}"),
+                workspace_fingerprint: "clean".to_string(),
+                is_error: true,
+                test_outcome: None,
+                telemetry: None,
+            });
+        }
+        assert!(!distinct_err.diagnose().stagnated);
+
+        // Boilerplate cd / Set-Location / $env: clauses must not fake high similarity
+        // (including with && / || chaining) or fake command body growth.
+        let a = "cd C:\\Users\\developer\\very\\long\\project\\path && $env:RUST_LOG='debug' && cargo check -p foo";
+        let b = "cd C:\\Users\\developer\\very\\long\\project\\path && $env:RUST_LOG='debug' && npm run lint -- --fix";
+        assert!(command_similarity_ratio(a, b) < 0.1);
+        assert!(command_similarity_ratio(r#"rg "a && b" src/"#, r#"rg "a && b" src/"#) >= 0.99);
+
+        let mut boilerplate_growth = StagnationDetector::new(StagnationThresholds::default());
+        for (idx, pad) in ["a", "aa", "aaa"].into_iter().enumerate() {
+            let cmd = format!(
+                "$env:FOO='{pad}'; cd C:\\Users\\developer\\very\\long\\project\\path && rg \"pattern_{idx}\" src/"
+            );
+            boilerplate_growth.record_step(SignalHistoryRecord {
+                turn: (idx + 1) as u64,
+                tool_call_id: format!("bp-{idx}"),
+                normalized_tool: "run_command".to_string(),
+                normalized_args: args_map(json!({ "command": cmd })),
+                result_fingerprint: format!("bp-out-{idx}"),
+                workspace_fingerprint: "clean".to_string(),
+                is_error: false,
+                test_outcome: None,
+                telemetry: None,
+            });
+        }
+        assert!(!boilerplate_growth.diagnose().stagnated);
+
+        // Non-test_outcome error sequence [errA, errA, errB] (brand-new latest error) must skip.
+        let mut latest_new_err = StagnationDetector::new(StagnationThresholds::default());
+        for (idx, (cmd, fp)) in cmds.iter().zip(["errA", "errA", "errB"]).enumerate() {
+            latest_new_err.record_step(SignalHistoryRecord {
+                turn: (idx + 1) as u64,
+                tool_call_id: format!("lne-{idx}"),
+                normalized_tool: "run_command".to_string(),
+                normalized_args: args_map(json!({ "command": cmd })),
+                result_fingerprint: fp.to_string(),
+                workspace_fingerprint: "clean".to_string(),
+                is_error: true,
+                test_outcome: None,
+                telemetry: None,
+            });
+        }
+        assert!(!latest_new_err.diagnose().stagnated);
+
+        // Oscillating [errA, errB, errA] is NOT forward progress and still triggers CommandSnowball.
+        let mut osc_err = StagnationDetector::new(StagnationThresholds::default());
+        for (idx, (cmd, fp)) in cmds.iter().zip(["errA", "errB", "errA"]).enumerate() {
+            osc_err.record_step(SignalHistoryRecord {
+                turn: (idx + 1) as u64,
+                tool_call_id: format!("osc-{idx}"),
+                normalized_tool: "run_command".to_string(),
+                normalized_args: args_map(json!({ "command": cmd })),
+                result_fingerprint: fp.to_string(),
+                workspace_fingerprint: "clean".to_string(),
+                is_error: true,
+                test_outcome: None,
+                telemetry: None,
+            });
+        }
+        let osc_diag = osc_err.diagnose();
+        assert!(osc_diag.stagnated);
+        assert_eq!(osc_diag.reason, Some(StagnationReason::CommandSnowball));
+    }
+
+    #[test]
+    fn command_snowball_does_not_block_batches_with_mutating_edit_or_unrelated_tool() {
+        let mut det = StagnationDetector::new(StagnationThresholds::default());
+        let base = r#"Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\um" -Filter"#;
+        let cmds = [
+            format!(r#"{base} "a.h" | Select-Object Name; {base} "b.h" | Select-Object Name"#),
+            format!(
+                r#"{base} "a.h" | Select-Object Name; {base} "b.h" | Select-Object Name; {base} "c.h" | Select-Object Name"#
+            ),
+            format!(
+                r#"{base} "a.h" | Select-Object Name; {base} "b.h" | Select-Object Name; {base} "c.h" | Select-Object Name; {base} "d.h" | Select-Object Name"#
+            ),
+        ];
+        for (idx, cmd) in cmds.iter().enumerate() {
+            det.record_step(SignalHistoryRecord {
+                turn: (idx + 1) as u64,
+                tool_call_id: format!("sb-{idx}"),
+                normalized_tool: "run_command".to_string(),
+                normalized_args: args_map(json!({ "command": cmd })),
+                result_fingerprint: format!("out-{idx}"),
+                workspace_fingerprint: "clean".to_string(),
+                is_error: false,
+                test_outcome: None,
+                telemetry: None,
+            });
+        }
+        let similar = format!(r#"{}; {base} "e.h" | Select-Object Name"#, cmds[2]);
+        assert!(!det.is_continuing_stagnation(&[
+            ToolCallInput::new("edit_file", json!({ "path": "src/main.rs" })),
+            ToolCallInput::new("run_command", json!({ "command": similar.clone() })),
+        ]));
+        assert!(!det.is_continuing_stagnation(&[
+            ToolCallInput::new("multi_edit_file", json!({ "path": "src/main.rs" })),
+            ToolCallInput::new("run_command", json!({ "command": similar.clone() })),
+        ]));
+        assert!(!det.is_continuing_stagnation(&[
+            ToolCallInput::new("view_file", json!({ "path": "src/lib.rs" })),
+            ToolCallInput::new("run_command", json!({ "command": similar.clone() })),
+        ]));
+        assert!(det.is_continuing_stagnation(&[ToolCallInput::new(
+            "run_command",
+            json!({ "cmd": similar }),
+        )]));
+    }
+
+    #[test]
+    fn normalize_map_preserves_newlines_for_read_only_and_similarity() {
+        let norm = args_map(json!({ "command": "Get-ChildItem   src\r\ndel   important.txt" }));
+        let cmd = norm
+            .get("command")
+            .and_then(Value::as_str)
+            .expect("command");
+        assert_eq!(cmd, "Get-ChildItem src\ndel important.txt");
+        assert!(!is_read_only_shell_command(cmd));
+
+        let m1 = "rg \"alpha\" src\nrg \"beta\" src";
+        let m2 = "rg \"alpha\" src\nrg \"beta\" src\nrg \"gamma\" src";
+        assert!(command_similarity_ratio(m1, m2) >= 0.6);
+    }
+
+    #[test]
+    fn normalize_url_scope_strips_query_fragment_and_uses_host_depth() {
+        assert_eq!(
+            normalize_url_scope("https://docs.rs/gpui/0.3.0/gpui/?foo=bar#sec"),
+            Some("https://docs.rs/gpui".to_string())
+        );
+        assert_ne!(
+            normalize_url_scope("https://github.com/org/repo-a/issues/1"),
+            normalize_url_scope("https://github.com/org/repo-b/issues/1")
+        );
+        assert_eq!(
+            normalize_url_scope("https://github.com/org/repo-a/blob/main/a.rs#L1"),
+            normalize_url_scope("https://github.com/org/repo-a/blob/main/b.rs?plain=1")
+        );
+        assert_ne!(
+            normalize_url_scope("https://crates.io/crates/serde"),
+            normalize_url_scope("https://crates.io/crates/tokio")
+        );
+        assert_ne!(
+            normalize_url_scope("https://stackoverflow.com/questions/100/a"),
+            normalize_url_scope("https://stackoverflow.com/questions/200/b")
+        );
+        assert_ne!(
+            normalize_url_scope("https://en.wikipedia.org/wiki/Rust"),
+            normalize_url_scope("https://en.wikipedia.org/wiki/Python")
+        );
+        assert_ne!(
+            normalize_url_scope("https://learn.microsoft.com/en-us/windows/win32"),
+            normalize_url_scope("https://learn.microsoft.com/en-us/dotnet/core")
+        );
+        assert_ne!(
+            normalize_url_scope("https://developer.mozilla.org/en-US/docs/Web"),
+            normalize_url_scope("https://developer.mozilla.org/en-US/play")
+        );
+        assert_ne!(
+            normalize_url_scope("https://doc.rust-lang.org/std/fs/index.html"),
+            normalize_url_scope("https://doc.rust-lang.org/std/net/index.html")
+        );
+    }
+
+    #[test]
+    fn read_only_shell_classification_handles_chaining_aliases_and_quoted_literals() {
+        // Must FAIL closed
+        for unsafe_cmd in [
+            "ls | rm foo.txt",
+            "ls | rd foo",
+            "ls && del foo.txt",
+            "dir & del foo.txt",
+            "ls || del foo.txt",
+            "Get-ChildItem src\ndel important.txt",
+            "ls $(rm foo.txt)",
+            "ls `rm foo.txt`",
+            "rg --pre sh foo src",
+            "rg --pre=sh foo src",
+            "git diff --output=out.patch",
+            "git log --output out.txt",
+            "git diff --ext-diff",
+            "ri foo.txt",
+            "erase foo.txt",
+            "sc foo.txt bar",
+            "ac foo.txt bar",
+            "ls | tee out.txt",
+            "ls | % { del $_ }",
+            "ls | foreach-object { del $_ }",
+            "invoke-expression 'del foo.txt'",
+            "iex 'del foo.txt'",
+            "find . -delete",
+            "ls | sort -o out.txt",
+            "sort --output=out.txt file.txt",
+            "sort -oout.txt file.txt",
+            "sort --compress-program=sh file.txt",
+            r#"ls "C:\a\" ; del foo.txt ; ls "b"c""#,
+            r#"rg "a\"" && rm foo && rg "b\"""#,
+        ] {
+            assert!(
+                !is_read_only_shell_command(unsafe_cmd),
+                "expected NOT read-only: {unsafe_cmd}"
+            );
+        }
+
+        // Must NOT false-positive on quoted literals or identifiers
+        for safe_cmd in [
+            r#"rg "-> Result" src/"#,
+            r#"rg "=> {" src/"#,
+            r#"rg "a >= b" src/"#,
+            r#"Select-String "confirm " src/lib.rs"#,
+            r#"ls C:\proj\cmake-demo"#,
+            r#"rg "cargo test" README.md"#,
+            r#"sort -u file.txt"#,
+            r#"ls | Sort-Object -Descending"#,
+        ] {
+            assert!(
+                is_read_only_shell_command(safe_cmd),
+                "expected read-only: {safe_cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn periodic_cycle_takes_precedence_over_command_snowball() {
+        let mut det = StagnationDetector::new(StagnationThresholds::default());
+        let a =
+            r#"Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include\um" -Filter "a.h""#;
+        let b =
+            r#"Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include\um" -Filter "b.h""#;
+        for (idx, cmd) in [a, b, a, b].into_iter().enumerate() {
+            det.record_step(SignalHistoryRecord {
+                turn: (idx + 1) as u64,
+                tool_call_id: format!("cyc-{idx}"),
+                normalized_tool: "run_command".to_string(),
+                normalized_args: args_map(json!({ "command": cmd })),
+                result_fingerprint: format!("res-{}", idx % 2),
+                workspace_fingerprint: "clean".to_string(),
+                is_error: false,
+                test_outcome: None,
+                telemetry: None,
+            });
+        }
+        let diag = det.diagnose();
+        assert!(diag.stagnated);
+        assert_eq!(diag.reason, Some(StagnationReason::PeriodicCycle));
+    }
+
+    #[test]
+    fn git_workspace_fingerprint_ignores_locode_sessions() {
+        let gdir = make_temp_dir("locode-git-sessions-fp");
+        let git_ok = Command::new("git")
+            .args(["init"])
+            .current_dir(&gdir)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if git_ok {
+            let _ = Command::new("git")
+                .args(["config", "user.email", "locode-test@example.invalid"])
+                .current_dir(&gdir)
+                .output();
+            let _ = Command::new("git")
+                .args(["config", "user.name", "Locode Test"])
+                .current_dir(&gdir)
+                .output();
+            fs::write(gdir.join("source.ts"), "export const x = 1;\n").expect("write");
+            let _ = Command::new("git")
+                .args(["add", "source.ts"])
+                .current_dir(&gdir)
+                .output();
+            let committed = Command::new("git")
+                .args(["commit", "-m", "init"])
+                .current_dir(&gdir)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if committed {
+                let before = StagnationDetector::compute_workspace_fingerprint(&gdir);
+                assert_eq!(before, "clean");
+                let sess_dir = gdir.join(".locode_sessions");
+                fs::create_dir_all(&sess_dir).expect("mkdir");
+                fs::write(sess_dir.join("turn.json"), "{\"ok\":true}").expect("write session");
+                let after = StagnationDetector::compute_workspace_fingerprint(&gdir);
+                assert_eq!(after, "clean");
+                let _ = fs::write(sess_dir.join("turn.json"), "{\"ok\":false,\"extra\":123}");
+                let after2 = StagnationDetector::compute_workspace_fingerprint(&gdir);
+                assert_eq!(after2, "clean");
+            }
+        }
+        let _ = fs::remove_dir_all(&gdir);
     }
 }

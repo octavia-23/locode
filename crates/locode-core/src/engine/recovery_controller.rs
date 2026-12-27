@@ -257,9 +257,44 @@ impl RecoveryController {
         }
     }
 
-    /// Records a tool call signature and checks repetition or cycle policies.
+    /// Records a tool call signature and checks repetition or cycle policies
+    /// against this controller's internal [`StagnationDetector`].
     pub fn evaluate_tool_calls(
         &mut self,
+        tool_calls: &[ToolCallInput],
+        user_input: &str,
+    ) -> RecoveryAction {
+        Self::evaluate_tool_calls_inner(
+            &mut self.recent_tool_signatures,
+            &mut self.consecutive_cycle_detections,
+            &mut self.stagnation_detector,
+            tool_calls,
+            user_input,
+        )
+    }
+
+    /// Records a tool call signature and checks repetition or cycle policies
+    /// against an externally owned [`StagnationDetector`] so `AgentLoop` and
+    /// `TurnExecutor` always share a single live history (no split-brain).
+    pub fn evaluate_tool_calls_with(
+        &mut self,
+        stagnation_detector: &mut StagnationDetector,
+        tool_calls: &[ToolCallInput],
+        user_input: &str,
+    ) -> RecoveryAction {
+        Self::evaluate_tool_calls_inner(
+            &mut self.recent_tool_signatures,
+            &mut self.consecutive_cycle_detections,
+            stagnation_detector,
+            tool_calls,
+            user_input,
+        )
+    }
+
+    fn evaluate_tool_calls_inner(
+        recent_tool_signatures: &mut Vec<String>,
+        consecutive_cycle_detections: &mut usize,
+        stagnation_detector: &mut StagnationDetector,
         tool_calls: &[ToolCallInput],
         user_input: &str,
     ) -> RecoveryAction {
@@ -276,27 +311,24 @@ impl RecoveryController {
             .collect::<Vec<_>>()
             .join(";");
 
-        self.recent_tool_signatures.push(current_sig.clone());
-        if self.recent_tool_signatures.len() > 16 {
-            self.recent_tool_signatures.remove(0);
+        recent_tool_signatures.push(current_sig.clone());
+        if recent_tool_signatures.len() > 16 {
+            recent_tool_signatures.remove(0);
         }
 
-        let duplicate_count = self
-            .recent_tool_signatures
+        let duplicate_count = recent_tool_signatures
             .iter()
             .filter(|sig| *sig == &current_sig)
             .count();
-        let cycle = Self::detect_tool_cycle(&self.recent_tool_signatures);
-        let stagnation_diag = self.stagnation_detector.diagnose();
-        let continuing_stagnation = stagnation_diag.stagnated
-            && self
-                .stagnation_detector
-                .is_continuing_stagnation(tool_calls);
+        let cycle = Self::detect_tool_cycle(recent_tool_signatures);
+        let stagnation_diag = stagnation_detector.diagnose();
+        let continuing_stagnation =
+            stagnation_diag.stagnated && stagnation_detector.is_continuing_stagnation(tool_calls);
 
         if duplicate_count >= 4 || cycle.detected || continuing_stagnation {
-            self.consecutive_cycle_detections += 1;
-            let recovery_attempts = self.stagnation_detector.increment_recovery_attempts();
-            let max_rec = self.stagnation_detector.thresholds().max_recovery_attempts;
+            *consecutive_cycle_detections += 1;
+            let recovery_attempts = stagnation_detector.increment_recovery_attempts();
+            let max_rec = stagnation_detector.thresholds().max_recovery_attempts;
             let cycle_summary = if cycle.detected {
                 cycle.summary.clone()
             } else if stagnation_diag.stagnated {
@@ -305,7 +337,7 @@ impl RecoveryController {
                 current_sig
             };
 
-            if recovery_attempts > max_rec || self.consecutive_cycle_detections >= 3 {
+            if recovery_attempts > max_rec || *consecutive_cycle_detections >= 3 {
                 let evidence_text = if !stagnation_diag.evidence.is_empty() {
                     stagnation_diag
                         .evidence
@@ -329,15 +361,14 @@ impl RecoveryController {
                     directive: Some(format!(
                         "[STAGNATION TERMINATION REPORT]\nReason: {reason}\nEvidence:\n{evidence_text}"
                     )),
-                    consecutive_cycles: self.consecutive_cycle_detections,
+                    consecutive_cycles: *consecutive_cycle_detections,
                     recovery_attempts,
                 };
             }
 
-            if self.consecutive_cycle_detections == 2 || recovery_attempts == 2 {
+            if *consecutive_cycle_detections == 2 || recovery_attempts >= 2 {
                 let directive = if stagnation_diag.stagnated {
-                    self.stagnation_detector
-                        .build_recovery_directive(user_input, &stagnation_diag)
+                    stagnation_detector.build_recovery_directive(user_input, &stagnation_diag)
                 } else {
                     format!(
                         "[EXECUTION BLOCKED - CYCLE DETECTED] You have repeated the pattern [{cycle_summary}] multiple times without making progress. This tool call was BLOCKED. You must stop repeating this sequence. Either take a completely different approach or conclude and provide your final response."
@@ -349,7 +380,7 @@ impl RecoveryController {
                         "Repeated execution cycle detected ({cycle_summary}). Blocking repeated tool actions and enforcing alternative action."
                     )),
                     directive: Some(directive),
-                    consecutive_cycles: self.consecutive_cycle_detections,
+                    consecutive_cycles: *consecutive_cycle_detections,
                     recovery_attempts,
                 };
             }
@@ -357,8 +388,7 @@ impl RecoveryController {
             let directive = if stagnation_diag.stagnated {
                 format!(
                     "[PROGRESS GUARD WARNING]\n{}",
-                    self.stagnation_detector
-                        .build_recovery_directive(user_input, &stagnation_diag)
+                    stagnation_detector.build_recovery_directive(user_input, &stagnation_diag)
                 )
             } else {
                 let count = if duplicate_count >= 4 {
@@ -376,18 +406,18 @@ impl RecoveryController {
                     "Detected repetitive tool execution loop ({cycle_summary}). Intervening with recovery directive..."
                 )),
                 directive: Some(directive),
-                consecutive_cycles: self.consecutive_cycle_detections,
+                consecutive_cycles: *consecutive_cycle_detections,
                 recovery_attempts,
             };
         }
 
-        self.consecutive_cycle_detections = 0;
+        *consecutive_cycle_detections = 0;
         RecoveryAction {
             action_type: RecoveryActionType::Proceed,
             message: None,
             directive: None,
             consecutive_cycles: 0,
-            recovery_attempts: self.stagnation_detector.recovery_attempts(),
+            recovery_attempts: stagnation_detector.recovery_attempts(),
         }
     }
 
@@ -768,6 +798,15 @@ impl RecoveryController {
         self.consecutive_cycle_detections = 0;
         self.stagnation_detector.reset_recovery_attempts();
     }
+
+    pub fn reset_repetition_on_real_change_with(
+        &mut self,
+        stagnation_detector: &mut StagnationDetector,
+    ) {
+        self.recent_tool_signatures.clear();
+        self.consecutive_cycle_detections = 0;
+        stagnation_detector.reset_recovery_attempts();
+    }
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> &str {
@@ -1026,5 +1065,46 @@ mod tests {
         let reset = rc.record_tool_result(false, false);
         assert!(!reset.trip_circuit_breaker);
         assert_eq!(reset.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn cloud_recovery_keeps_block_repetition_on_attempts_3_and_4() {
+        use crate::agent::stagnation::{SignalHistoryRecord, CLOUD_STAGNATION_THRESHOLDS};
+        let mut rc = RecoveryController::new(CLOUD_STAGNATION_THRESHOLDS, 5);
+        let mut sd = StagnationDetector::new(CLOUD_STAGNATION_THRESHOLDS);
+        for i in 1..=4 {
+            sd.record_step(SignalHistoryRecord {
+                turn: i,
+                tool_call_id: format!("c-{i}"),
+                normalized_tool: "view_file".to_string(),
+                normalized_args: StagnationDetector::normalize_arguments(
+                    &json!({ "path": "src/app.rs" }),
+                ),
+                result_fingerprint: "same".to_string(),
+                workspace_fingerprint: "clean".to_string(),
+                is_error: false,
+                test_outcome: None,
+                telemetry: None,
+            });
+        }
+        let repeat_call = [ToolCallInput::new(
+            "view_file",
+            json!({ "path": "src/app.rs" }),
+        )];
+        // Simulate 2 prior recovery attempts (e.g. consecutive_cycle_detections was reset by an intervening Proceed).
+        sd.increment_recovery_attempts();
+        sd.increment_recovery_attempts();
+        let a3 = rc.evaluate_tool_calls_with(&mut sd, &repeat_call, "fix");
+        assert_eq!(a3.recovery_attempts, 3);
+        assert_eq!(a3.action_type, RecoveryActionType::BlockRepetition);
+
+        // Reset consecutive_cycle_detections via non-repeating Proceed check? Directly simulate attempt 4:
+        let mut rc2 = RecoveryController::new(CLOUD_STAGNATION_THRESHOLDS, 5);
+        let a4 = rc2.evaluate_tool_calls_with(&mut sd, &repeat_call, "fix");
+        assert_eq!(a4.recovery_attempts, 4);
+        assert_eq!(a4.action_type, RecoveryActionType::BlockRepetition);
+
+        rc2.reset_repetition_on_real_change_with(&mut sd);
+        assert_eq!(sd.recovery_attempts(), 0);
     }
 }

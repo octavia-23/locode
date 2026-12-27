@@ -1055,6 +1055,7 @@ impl AgentLoop {
         let mut retried_arguments = false;
         let mut argument_correction: Option<String> = None;
         let mut consecutive_guard_blocks: usize = 0;
+        let mut recovery_sampling_turns_remaining: usize = 0;
         let mut read_step_count: usize = 0;
         let mut has_modified_code = false;
         let mut disable_thinking_next_call = false;
@@ -1261,13 +1262,12 @@ impl AgentLoop {
                 });
             }
 
-            if progress.consecutive_cycle_detections > 0
-                || self.stagnation_detector.recovery_attempts() > 0
-            {
-                chat_opts.temperature = Some(0.25);
-                chat_opts.repeat_penalty = Some(1.05);
-                chat_opts.frequency_penalty = Some(0.1);
-                chat_opts.presence_penalty = Some(0.05);
+            if recovery_sampling_turns_remaining > 0 {
+                recovery_sampling_turns_remaining -= 1;
+                chat_opts.temperature = Some(0.35);
+                chat_opts.repeat_penalty = Some(1.12);
+                chat_opts.frequency_penalty = Some(0.15);
+                chat_opts.presence_penalty = Some(0.25);
             }
 
             if let Some(sink) = self.event_sink.clone() {
@@ -2022,9 +2022,11 @@ impl AgentLoop {
                         arguments: Value::Object(tc.arguments.clone()),
                     })
                     .collect();
-                let recovery_action = self
-                    .recovery_controller
-                    .evaluate_tool_calls(&inputs, user_input);
+                let recovery_action = self.recovery_controller.evaluate_tool_calls_with(
+                    &mut self.stagnation_detector,
+                    &inputs,
+                    user_input,
+                );
                 match recovery_action.action_type {
                     RecoveryActionType::Halt => {
                         self.stats.progress_loops_detected += 1;
@@ -2048,6 +2050,7 @@ impl AgentLoop {
                     RecoveryActionType::BlockRepetition | RecoveryActionType::Warn => {
                         self.stats.progress_loops_detected += 1;
                         self.stats.recoveries += 1;
+                        recovery_sampling_turns_remaining = 1;
                         let directive = recovery_action.directive.unwrap_or_else(|| {
                             "[PROGRESS GUARD WARNING] Avoid repeating this identical tool call."
                                 .to_string()
@@ -2067,7 +2070,9 @@ impl AgentLoop {
                         }
                         continue;
                     }
-                    RecoveryActionType::Proceed => {}
+                    RecoveryActionType::Proceed => {
+                        recovery_sampling_turns_remaining = 0;
+                    }
                 }
             }
 
@@ -2540,6 +2545,7 @@ mod tests {
         responses: Mutex<VecDeque<Result<ChatProviderResponse, ProviderError>>>,
         call_count: AtomicUsize,
         seen_messages: Mutex<Vec<Vec<ChatMessage>>>,
+        seen_repeat_penalties: Mutex<Vec<Option<f64>>>,
     }
 
     impl ScriptedProvider {
@@ -2549,6 +2555,7 @@ mod tests {
                 responses: Mutex::new(VecDeque::from(responses)),
                 call_count: AtomicUsize::new(0),
                 seen_messages: Mutex::new(Vec::new()),
+                seen_repeat_penalties: Mutex::new(Vec::new()),
             }
         }
 
@@ -2576,11 +2583,14 @@ mod tests {
             messages: &'a [ChatMessage],
             _tools: &'a [crate::types::ToolDefinitionSchema],
             on_token: Option<TokenCallback>,
-            _options: Option<&'a ChatOptions>,
+            options: Option<&'a ChatOptions>,
         ) -> ProviderFuture<'a, ChatProviderResponse> {
             let _idx = self.call_count.fetch_add(1, Ordering::SeqCst);
             if let Ok(mut seen) = self.seen_messages.lock() {
                 seen.push(messages.to_vec());
+            }
+            if let Ok(mut pens) = self.seen_repeat_penalties.lock() {
+                pens.push(options.and_then(|o| o.repeat_penalty));
             }
             let next = self
                 .responses
@@ -3325,5 +3335,105 @@ mod tests {
         assert_eq!(nudged.load(Ordering::SeqCst), 1);
         let updated = fs::read_to_string(tmp.0.join("hello.js")).expect("read");
         assert!(updated.contains("return a + b;"));
+    }
+
+    #[tokio::test]
+    async fn e2e_agent_loop_detects_command_snowball_without_split_brain() {
+        let tmp = TempDir::new("snowball_guard");
+        let base = r#"Get-ChildItem "." -Filter"#;
+        let c1 = format!(r#"{base} "a.h" | Select-Object Name; {base} "b.h" | Select-Object Name"#);
+        let c2 = format!(r#"{c1}; {base} "c.h" | Select-Object Name"#);
+        let c3 = format!(r#"{c2}; {base} "d.h" | Select-Object Name"#);
+        let c4 = format!(r#"{c3}; {base} "e.h" | Select-Object Name"#);
+        let c5 = format!(r#"{c4}; {base} "f.h" | Select-Object Name"#);
+        let c6 = format!(r#"{c5}; {base} "g.h" | Select-Object Name"#);
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            tool_call_resp("run_command", json!({ "command": c1 }), "s1"),
+            tool_call_resp("run_command", json!({ "command": c2 }), "s2"),
+            tool_call_resp("run_command", json!({ "command": c3 }), "s3"),
+            tool_call_resp("run_command", json!({ "command": c4 }), "s4"),
+            tool_call_resp("run_command", json!({ "command": c5 }), "s5"),
+            tool_call_resp("run_command", json!({ "command": c6 }), "s6"),
+            text_resp("Stopped after stagnation report."),
+        ]));
+
+        let warnings = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let wc = Arc::clone(&warnings);
+        let sink: AgentEventSink = Arc::new(move |evt| {
+            if let AgentEvent::Warning { message } = evt {
+                wc.lock().expect("lock").push(message);
+            }
+        });
+
+        let mut ctx = base_ctx(&tmp, true, Some(false));
+        let ext_session = TempDir::new("snowball_session");
+        ctx.session_dir = Some(ext_session.0.to_string_lossy().into_owned());
+        let mut agent = AgentLoop::new(ctx, Some(provider), Some(sink), None);
+        agent.set_skip_auto_verification(true);
+        agent.init().await.expect("init");
+        let summary = agent
+            .run("Build a screen recorder app.", None)
+            .await
+            .expect("run");
+
+        let seen = warnings.lock().expect("lock").clone();
+        assert!(
+            agent.stats().progress_loops_detected >= 1,
+            "Expected AgentLoop progress_loops_detected >= 1, warnings={seen:?}, summary={summary:?}"
+        );
+        assert!(
+            seen.iter().any(|w| w.contains("similar/growing shell")
+                || w.contains("stagnation")
+                || w.contains("cycle")),
+            "Expected stagnation warning from AgentLoop, got: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_recovery_sampling_penalties_are_scoped_to_immediate_retry_turn() {
+        let tmp = TempDir::new("scoped_recovery_sampling");
+        fs::write(tmp.0.join("a.txt"), "hello").expect("write a.txt");
+        fs::write(tmp.0.join("b.txt"), "world").expect("write b.txt");
+        let base = r#"Get-ChildItem "." -Filter"#;
+        let c1 = format!(r#"{base} "a.h" | Select-Object Name; {base} "b.h" | Select-Object Name"#);
+        let c2 = format!(r#"{c1}; {base} "c.h" | Select-Object Name"#);
+        let c3 = format!(r#"{c2}; {base} "d.h" | Select-Object Name"#);
+        let c4 = format!(r#"{c3}; {base} "e.h" | Select-Object Name"#);
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            tool_call_resp("run_command", json!({ "command": c1 }), "s1"),
+            tool_call_resp("run_command", json!({ "command": c2 }), "s2"),
+            tool_call_resp("run_command", json!({ "command": c3 }), "s3"),
+            tool_call_resp("run_command", json!({ "command": c4 }), "s4"), // triggers Warn
+            tool_call_resp("view_file", json!({ "path": "a.txt" }), "v1"), // retry turn -> elevated penalty
+            text_resp("Done inspecting."), // next turn -> cleared penalty (even with recovery_attempts > 0)
+        ]));
+
+        let mut ctx = base_ctx(&tmp, true, Some(false));
+        let ext_session = TempDir::new("scoped_recovery_session");
+        ctx.session_dir = Some(ext_session.0.to_string_lossy().into_owned());
+        let mut agent = AgentLoop::new(
+            ctx,
+            Some(Arc::clone(&provider) as Arc<dyn LlmProvider>),
+            None,
+            None,
+        );
+        agent.set_skip_auto_verification(true);
+        agent.init().await.expect("init");
+        let _ = agent
+            .run("Inspect the workspace.", None)
+            .await
+            .expect("run");
+
+        let pens = provider.seen_repeat_penalties.lock().expect("lock").clone();
+        assert_eq!(pens.len(), 6, "expected 6 provider calls, got {pens:?}");
+        // Calls 0..=3: normal
+        assert_eq!(pens[0], None);
+        assert_eq!(pens[3], None);
+        // Call 4 (immediate retry after Warn): elevated
+        assert_eq!(pens[4], Some(1.12));
+        // Call 5 (after Proceed, without any disk edit): back to normal!
+        assert_eq!(pens[5], None);
     }
 }

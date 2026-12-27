@@ -76,6 +76,15 @@ impl GgufMetadataValue {
         }
     }
 
+    fn as_non_negative_u64(&self) -> Option<u64> {
+        match *self {
+            Self::U64(v) => Some(v),
+            Self::I64(v) if v >= 0 => Some(v as u64),
+            Self::F64(v) if v.is_finite() && v >= 0.0 => Some(v as u64),
+            _ => None,
+        }
+    }
+
     fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s.as_str()),
@@ -136,6 +145,12 @@ pub struct GgufArchitectureInfo {
     pub attention_layer_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recurrent_layer_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sliding_window: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swa_layer_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_attention_layer_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expert_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -596,6 +611,13 @@ fn extract_architecture(
         recurrent_layer_count: metadata
             .get("_locode.recurrent_layer_count")
             .and_then(GgufMetadataValue::as_positive_u64),
+        sliding_window: get_num("attention.sliding_window"),
+        swa_layer_count: metadata
+            .get("_locode.swa_layer_count")
+            .and_then(GgufMetadataValue::as_positive_u64),
+        full_attention_layer_count: metadata
+            .get("_locode.full_attention_layer_count")
+            .and_then(GgufMetadataValue::as_non_negative_u64),
         expert_count,
         expert_used_count: get_num("expert_used_count"),
         expert_feed_forward_length: get_num("expert_feed_forward_length"),
@@ -790,33 +812,48 @@ pub fn inspect_gguf(file_path: &Path, options: GgufInspectOptions) -> Result<Ggu
                     })?;
                 let value_type = reader.read_u32_le()?;
 
-                if key.ends_with(".attention.recurrent_layers") && value_type == TYPE_ARRAY {
+                if (key.ends_with(".attention.recurrent_layers")
+                    || key.ends_with(".attention.sliding_window_pattern"))
+                    && value_type == TYPE_ARRAY
+                {
+                    let is_swa_pattern = key.ends_with(".attention.sliding_window_pattern");
                     let elem_type = reader.read_u32_le()?;
                     let count = reader.read_u64_le()?;
                     if elem_type == TYPE_BOOL && count > 0 && count <= MAX_RECURRENT_LAYER_COUNT {
                         let bytes = reader.read_bytes(count as usize)?;
-                        let mut recurrent = 0_u64;
-                        let mut attention = 0_u64;
+                        let mut true_count = 0_u64;
+                        let mut false_count = 0_u64;
                         for flag in bytes {
                             if flag > 1 {
                                 return Err(GgufError::Corrupt(format!(
-                                    "Invalid GGUF boolean byte ({flag}) in recurrent_layers."
+                                    "Invalid GGUF boolean byte ({flag}) in {key}."
                                 )));
                             }
                             if flag == 1 {
-                                recurrent += 1;
+                                true_count += 1;
                             } else {
-                                attention += 1;
+                                false_count += 1;
                             }
                         }
-                        metadata.insert(
-                            "_locode.recurrent_layer_count".to_string(),
-                            GgufMetadataValue::U64(recurrent),
-                        );
-                        metadata.insert(
-                            "_locode.attention_layer_count".to_string(),
-                            GgufMetadataValue::U64(attention),
-                        );
+                        if is_swa_pattern {
+                            metadata.insert(
+                                "_locode.swa_layer_count".to_string(),
+                                GgufMetadataValue::U64(true_count),
+                            );
+                            metadata.insert(
+                                "_locode.full_attention_layer_count".to_string(),
+                                GgufMetadataValue::U64(false_count),
+                            );
+                        } else {
+                            metadata.insert(
+                                "_locode.recurrent_layer_count".to_string(),
+                                GgufMetadataValue::U64(true_count),
+                            );
+                            metadata.insert(
+                                "_locode.attention_layer_count".to_string(),
+                                GgufMetadataValue::U64(false_count),
+                            );
+                        }
                     } else if let Some(elem_size) = scalar_size(elem_type) {
                         let total = count.checked_mul(elem_size).ok_or_else(|| {
                             GgufError::Corrupt(
@@ -825,7 +862,17 @@ pub fn inspect_gguf(file_path: &Path, options: GgufInspectOptions) -> Result<Ggu
                         })?;
                         reader.skip(total)?;
                     } else {
-                        for _ in 0..count.min(MAX_ARRAY_SKIP_COUNT) {
+                        if elem_type != TYPE_STRING && elem_type != TYPE_ARRAY {
+                            return Err(GgufError::Corrupt(format!(
+                                "Unknown GGUF array element type ({elem_type})."
+                            )));
+                        }
+                        if count > MAX_ARRAY_SKIP_COUNT {
+                            return Err(GgufError::ScanLimit(
+                                "Skipping oversized non-scalar GGUF metadata array.".into(),
+                            ));
+                        }
+                        for _ in 0..count {
                             skip_value(&mut reader, elem_type, 1)?;
                         }
                     }
@@ -1389,5 +1436,77 @@ mod tests {
         assert_eq!(merged.routed, vec![128, 384]);
         assert_eq!(merged.bytes, 704);
         assert_eq!(merged.types.get("12"), Some(&512));
+    }
+
+    #[test]
+    fn extracts_sliding_window_pattern_counts() {
+        let dir = TempDir::new("locode-gguf-swa");
+        // Matches Spark X2.6 4B: 36 layers, 3:1 SWA:full (27 SWA / 9 full), window 512.
+        let pattern: Vec<u8> = (0..36).map(|i| if i % 4 == 3 { 0 } else { 1 }).collect();
+        let path = dir.0.join("spark-swa.gguf");
+        fs::write(
+            &path,
+            build_gguf(
+                b"GGUF",
+                3,
+                0,
+                &[
+                    KvSpec::Str("general.architecture", "spark2_5"),
+                    KvSpec::U32("spark2_5.block_count", 36),
+                    KvSpec::U32("spark2_5.attention.sliding_window", 512),
+                    KvSpec::BoolArr("spark2_5.attention.sliding_window_pattern", &pattern),
+                ],
+                0,
+            ),
+        )
+        .expect("write swa");
+        let info = inspect_gguf(&path, GgufInspectOptions::default()).expect("swa ok");
+        assert_eq!(info.arch.sliding_window, Some(512));
+        assert_eq!(info.arch.swa_layer_count, Some(27));
+        assert_eq!(info.arch.full_attention_layer_count, Some(9));
+    }
+
+    #[test]
+    fn preserves_zero_full_attention_layer_count_and_rejects_oversized_non_scalar_pattern() {
+        let dir = TempDir::new("locode-gguf-swa-zero");
+        let pattern: Vec<u8> = vec![1; 16];
+        let zero_path = dir.0.join("all-swa.gguf");
+        fs::write(
+            &zero_path,
+            build_gguf(
+                b"GGUF",
+                3,
+                0,
+                &[
+                    KvSpec::Str("general.architecture", "spark2_5"),
+                    KvSpec::U32("spark2_5.block_count", 16),
+                    KvSpec::U32("spark2_5.attention.sliding_window", 512),
+                    KvSpec::BoolArr("spark2_5.attention.sliding_window_pattern", &pattern),
+                ],
+                0,
+            ),
+        )
+        .expect("write all-swa");
+        let info = inspect_gguf(&zero_path, GgufInspectOptions::default()).expect("all-swa ok");
+        assert_eq!(info.arch.swa_layer_count, Some(16));
+        assert_eq!(info.arch.full_attention_layer_count, Some(0));
+
+        // Craft a GGUF header with a string-typed sliding_window_pattern array of count > MAX_ARRAY_SKIP_COUNT.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes()); // tensor_count
+        buf.extend_from_slice(&1u64.to_le_bytes()); // kv_count
+        let key = b"spark2_5.attention.sliding_window_pattern";
+        buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(&TYPE_ARRAY.to_le_bytes());
+        buf.extend_from_slice(&TYPE_STRING.to_le_bytes());
+        buf.extend_from_slice(&(MAX_ARRAY_SKIP_COUNT + 1).to_le_bytes());
+        let bad_path = dir.0.join("bad-swa.gguf");
+        fs::write(&bad_path, buf).expect("write bad-swa");
+        let bad_info = inspect_gguf(&bad_path, GgufInspectOptions::default())
+            .expect("scan limit marks truncated");
+        assert!(bad_info.metadata_truncated);
     }
 }

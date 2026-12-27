@@ -1673,8 +1673,8 @@ pub fn is_lkg_degraded(
     requested_context: Option<usize>,
     target_context: usize,
 ) -> bool {
-    if let Some(d) = lkg.degraded {
-        return d;
+    if lkg.degraded == Some(true) {
+        return true;
     }
     if matches!(
         lkg.strategy,
@@ -3080,5 +3080,69 @@ mod tests {
             Some(&unprobed),
         );
         assert!(!gated.contains(&"--spec-type".to_string()));
+    }
+
+    #[test]
+    fn is_lkg_degraded_does_not_short_circuit_on_explicit_false() {
+        let base = WorkingConfig {
+            model_path: "m.gguf".to_string(),
+            model_size: 100,
+            model_mtime_ms: 1,
+            engine_key: "{}".to_string(),
+            hardware_fingerprint: "fp".to_string(),
+            backend: "CUDA0".to_string(),
+            n_gpu_layers: 36,
+            cpu_moe_layers: None,
+            context: 131_072,
+            cache_type_k: Some(KvType::Q4_0),
+            cache_type_v: Some(KvType::Q4_0),
+            batch_size: None,
+            ubatch_size: None,
+            threads: None,
+            flash_attn: None,
+            flash_attn_mode: None,
+            cache_reuse: None,
+            lazy_mode: None,
+            load_mode: None,
+            no_repack: None,
+            cache_ram: None,
+            fit_off: None,
+            server_path: None,
+            strategy: Some(OffloadStrategy::FullGpu),
+            optimization_mode: None,
+            auto_kv: Some(true),
+            degraded: Some(false),
+            verified_at: 1,
+            last_load_ms: None,
+            last_error: None,
+        };
+        // Explicit degraded: Some(false) must still flag auto Q4_0 KV.
+        assert!(is_lkg_degraded(&base, 36, false, false, None, 131_072));
+        // Reduced context with degraded: Some(false) must still flag degraded.
+        let reduced = WorkingConfig {
+            context: 32_768,
+            auto_kv: Some(false),
+            cache_type_k: Some(KvType::Q8_0),
+            cache_type_v: Some(KvType::Q8_0),
+            ..base.clone()
+        };
+        assert!(is_lkg_degraded(&reduced, 36, false, false, None, 131_072));
+        // PartialGpu / CpuOnly / all-CPU MoeHybrid with degraded: Some(false).
+        let partial = WorkingConfig {
+            strategy: Some(OffloadStrategy::PartialGpu),
+            auto_kv: Some(false),
+            cache_type_k: Some(KvType::Q8_0),
+            cache_type_v: Some(KvType::Q8_0),
+            ..base.clone()
+        };
+        assert!(is_lkg_degraded(&partial, 36, false, false, None, 131_072));
+        // Truly healthy LKG returns false.
+        let healthy = WorkingConfig {
+            auto_kv: Some(false),
+            cache_type_k: Some(KvType::Q8_0),
+            cache_type_v: Some(KvType::Q8_0),
+            ..base
+        };
+        assert!(!is_lkg_degraded(&healthy, 36, false, false, None, 131_072));
     }
 }

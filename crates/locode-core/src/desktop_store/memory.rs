@@ -224,6 +224,9 @@ pub struct ArchitectureInfo {
     pub value_length: Option<usize>,
     pub attention_layer_count: Option<usize>,
     pub recurrent_layer_count: Option<usize>,
+    pub sliding_window: Option<usize>,
+    pub swa_layer_count: Option<usize>,
+    pub full_attention_layer_count: Option<usize>,
     pub expert_count: Option<usize>,
     pub expert_used_count: Option<usize>,
     pub expert_feed_forward_length: Option<usize>,
@@ -570,11 +573,36 @@ pub fn estimate_load_memory(input: &MemoryEstimateInput) -> MemoryEstimate {
                 recurrent_state_mb = round1((rc as f64) * 2.2).max(32.0);
             }
         }
-        kv_cache_mb = (context_size as f64)
-            * (effective_kv_layers as f64)
-            * n_head_kv
-            * (key_dim * k_bytes + val_dim * v_bytes)
-            / BYTES_PER_MIB;
+        let per_token_per_layer = n_head_kv * (key_dim * k_bytes + val_dim * v_bytes);
+        let swa_split = match (
+            a.sliding_window.filter(|&w| w > 0),
+            a.swa_layer_count.filter(|&c| c > 0),
+            a.full_attention_layer_count,
+        ) {
+            (Some(sw), Some(swa_raw), Some(fc))
+                if swa_raw.checked_add(fc) == Some(effective_kv_layers)
+                    && match a.recurrent_layer_count.filter(|&rc| rc > 0) {
+                        None => true,
+                        Some(rc) => a
+                            .attention_layer_count
+                            .is_some_and(|ac| ac.checked_add(rc) == Some(total_layers)),
+                    } =>
+            {
+                Some((sw, swa_raw, fc))
+            }
+            _ => None,
+        };
+        if let Some((sw, swa_layers, full_layers)) = swa_split {
+            let swa_ctx = context_size.min(sw);
+            kv_cache_mb = ((full_layers as f64) * (context_size as f64)
+                + (swa_layers as f64) * (swa_ctx as f64))
+                * per_token_per_layer
+                / BYTES_PER_MIB;
+        } else {
+            kv_cache_mb =
+                (context_size as f64) * (effective_kv_layers as f64) * per_token_per_layer
+                    / BYTES_PER_MIB;
+        }
     } else {
         let (fb_layers, fb_kv, fb_emb) =
             estimate_fallback_layers_and_kv(weights_mb, context_size, k_bytes, v_bytes);
@@ -1331,5 +1359,144 @@ mod tests {
         assert_eq!(apple.gpu_required_mb, 0.0);
         assert!(apple.fits_ram);
         assert_eq!(estimate_safe_gpu_layers(&apple), 0);
+    }
+
+    #[test]
+    fn spark_sliding_window_pattern_kv_fits_full_gpu_at_128k() {
+        let spark_est = estimate_load_memory(&MemoryEstimateInput {
+            model_size_bytes: 3_543_441_312.0,
+            context_size: 131_072,
+            cache_type_k: Some("q4_0".to_string()),
+            cache_type_v: Some("q4_0".to_string()),
+            batch_size: Some(1024),
+            ubatch_size: Some(256),
+            flash_attn: Some(true),
+            mmproj_size_bytes: None,
+            n_gpu_layers: None,
+            cpu_moe_layers: None,
+            arch: Some(ArchitectureInfo {
+                architecture: Some("spark2_5".to_string()),
+                block_count: Some(36),
+                embedding_length: Some(2560),
+                attention_head_count: Some(16),
+                attention_head_count_kv: Some(4),
+                key_length: Some(256),
+                value_length: Some(256),
+                sliding_window: Some(512),
+                swa_layer_count: Some(27),
+                full_attention_layer_count: Some(9),
+                ..Default::default()
+            }),
+            hardware: HardwareBudget {
+                total_ram_mb: 16025.0,
+                available_ram_mb: 9000.0,
+                total_vram_mb: Some(6141.0),
+                free_vram_mb: Some(5920.0),
+                ..Default::default()
+            },
+            optimization_mode: Some(OptimizationMode::Balanced),
+        });
+        // Real q4_0 KV: 9 full layers * 131072 + 27 SWA layers * 512 ~= 1311 MiB (not 5184 MiB!)
+        assert!(
+            spark_est.kv_cache_mb > 1250.0 && spark_est.kv_cache_mb < 1400.0,
+            "expected ~1311 MiB KV, got {}",
+            spark_est.kv_cache_mb
+        );
+        assert_eq!(spark_est.strategy, OffloadStrategy::FullGpu);
+        assert_eq!(spark_est.recommended_gpu_layers, 36);
+
+        // Fail-closed: sliding_window without sliding_window_pattern must NOT discount all layers.
+        let no_pattern = estimate_load_memory(&MemoryEstimateInput {
+            model_size_bytes: 3_543_441_312.0,
+            context_size: 131_072,
+            cache_type_k: Some("q4_0".to_string()),
+            cache_type_v: Some("q4_0".to_string()),
+            batch_size: Some(1024),
+            ubatch_size: Some(256),
+            flash_attn: Some(true),
+            mmproj_size_bytes: None,
+            n_gpu_layers: None,
+            cpu_moe_layers: None,
+            arch: Some(ArchitectureInfo {
+                architecture: Some("custom".to_string()),
+                block_count: Some(36),
+                embedding_length: Some(2560),
+                attention_head_count: Some(16),
+                attention_head_count_kv: Some(4),
+                key_length: Some(256),
+                value_length: Some(256),
+                sliding_window: Some(512),
+                swa_layer_count: None,
+                full_attention_layer_count: None,
+                ..Default::default()
+            }),
+            hardware: HardwareBudget {
+                total_ram_mb: 16025.0,
+                available_ram_mb: 9000.0,
+                total_vram_mb: Some(6141.0),
+                free_vram_mb: Some(5920.0),
+                ..Default::default()
+            },
+            optimization_mode: Some(OptimizationMode::Balanced),
+        });
+        assert!(no_pattern.kv_cache_mb > 5000.0);
+    }
+
+    #[test]
+    fn swa_kv_discount_fails_closed_on_mismatched_or_ambiguous_counts() {
+        let base_input =
+            |swa: Option<usize>, full: Option<usize>, attn: Option<usize>, rec: Option<usize>| {
+                estimate_load_memory(&MemoryEstimateInput {
+                    model_size_bytes: 3_543_441_312.0,
+                    context_size: 131_072,
+                    cache_type_k: Some("q4_0".to_string()),
+                    cache_type_v: Some("q4_0".to_string()),
+                    batch_size: Some(1024),
+                    ubatch_size: Some(256),
+                    flash_attn: Some(true),
+                    mmproj_size_bytes: None,
+                    n_gpu_layers: None,
+                    cpu_moe_layers: None,
+                    arch: Some(ArchitectureInfo {
+                        architecture: Some("spark2_5".to_string()),
+                        block_count: Some(36),
+                        embedding_length: Some(2560),
+                        attention_head_count: Some(16),
+                        attention_head_count_kv: Some(4),
+                        key_length: Some(256),
+                        value_length: Some(256),
+                        sliding_window: Some(512),
+                        swa_layer_count: swa,
+                        full_attention_layer_count: full,
+                        attention_layer_count: attn,
+                        recurrent_layer_count: rec,
+                        ..Default::default()
+                    }),
+                    hardware: HardwareBudget {
+                        total_ram_mb: 16025.0,
+                        available_ram_mb: 9000.0,
+                        total_vram_mb: Some(6141.0),
+                        free_vram_mb: Some(5920.0),
+                        ..Default::default()
+                    },
+                    optimization_mode: Some(OptimizationMode::Balanced),
+                })
+            };
+
+        // Mismatched swa + full != effective_kv_layers must fail closed to full KV.
+        let mismatch = base_input(Some(10), Some(5), None, None);
+        assert!(mismatch.kv_cache_mb > 5000.0);
+
+        // Missing full_attention_layer_count must fail closed to full KV.
+        let missing_full = base_input(Some(27), None, None, None);
+        assert!(missing_full.kv_cache_mb > 5000.0);
+
+        // Ambiguous recurrent_layer_count without matching attention_layer_count fails closed.
+        let ambiguous_rec = base_input(Some(20), Some(4), None, Some(12));
+        assert!(ambiguous_rec.kv_cache_mb > 5000.0);
+
+        // All-SWA (full_attention_layer_count == Some(0)) discounts all 36 layers.
+        let all_swa = base_input(Some(36), Some(0), None, None);
+        assert!(all_swa.kv_cache_mb < 100.0);
     }
 }

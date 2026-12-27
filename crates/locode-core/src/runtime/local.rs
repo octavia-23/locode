@@ -949,6 +949,9 @@ fn to_arch_hint(arch: &GgufArchitectureInfo) -> GgufArchitectureHint {
         value_length: arch.value_length.map(|v| v as usize),
         attention_layer_count: arch.attention_layer_count.map(|v| v as usize),
         recurrent_layer_count: arch.recurrent_layer_count.map(|v| v as usize),
+        sliding_window: arch.sliding_window.map(|v| v as usize),
+        swa_layer_count: arch.swa_layer_count.map(|v| v as usize),
+        full_attention_layer_count: arch.full_attention_layer_count.map(|v| v as usize),
         expert_count: arch.expert_count.map(|v| v as usize),
         expert_used_count: arch.expert_used_count.map(|v| v as usize),
         expert_feed_forward_length: arch.expert_feed_forward_length.map(|v| v as usize),
@@ -997,6 +1000,9 @@ fn to_memory_arch(arch: &GgufArchitectureInfo) -> ArchitectureInfo {
         value_length: hint.value_length,
         attention_layer_count: hint.attention_layer_count,
         recurrent_layer_count: hint.recurrent_layer_count,
+        sliding_window: hint.sliding_window,
+        swa_layer_count: hint.swa_layer_count,
+        full_attention_layer_count: hint.full_attention_layer_count,
         expert_count: hint.expert_count,
         expert_used_count: hint.expert_used_count,
         expert_feed_forward_length: hint.expert_feed_forward_length,
@@ -1902,6 +1908,20 @@ impl LocalModelController {
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_millis() as u64)
                         .unwrap_or(0);
+                    let opt_preset = crate::desktop_store::memory::preset_for_mode(opt_mode);
+                    let has_explicit_kv = engine.cache_type_k.is_some()
+                        || engine.cache_type_v.is_some()
+                        || crate::runtime::autotune::has_flag(
+                            &engine.extra_args,
+                            &["--cache-type-k", "-ctk", "--cache-type-v", "-ctv"],
+                        );
+                    let is_auto_q4_kv = step.auto_kv
+                        && (step.cache_type_k == Some(crate::runtime::catalog::KvType::Q4_0)
+                            || step.cache_type_v == Some(crate::runtime::catalog::KvType::Q4_0))
+                        && !has_explicit_kv
+                        && !opt_preset.prefer_quantized_kv;
+                    let is_reduced_context =
+                        requested_context.is_none() && actual_ctx < target_context;
                     let _ = save_working_config(
                         &self.data_dir,
                         &WorkingConfig {
@@ -1935,13 +1955,26 @@ impl LocalModelController {
                             strategy: Some(step.strategy),
                             optimization_mode: Some(opt_mode),
                             auto_kv: Some(step.auto_kv),
-                            degraded: Some(matches!(
-                                step.source,
-                                crate::runtime::autotune::RecoverySource::KvFallback
-                                    | crate::runtime::autotune::RecoverySource::PartialOffload
-                                    | crate::runtime::autotune::RecoverySource::ContextFallback
-                                    | crate::runtime::autotune::RecoverySource::CpuFallback
-                            )),
+                            degraded: Some(
+                                matches!(
+                                    step.source,
+                                    crate::runtime::autotune::RecoverySource::KvFallback
+                                        | crate::runtime::autotune::RecoverySource::PartialOffload
+                                        | crate::runtime::autotune::RecoverySource::ContextFallback
+                                        | crate::runtime::autotune::RecoverySource::CpuFallback
+                                ) || matches!(
+                                    step.strategy,
+                                    crate::desktop_store::memory::OffloadStrategy::PartialGpu
+                                        | crate::desktop_store::memory::OffloadStrategy::CpuOnly
+                                ) || (step.strategy
+                                    == crate::desktop_store::memory::OffloadStrategy::MoeHybrid
+                                    && model_info.arch.block_count.unwrap_or(0) > 0
+                                    && step.cpu_moe_layers.is_some_and(|n| {
+                                        n >= model_info.arch.block_count.unwrap_or(0) as usize
+                                    }))
+                                    || is_auto_q4_kv
+                                    || is_reduced_context,
+                            ),
                             verified_at: now_ms,
                             last_load_ms: Some(load_ms),
                             last_error: None,

@@ -8,51 +8,67 @@ Locode's goal is to get the **best possible performance and reliability out of A
 
 ---
 
-## Shipped in `v0.3.0`
+## Current Release: `v0.5.0` *(plus active post-`v0.5.0` `main`)*
 
-See the [v0.3.0 release notes](https://github.com/octavia-23/locode/releases/tag/v0.3.0) for the installer and checksums. Verification varies by feature and hardware.
+See the [v0.5.0 release notes](https://github.com/octavia-23/locode/releases/tag/v0.5.0) for the installer and checksums, and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full reproducible benchmark methodology and results.
 
-### Verified Hardware Results
-- **Automated suite:** `npm test` **391 passed, 0 failed** (`1` OS-skipped Windows symlink test) · `cargo test --locked` **7/7 passed** · Ubuntu + Windows CI green.
-- **RTX 4050 Laptop (6 GB VRAM, `i5-13420H`, 16 GB DDR4-3200):**
-  - `LFM3 1.7B Q4_K_M` and `OLMoE 1B-7B Q3_K_M` at 4,096 context (see [rtx-4050-tuning.md](docs/rtx-4050-tuning.md)).
-  - **Qwen4-35B-A3B GSQ-RCO** (`llama-b13598` CUDA 12.4, `-np 1`, `t=8`, `mmap`, `lazy-mode on`):
-    - `IQ2_S`, `ncmoe=29`, `q4_0` KV, 8K: **22.4 tok/s** decode (`5,145 MiB` VRAM used, `776 MiB` free).
-    - `IQ3_XXS`, `ncmoe=31`, `q4_0` KV, built-in MTP `n=1`, 8K: **17.9 tok/s** decode (**91.9%** draft accept, `5,587 MiB` VRAM used).
-    - `IQ3_XXS`, `q4_0` KV needle recall verified at **64K** (`4,905 MiB`), **128K** (`5,217 MiB`), and **256K** (`5,781 MiB`, tight).
-  - **Strata `0.1.89` (`sm_89`) comparison:** On 16 GB RAM with tight Windows commit, Strata fell back to SSD mmap experts (`13.3–14.0 tok/s`). Its profiler measured compute at `~25.4 ms/tok` (`~39 tok/s` base), so Auto mode stays on `llama.cpp` when RAM/commit is tight and prefers Strata when the cold expert complement fits in memory.
-  - Full details in [docs/HARDWARE_GUIDE.md](docs/HARDWARE_GUIDE.md).
+### Verified Benchmarks & Hardware Results (RTX 4050 Laptop, 6 GB VRAM, `i5-13420H`, 16 GB RAM, Windows 11)
+- **Locode vs. OpenCode `v2.2.7`** (`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, `llama-b13598` CUDA 12.4, `-c 65536`, `q4_0` KV, `--n-cpu-moe 34`, thinking strictly **off**):
+  - **Pass@1 (hidden grader + self-tests):** Locode **5 / 5 (100%)** vs. OpenCode **4 / 5 (80%)** (`+20%`).
+  - **Tool calls:** **30** vs. 44 (**32% fewer**).
+  - **Completion tokens:** **13,431** vs. 17,685 (**24% fewer**).
+  - **Wall time:** **1,032.8s (17m 13s)** vs. 1,507.4s (25m 07s) (**1.46× faster**).
+  - **Extra / hallucinated files:** **0** vs. 0.
+- **Lossless decode speed sweep** (16 single-variable configs + 5-task `scripts/coding-bench.ts` validation):
+  - Locked RTX 4050 defaults: `--n-cpu-moe 34`, `-t 8`, `--cache-type-k q4_0 --cache-type-v q4_0`, `--poll 50`, speculative decoding **off** by default.
+  - Real multi-turn validation showed `ngram-simple` dropped aggregate decode by **-26%** (`15.43 tok/s`) and `ngram-mod` (`n-match=24`) broke even (`20.11 tok/s`) vs. baseline (`~20.8 tok/s`), despite inflated verbatim-copy microbenchmarks (`43.26–44.21 tok/s`).
+- **Automated suite (Native Rust core cutover, `1fc4972`):** `cargo test --workspace --locked` **442 passed, 0 failed** (`locode-core`: **403**, `locode-cli`: **36**, `locode-desktop`: **3**) · `verify_all.mjs` **36/36** · `verify_deep.mjs` **10/10** · desktop migration tests **6/6** · `tsc --noEmit && vite build` clean · prior TS reference `npm test` **448 passed, 0 failed, 4 skipped** (`main` at `4e3ce98`) · `scripts/local-edit-eval.ts --offline` **4/4 passing**.
+- **Native Rust vs. TS/Node (`v0.5.0`, RTX 4050 6 GB, Qwen4-35B-A3B-GSQ-RCO `IQ3_XXS`):**
+  - **5-task coding bench (full prompt parity):** **5/5 hidden grader, 5/5 self-tests** (`42` turns, `13,674` gen tok, `19.40–20.47 tok/s`, `1,192.2 s`).
+  - **High-reasoning live comparison (`768` tok):** optimal `--n-cpu-moe 34 -b 512 -ub 128` achieved **19.62 tok/s** (`41.1` prompt tok/s, `40.4 s`) vs. legacy saved `--moe-cache-fit --n-cpu-moe 41 -b 2048 -ub 2048` (`16.89 tok/s`, `16.9` prompt tok/s, `48.6 s`).
+  - **Footprint & startup:** `114.81 MiB` Node sidecar eliminated · desktop payload excl. `llama/` **22.41–23.56 MiB** (`-82.1%`) · NSIS installer **22.01 MiB** (`-54.9%` vs. v0.4.0's `48.83 MiB`) · CLI `--version` **8.4 ms** (~128–372× faster) · CLI `--help` PeakWS **5.49 MiB** (~19.6× lower).
 
-### Local Inference & Low-VRAM Optimization
-- **Bundled offline Windows runtime + custom backends:** Pinned Vulkan `llama.cpp` (`b13598`) and Node sidecar with SHA-256 verification bound to `127.0.0.1`, plus CUDA runtime discovery, custom `llama-server` binaries, Ollama, and OpenAI-compatible endpoints.
-- **CUDA hybrid MoE & disk-backed n-gram support:** Automatic `--n-cpu-moe` placement, `--lazy-mode on`, `--load-mode mmap`, `--no-repack`, `--cache-ram 0`, `--fit off`, `--cache-reuse`, and Windows commit-charge memory safety checks.
-- **Accurate hybrid KV accounting:** Parses GGUF `*.attention.recurrent_layers` so hybrid recurrent/attention models (e.g. Qwen4-35B-A3B) only budget growing KV cache on full-attention layers plus fixed recurrent state (`159.5 MiB` est. vs `169.34 MiB` actual at 8K `q8_0`).
-- **Context & KV controls:** `Auto`–`256K` context presets, `Auto` / `q8_0` / `q4_0` / `f16` KV cache selector right inside **Models**, `q8_0 → q4_0 → f16` fallback ladder, optimization modes (`performance`, `balanced`, `low-memory`, `battery-saver`), partial GPU offload recovery, and hardware-fingerprint-keyed last-known-good config recovery.
-- **Opt-in speculative decoding:** Capability-gated `--spec-type draft-mtp` (`n=1`) and `ngram-mod` in Settings → Engine (kept opt-in because results are model-dependent: `+9%` on `IQ3_XXS`, slower on `IQ2_S`).
-- **Optional pluggable Strata backend:** Runtime discovery (no hardcoded paths), RAM/commit gate, Turing (`sm_75`) flag auto-configuration, pack preparation, managed `serve/server.py` spawning with automatic fallback to `llama-server`, and a **Backend engine** selector in Settings → Engine.
-- **8-model GGUF catalog & split-shard downloads:** Curated models from `1.7B` to `35B-A3B` with multi-quant picking, resumable SHA-256 verified downloads, speed/ETA reporting, and GGUF v2/v3 validation before rename. *(Removed legacy `Gemma 4 12B`, `Ministral 3 14B`, and `Qwen3-Coder 30B-A3B`.)*
-- **Adaptive thinking, vision, discovery & telemetry:** Per-request `enable_thinking` / `reasoning_effort` switching via `/props`, `mmproj` vision projector support, read-only local GGUF scanning (Locode, LM Studio, Hugging Face cache, Ollama hints), local JSON/CSV metrics store, redacted diagnostic exports, and off-UI-thread Rust hardware monitor.
+### Shipped in Native Rust Core Cutover *(Post-`v0.5.0` `main`)*
+- **Shared 3-crate native Rust architecture (`locode-core`, `locode-cli`, `locode-desktop`):** Replaced the Node.js agent backend, CLI, and sidecar IPC with an in-process Rust core shared by the standalone `locode.exe` (`12.65 MiB`) and Tauri desktop app (`locode-desktop.exe`, `23.56 MiB`). Eliminated `node.exe`, `agent.mjs`, and `node_modules/` from `desktop/src-tauri/agent/` (`llama/` `b13598` only). Legacy `src/` and `desktop/*.ts` are temporarily retained for one release as reference.
+- **Full agent & tool parity:** Ported all 64 `src/**/*.ts` and 23 `desktop/*.ts` modules (87/87 feature parity items), including cached `RepoMapGenerator` in Turn 1 prompts, Windows `\\?\` prefix stripping, anti-procrastination nudge, project-only skill discovery in `AgentLoop`, compaction gating, `oxc_parser 0.164` pre-write syntax rollback in `multi_edit_file`, hardened `TestAssertionGuard` (blocking tautological `assert.equal` / `assert.strictEqual` / `assert.deepEqual` / `expect` literals), durable journal `--resume` safety, ConPTY terminal (`portable-pty`), and Win32 Job Object cleanup.
+- **Automatic stale-flag migration & Engine Reset:** One-shot migration strips legacy `--moe-cache-fit` / `--moe-cache-cpu-share` / `--n-cpu-moe 41` / `-b 2048 -ub 2048` overrides from saved `localStorage` so `autotune.rs` takes over automatically, plus a **Reset to Auto** button in Model settings.
 
-### Desktop Workspace, Context & Agent Intelligence
-- **OpenCode-grade Context Inspector:** Live reconciled Session vs Setup token breakdown, treemap, added-over-time chart, cache hit %, top items, compaction dividers, raw prompt preview, and export.
-- **Zero-VRAM hybrid vector search:** Pure-TypeScript incremental index (`LocalVectorIndex` + `semantic_search` tool) combining BM25, sparse hashed trigram TF-IDF, and optional pluggable embeddings with RRF fusion — **0 MB GPU VRAM**.
-- **Prompt, rules & memory UI + Plan panel:** Reusable prompt templates, editable `LOCODE.md` / `AGENTS.md` rules with live token counts, `ProjectMemory` inspection/cleanup, interactive editable plan approval, verification report, and clickable Problems navigation.
-- **Explorer, editor, diffs, Git & terminal:** `.gitignore`-aware file tree (CRUD, pinned files, reveal-in-Explorer, global search & replace), editable multi-tab CodeMirror (`Ctrl+S` optimistic concurrency, folding, Find & Replace, Go to line, Markdown/image preview), inline/side-by-side diffs with per-hunk accept/reject, Git panel (branches, stage/unstage, commit + AI/fallback messages, stash, log), multi-tab multi-shell terminal with listening-port chips, split panes, `Ctrl+Shift+P` palette, prompt queueing, and grouped Agent Activity timelines.
-- **Agent modes & editing:** `Auto`, `Ask`, `Plan`, `Build`, `Debug`, `Review`, `Refactor`, `Test`, and `Research` modes with line-range-aware context tracking, multi-strategy edits + `/undo` snapshots, automated verification, and offline edit eval harness (`scripts/local-edit-eval.ts`).
-
-### Security, Reliability & Packaging
-- Windows Job Object cleanup (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), bounded `stderr`/PDH buffers, workspace path containment, safe `execFile` argv calls (no shell interpolation), stripped child env secrets, `extraArgs` denylist, sensitive-file blocks, secret redaction, hardened `readOnly` / destructive-command filters, SSRF defenses, aligned `0.4.0` version metadata, VC++ runtime bundling, embedded WebView2 bootstrapper, per-user NSIS upgrades preserving models/chats, and automated Ubuntu + Windows CI/Release workflows.
+### Shipped in `v0.5.0` & Post-`v0.5.0` `main`
+- **On-demand CUDA runtime manager & UI:** Download, verify, and manage CUDA runtimes independently of desktop releases, with hardened runtime RPC guards, typed bridge methods, and a minimal CUDA runtime row in Engine Settings.
+- **GSQ-RCO catalog & standalone `--ple` Engram support:** Shared `Q8_0` n-gram table catalog support and standalone `--ple` Engram table discovery wired into the local model loader.
+- **Dense FFN `-ot` tensor-spill offload:** Keeps KV cache on GPU by selectively spilling dense FFN tensors when VRAM is tight.
+- **Reproducible 5-task coding benchmark suite:** `scripts/coding-bench.ts` with independent hidden graders and documented apples-to-apples comparisons in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+- **Agent reliability & tool-call recovery:**
+  - Safe glued JSON splitting and fail-closed length truncation in `tool-arguments.ts`.
+  - Real `CLOSED → OPEN → HALF-OPEN → LOCKED` edit oscillation and churn circuit breaker (`recovery-controller.ts`, `turn-executor.ts`) plus `forceActionNow` deadlock fix.
+  - Test output truncation updated to preserve `failing tests:` / `AssertionError` / `FAILURES` blocks.
+  - Prevented follow-up tool calls after text-only replies.
+- **Security & sandbox hardening:** Parent approval enforced in `SubagentRunner` (fail-closed), hardened secret redactor and command filter, `bwrap --tmpfs /tmp` workspace visibility fix on Linux, `npm audit fix`, and explicit documentation of Windows unsandboxed shell limits in [README.md](README.md) and [docs/PRIVACY.md](docs/PRIVACY.md).
+- **Desktop UI polish & maintainability:** Redesigned Settings, dialogs, search, Quick start, streaming UI, diff viewer, Hardware monitor accessibility, ErrorBoundary protection, chat image previews, GPU-composited motion system with reduced-motion support, split `workspace.css` into ordered feature stylesheets, extracted app types/constants/helpers/`MessageRow`, and removed legacy model names.
+- **CI & verification parity:** Added `npm run verify` matching CI checks (typecheck, build, test, sidecar typecheck, desktop build, `cargo test --locked`) and offline-safe web tests.
 
 ---
 
-## Next (`v0.4.0` — Zero-Config Low-VRAM)
+## Previously Shipped
 
-Highest-impact gaps identified from live RTX 4050 testing:
+### `v0.4.0`
+- **Lightweight progressive-disclosure `SKILL.md` loader** (REA compatible) to add reusable skills without bloating the default prompt budget.
+- **`ReviewSession` read-only code review mode** and duplicate-read guard.
+- **Inference defaults & self-healing:** Relaxed balanced defaults, `cpuMoeLayers` override, `strictAccuracy` guard, skipping n-gram tables during scans, KV slot 0 pinning, sorted tool definitions, stabilized system prompt prefix, opt-in `ngram-simple` (off by default), tightened `llama.cpp` sampling, lifted 120s timeout cap with repeated-timeout loop detection, and LKG degraded self-healing.
 
-- **One-click CUDA runtime download & runtime manager:** Download, SHA-256 verify, and update `llama.cpp` CUDA (and optional Strata) runtimes independently of desktop releases so NVIDIA `<16 GB` VRAM users get CUDA hybrid MoE + lazy n-gram + MTP without manual setup.
-- **GSQ-RCO catalog & shared n-gram table support:** Add `ISTA-DASLab` Qwen4-35B-A3B GSQ-RCO (`IQ3_XXS` / `IQ2_S`) with hard-linked shared `Q8_0` n-gram table downloads so each additional quant does not duplicate ~21.7 GB on disk.
-- **Multi-task coding & hardware benchmark suite:** Move beyond single-task comparisons with reproducible coding benchmarks (bug fix, multi-file edit, refactor, test generation) across `4–8 GB`, `8–12 GB`, `12–16 GB` VRAM, `32 GB` RAM (including RAM-resident Strata), AMD/Intel, and CPU-only systems — compared apples-to-apples against OpenCode, Cline, and Aider.
-- **Lightweight skills & plugins loader:** Keep the harness fast and minimal while accepting reusable skills/plugins without bloating the default prompt budget.
+### `v0.3.0`
+- **Bundled offline Windows runtime + custom backends:** Pinned Vulkan `llama.cpp` (`b13598`) and Node sidecar with SHA-256 verification bound to `127.0.0.1`, plus CUDA runtime discovery, custom `llama-server` binaries, Ollama, OpenAI-compatible endpoints, and optional pluggable **Strata** backend (with RAM/commit gate and `sm_75` flag handling).
+- **CUDA hybrid MoE & disk-backed n-gram support:** Automatic `--n-cpu-moe` placement, `--lazy-mode on`, `--load-mode mmap`, `--no-repack`, `--cache-ram 0`, `--fit off`, `--cache-reuse`, Windows commit-charge checks, and accurate hybrid KV accounting (`*.attention.recurrent_layers`).
+- **Context, KV & speculative controls:** `Auto`–`256K` context presets, `Auto` / `q8_0` / `q4_0` / `f16` KV selector, fallback ladder, optimization modes, opt-in `draft-mtp` / `ngram-mod`, and `Strata 0.1.89` comparison on 16 GB RAM.
+- **8-model GGUF catalog & split-shard downloads:** Resumable SHA-256 verified downloads, GGUF v2/v3 validation, `mmproj` vision projector support, adaptive `/props` thinking controls, read-only local GGUF scanning, local JSON/CSV metrics store, redacted diagnostics, and off-UI-thread Rust hardware monitor.
+- **Desktop Workspace, Context & Agent Intelligence:** Context Inspector, zero-VRAM hybrid vector search (`LocalVectorIndex` + `semantic_search`), prompt/rules/memory UI + Plan panel, `.gitignore`-aware file tree, CodeMirror editor, inline/side-by-side diffs, Git panel, multi-tab multi-shell terminal, split panes, command palette, prompt queueing, agent modes, multi-strategy edits + `/undo`, and offline edit eval harness (`scripts/local-edit-eval.ts`).
+- **Security & packaging:** Windows Job Object cleanup (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), bounded `stderr`/PDH buffers, workspace path containment, safe `execFile` argv calls, stripped child env secrets, `extraArgs` denylist, sensitive-file blocks, secret redaction, SSRF defenses, VC++ runtime bundling, embedded WebView2 bootstrapper, per-user NSIS upgrades preserving models/chats, and Ubuntu + Windows CI/Release workflows.
+
+---
+
+## Next / In Progress
+
+- **Expanded hardware & harness benchmark matrix:** Extend `scripts/coding-bench.ts` beyond RTX 4050 6 GB / OpenCode across `8–12 GB` and `12–16 GB` VRAM, `32 GB` RAM (including RAM-resident Strata), AMD/Intel GPUs, and CPU-only systems — and compare against Cline and Aider.
 
 ---
 
@@ -85,4 +101,4 @@ Locode improves fastest with real-world reports. If you hit an OOM, slow prompt 
 - Model name, quantization, KV cache precision, and context window
 - Redacted diagnostic bundle export (when available)
 
-See also: [README](README.md) · [Hardware Guide](docs/HARDWARE_GUIDE.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Privacy & Security](docs/PRIVACY.md)
+See also: [README](README.md) · [Benchmarks](docs/BENCHMARKS.md) · [Hardware Guide](docs/HARDWARE_GUIDE.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Privacy & Security](docs/PRIVACY.md)

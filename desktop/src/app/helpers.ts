@@ -5,7 +5,7 @@ import type { OptimizationModeId } from '../PerfDashboard'
 import type { ThemePref } from '../SettingsPanel'
 import type { ContextBudget } from '../ChatEnhancements'
 import type { ContextInspectorData } from '../ContextInspector'
-import type { AgentMode, Chat, TriggerState } from './types'
+import type { AgentMode, Chat, EngineConfig, TriggerState } from './types'
 import {
   AGENT_MODES,
   DEFAULT_CONTEXT_BUDGET,
@@ -94,6 +94,83 @@ export function saved<T>(key: string, fallback: T): T {
     return JSON.parse(localStorage.getItem(key) || 'null') ?? fallback
   } catch {
     return fallback
+  }
+}
+
+const MOE_CACHE_FIT_MIGRATION_KEY = 'locode.migratedMoeCacheFitV1'
+
+/**
+ * Strips the legacy `--moe-cache-fit` sweep preset flags (which degraded
+ * Qwen4 MoE decode speed and inflated RAM to >15 GB) while preserving any
+ * unrelated user flags verbatim.
+ */
+export function stripStaleMoeCacheFitArgs(raw?: string): {
+  cleaned?: string
+  changed: boolean
+} {
+  if (!raw || !raw.trim()) return { cleaned: undefined, changed: false }
+  const tokens = raw.match(/"[^"]*"|'[^']*'|\S+/g) ?? []
+  const hasMoeCacheFit = tokens.some(
+    (t) => t.split('=')[0].toLowerCase() === '--moe-cache-fit',
+  )
+  if (!hasMoeCacheFit) return { cleaned: raw.trim(), changed: false }
+
+  const kept: string[] = []
+  let changed = false
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]
+    const [rawFlag, inlineVal] = tok.split('=', 2)
+    const flag = rawFlag.toLowerCase()
+
+    if (flag === '--moe-cache-fit') {
+      changed = true
+      continue
+    }
+    if (flag === '--moe-cache-cpu-share') {
+      changed = true
+      if (inlineVal === undefined && i + 1 < tokens.length && !tokens[i + 1].startsWith('-')) {
+        i++
+      }
+      continue
+    }
+    if (flag === '--n-cpu-moe') {
+      const val = inlineVal ?? (i + 1 < tokens.length ? tokens[i + 1] : undefined)
+      if (val === '41') {
+        changed = true
+        if (inlineVal === undefined && i + 1 < tokens.length) i++
+        continue
+      }
+    }
+    if (flag === '-b' || flag === '--batch-size' || flag === '-ub' || flag === '--ubatch-size') {
+      const val = inlineVal ?? (i + 1 < tokens.length ? tokens[i + 1] : undefined)
+      if (val === '2048') {
+        changed = true
+        if (inlineVal === undefined && i + 1 < tokens.length) i++
+        continue
+      }
+    }
+    kept.push(tok)
+  }
+
+  return {
+    cleaned: kept.length > 0 ? kept.join(' ') : undefined,
+    changed,
+  }
+}
+
+export function savedEngine(): EngineConfig {
+  const cfg = saved<EngineConfig>('engine', {})
+  try {
+    if (localStorage.getItem(MOE_CACHE_FIT_MIGRATION_KEY) === '1') return cfg
+    const { cleaned, changed } = stripStaleMoeCacheFitArgs(cfg.extraArgs)
+    const next: EngineConfig = changed ? { ...cfg, extraArgs: cleaned } : cfg
+    if (changed) {
+      localStorage.setItem('engine', JSON.stringify(next))
+    }
+    localStorage.setItem(MOE_CACHE_FIT_MIGRATION_KEY, '1')
+    return next
+  } catch {
+    return cfg
   }
 }
 

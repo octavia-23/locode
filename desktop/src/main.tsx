@@ -148,6 +148,7 @@ import {
   saved,
   savedAgentMode,
   savedContext,
+  savedEngine,
   savedOptimizationMode,
   savedTheme,
   savedThinking,
@@ -217,7 +218,7 @@ function App() {
   const [mentionTrigger, setMentionTrigger] = useState<TriggerState | null>(null)
   const [mentionActiveIdx, setMentionActiveIdx] = useState(0)
   const [config, setConfig] = useState(() => saved('model', defaults))
-  const [engine, setEngine] = useState<EngineConfig>(() => saved<EngineConfig>('engine', {}))
+  const [engine, setEngine] = useState<EngineConfig>(() => savedEngine())
   const [optimizationMode, setOptimizationMode] = useState<OptimizationModeId>(() =>
     savedOptimizationMode(),
   )
@@ -3672,6 +3673,20 @@ function App() {
                     : 'Use the model ID from your provider or local server.'}
                 </p>
                 <div className="actions">
+                  {draft.provider === 'llamacpp' && !draft.endpoint.trim() && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEngineDraft((prev) => ({
+                          serverPath: prev.serverPath,
+                          device: prev.device,
+                        }))
+                      }
+                      title="Clear tuning overrides so Locode autotunes optimal defaults"
+                    >
+                      Reset to Auto
+                    </button>
+                  )}
                   <button type="button" onClick={() => setModal('')}>
                     Cancel
                   </button>

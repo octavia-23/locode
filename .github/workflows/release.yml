@@ -32,8 +32,6 @@ jobs:
             desktop/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop/src-tauri
 
       - name: Verify release version alignment
         shell: pwsh
@@ -41,8 +39,9 @@ jobs:
           $pkg = (Get-Content -Raw package.json | ConvertFrom-Json).version
           $tauri = (Get-Content -Raw desktop/src-tauri/tauri.conf.json | ConvertFrom-Json).version
           $cargo = (Select-String -Path desktop/src-tauri/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
-          if (-not $pkg -or $pkg -ne $tauri -or $pkg -ne $cargo) {
-            throw "Version mismatch: package.json=$pkg, tauri.conf.json=$tauri, Cargo.toml=$cargo"
+          $workspaceCargo = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if (-not $pkg -or $pkg -ne $tauri -or $pkg -ne $cargo -or $pkg -ne $workspaceCargo) {
+            throw "Version mismatch: package.json=$pkg, tauri.conf.json=$tauri, desktop Cargo.toml=$cargo, root Cargo.toml=$workspaceCargo"
           }
           if ("${{ github.ref_type }}" -eq "tag") {
             $tagVersion = "${{ github.ref_name }}".TrimStart('v')
@@ -69,36 +68,50 @@ jobs:
       - name: Build desktop frontend
         run: npm run build
         working-directory: desktop
-      - name: Prepare agent sidecar & build NSIS installer
+      - name: Stage llama.cpp runtime (no Node sidecar) & build NSIS installer
         run: npx tauri build --bundles nsis
         working-directory: desktop
-      - name: Run Rust unit tests
-        run: cargo test --locked
-        working-directory: desktop/src-tauri
+      - name: Build native locode CLI release binary
+        run: cargo build --release -p locode-cli --locked
+      - name: Run Rust workspace tests
+        run: cargo test --workspace --locked
 
-      - name: Generate SHA-256 checksums
+      - name: Stage release artifacts & generate SHA-256 checksums
         shell: pwsh
         run: |
-          $bundleDir = "desktop/src-tauri/target/release/bundle/nsis"
+          $bundleDir = if (Test-Path "target/release/bundle/nsis") {
+            "target/release/bundle/nsis"
+          } else {
+            "desktop/src-tauri/target/release/bundle/nsis"
+          }
           $installers = Get-ChildItem -Path $bundleDir -Filter "*.exe" -File
           if (-not $installers) {
             throw "No NSIS installer found in $bundleDir"
           }
-          $checksumPath = Join-Path $bundleDir "SHA256SUMS.txt"
-          $lines = foreach ($file in $installers) {
+          $cliBin = "target/release/locode.exe"
+          if (-not (Test-Path $cliBin)) {
+            throw "Native CLI binary not found at $cliBin"
+          }
+          $outDir = "release-out"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          Copy-Item -Path $installers.FullName -Destination $outDir -Force
+          Copy-Item -Path $cliBin -Destination $outDir -Force
+          $artifacts = Get-ChildItem -Path $outDir -Filter "*.exe" -File | Sort-Object Name
+          $checksumPath = Join-Path $outDir "SHA256SUMS.txt"
+          $lines = foreach ($file in $artifacts) {
             $hash = (Get-FileHash -Path $file.FullName -Algorithm SHA256).Hash
             "$hash  $($file.Name)"
           }
           Set-Content -Path $checksumPath -Value $lines -Encoding ascii
           Get-Content $checksumPath
 
-      - name: Upload installer artifacts
+      - name: Upload installer & CLI artifacts
         uses: actions/upload-artifact@v4
         with:
           name: locode-windows-nsis
           path: |
-            desktop/src-tauri/target/release/bundle/nsis/*.exe
-            desktop/src-tauri/target/release/bundle/nsis/SHA256SUMS.txt
+            release-out/*.exe
+            release-out/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
 

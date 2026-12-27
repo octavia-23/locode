@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import Markdown, { defaultUrlTransform } from 'react-markdown'
-import { imageMimeFromPath } from '../image-formats'
+import { imageMimeFromPath } from './app/image-formats'
 import mark from '../mark.svg'
 import { workspaceApi } from './bridge'
 

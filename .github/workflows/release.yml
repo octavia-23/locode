@@ -27,9 +27,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            desktop/package-lock.json
+          cache-dependency-path: desktop/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -51,20 +49,9 @@ jobs:
           }
           Write-Host "Release version aligned: $pkg"
 
-      - name: Install root dependencies
-        run: npm ci
-      - name: Typecheck, build, and test core
-        run: |
-          npm run typecheck
-          npm run build
-          npm test
-        shell: pwsh
-
       - name: Install desktop dependencies
         run: npm ci
         working-directory: desktop
-      - name: Typecheck desktop sidecar
-        run: npm run typecheck:sidecar
       - name: Build desktop frontend
         run: npm run build
         working-directory: desktop

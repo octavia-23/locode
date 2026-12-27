@@ -25,7 +25,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
-import { imageMimeFromPath } from '../image-formats'
+import { imageMimeFromPath } from './app/image-formats'
 import {
   Activity,
   Archive,

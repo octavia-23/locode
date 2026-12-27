@@ -824,12 +824,14 @@ mod tests {
         .expect("write bad tsx");
         fs::write(&bad_json, r#"{"a": }"#).expect("write bad json");
 
+        let max_ms = if cfg!(debug_assertions) { 250 } else { 50 };
+
         let ok_res = CodeVerifier::verify_files_fast(&["clean.ts"], &dir);
         assert!(ok_res.passed, "expected clean.ts to pass: {ok_res:?}");
         assert!(ok_res.errors.is_empty());
         assert!(
-            ok_res.duration_ms < 50,
-            "oxc_parser check took {}ms (must be <50ms)",
+            ok_res.duration_ms < max_ms,
+            "oxc_parser check took {}ms (must be <{max_ms}ms)",
             ok_res.duration_ms
         );
 
@@ -839,8 +841,8 @@ mod tests {
         assert_eq!(err_res.errors[0].file, "broken.ts");
         assert_eq!(err_res.errors[0].code.as_deref(), Some("TS_SYNTAX_ERROR"));
         assert!(
-            err_res.duration_ms < 50,
-            "oxc_parser error check took {}ms (must be <50ms)",
+            err_res.duration_ms < max_ms,
+            "oxc_parser error check took {}ms (must be <{max_ms}ms)",
             err_res.duration_ms
         );
 

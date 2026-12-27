@@ -1009,22 +1009,23 @@ fn multi_edit_file_inner(
 
 fn verify_syntax_fast(file_path: &str, content: &str) -> Option<(usize, String)> {
     let lower = file_path.to_ascii_lowercase();
-    if lower.ends_with(".json") {
-        if let Err(err) = serde_json::from_str::<serde_json::Value>(content) {
-            return Some((err.line(), err.to_string()));
-        }
-        return None;
-    }
-
-    if lower.ends_with(".ts")
+    if lower.ends_with(".json")
+        || lower.ends_with(".ts")
         || lower.ends_with(".tsx")
+        || lower.ends_with(".mts")
+        || lower.ends_with(".cts")
         || lower.ends_with(".js")
         || lower.ends_with(".jsx")
         || lower.ends_with(".mjs")
         || lower.ends_with(".cjs")
-        || lower.ends_with(".rs")
-        || lower.ends_with(".go")
     {
+        return crate::agent::verifier::CodeVerifier::verify_content_fast(file_path, content)
+            .into_iter()
+            .next()
+            .map(|diag| (diag.line, diag.message));
+    }
+
+    if lower.ends_with(".rs") || lower.ends_with(".go") {
         return check_balanced_delimiters(content);
     }
 
@@ -1582,6 +1583,53 @@ mod tests {
         assert_eq!(
             updated,
             "\u{feff}export function add(a, b) {\r\n  return a + b;\r\n}\r\n"
+        );
+    }
+
+    #[test]
+    fn multi_edit_file_validate_syntax_uses_oxc_parser_for_balanced_invalid_js() {
+        let tmp = TempDir::new("oxc-balanced-invalid");
+        let calc = tmp.path().join("calc.js");
+        let orig = "export function calc(a, b) {\n  return a + b;\n}\n";
+        fs::write(&calc, orig).expect("write calc.js");
+
+        let mut ctx = FileOpsContext::local(tmp.path());
+        // Balanced delimiters, but invalid JavaScript syntax.
+        let res = multi_edit_file(
+            &MultiEditFileArgs {
+                path: Some("calc.js".to_string()),
+                edits: Some(vec![FlatEditHunk {
+                    path: None,
+                    target_content: "return a + b;".to_string(),
+                    replacement_content: "return a + ;;;".to_string(),
+                }]),
+                validate_syntax: Some(true),
+                ..MultiEditFileArgs::default()
+            },
+            &mut ctx,
+            None,
+        );
+        assert_eq!(
+            res.is_error,
+            Some(true),
+            "expected oxc_parser syntax rejection, got: {}",
+            res.result
+        );
+        assert!(
+            res.result.contains("Syntax error detected"),
+            "unexpected error text: {}",
+            res.result
+        );
+        assert!(
+            res.result
+                .contains("ATOMIC ROLLBACK: 0 files modified on disk"),
+            "missing rollback guarantee: {}",
+            res.result
+        );
+        assert_eq!(
+            fs::read_to_string(&calc).expect("read calc.js"),
+            orig,
+            "calc.js must remain untouched on disk after syntax rejection"
         );
     }
 }

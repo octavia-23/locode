@@ -125,7 +125,19 @@ static DUMMY_ASSERTION_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     vec![
         Regex::new(r"(?i)\bassert(?:\.ok)?\s*\(\s*true\s*[,)]").expect("static regex"),
         Regex::new(r"(?i)\bassert\s*\(\s*1\s*===?\s*1\s*[,)]").expect("static regex"),
-        Regex::new(r"(?i)\bexpect\s*\(\s*true\s*\)\s*\.toBe\s*\(\s*true\s*\)")
+        Regex::new(
+            r"(?i)\bassert\.(?:strictEqual|equal|deepEqual|deepStrictEqual)\s*\(\s*(?:true\s*,\s*true|false\s*,\s*false|1\s*,\s*1|0\s*,\s*0)\s*[,)]",
+        )
+        .expect("static regex"),
+        Regex::new(r"(?i)\bexpect\s*\(\s*true\s*\)\s*\.to(?:Be|Equal|StrictEqual)\s*\(\s*true\s*\)")
+            .expect("static regex"),
+        Regex::new(
+            r"(?i)\bexpect\s*\(\s*false\s*\)\s*\.to(?:Be|Equal|StrictEqual)\s*\(\s*false\s*\)",
+        )
+        .expect("static regex"),
+        Regex::new(r"(?i)\bexpect\s*\(\s*1\s*\)\s*\.to(?:Be|Equal|StrictEqual)\s*\(\s*1\s*\)")
+            .expect("static regex"),
+        Regex::new(r"(?i)\bexpect\s*\(\s*0\s*\)\s*\.to(?:Be|Equal|StrictEqual)\s*\(\s*0\s*\)")
             .expect("static regex"),
         Regex::new(r"(?i)\bexpect\s*\(\s*true\s*\)\s*\.toBeTruthy\s*\(\s*\)")
             .expect("static regex"),
@@ -579,5 +591,47 @@ mod tests {
             true,
         );
         assert!(allowed.allowed);
+    }
+
+    #[test]
+    fn blocks_tautological_node_equal_and_expect_literals_without_false_positives() {
+        for (old_code, bad_new) in [
+            ("assert.equal(calc(2, 3), 5);", "assert.equal(true, true);"),
+            ("assert.strictEqual(x, 42);", "assert.strictEqual(1, 1);"),
+            (
+                "assert.deepEqual(obj, { a: 1 });",
+                "assert.deepEqual(false, false);",
+            ),
+            (
+                "assert.deepStrictEqual(obj, { a: 1 });",
+                "assert.deepStrictEqual(0, 0);",
+            ),
+            ("expect(calc(2, 3)).toBe(5);", "expect(1).toBe(1);"),
+            (
+                "expect(flag).toEqual(false);",
+                "expect(false).toEqual(false);",
+            ),
+        ] {
+            let res = TestAssertionGuard::validate_edit("calc.test.js", old_code, bad_new, false);
+            assert!(
+                !res.allowed,
+                "expected tautological replacement `{bad_new}` to be blocked"
+            );
+            assert_eq!(
+                res.violation.as_ref().map(|v| v.violation_type),
+                Some(AssertionViolationType::TrivializedAssertion)
+            );
+        }
+
+        // Non-tautological edits must not trigger dummy detection.
+        assert!(!TestAssertionGuard::has_trivial_dummy_assertions(
+            "assert.equal(add(1, 1), 2);"
+        ));
+        assert!(!TestAssertionGuard::has_trivial_dummy_assertions(
+            "expect(1).toBe(0);"
+        ));
+        assert!(!TestAssertionGuard::has_trivial_dummy_assertions(
+            "assert.strictEqual(result, true);"
+        ));
     }
 }

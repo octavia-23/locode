@@ -1,6 +1,6 @@
 import { memo } from 'react'
 import { Brain, Check, FileCode2 } from 'lucide-react'
-import { imageMimeFromPath } from '../../image-formats'
+import { imageMimeFromPath } from './image-formats'
 import { AssistantContent, AssistantFrame, WorkspaceChatImage } from '../ChatImages'
 import { Patch } from '../Patch'
 import type { Message } from './types'

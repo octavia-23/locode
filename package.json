@@ -1,55 +1,22 @@
 {
   "name": "locode",
-  "version": "0.5.0",
-  "description": "Local-first AI coding assistant powered by local GGUF models (llama.cpp), Ollama, and optional cloud providers",
-  "type": "module",
-  "main": "./dist/index.js",
-  "bin": {
-    "locode": "./dist/cli.js"
-  },
+  "version": "0.6.0",
+  "private": true,
+  "description": "Local-first AI coding assistant powered by native Rust core, llama.cpp, Ollama, and optional cloud providers",
   "scripts": {
-    "start": "tsx src/cli.ts",
-    "build": "tsup",
-    "typecheck": "tsc --noEmit",
-    "typecheck:sidecar": "tsc -p tsconfig.sidecar.json --noEmit",
-    "verify": "npm run typecheck && npm run build && npm test && npm run typecheck:sidecar && npm --prefix desktop run build && cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml",
-    "test": "tsx --test tests/**/*.test.ts",
-    "benchmark": "tsx scripts/benchmark.ts"
+    "build": "npm --prefix desktop run build && cargo build --release -p locode-cli --locked",
+    "verify": "cargo fmt --all -- --check && cargo check --workspace --all-targets && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --locked && npm --prefix desktop run build"
   },
   "keywords": [
     "ai",
     "cli",
+    "rust",
     "developer",
-    "claude-code",
     "ollama",
     "qwen",
     "local-llm",
     "coding-agent"
   ],
   "author": "Akshat Yadav",
-  "license": "MIT",
-  "dependencies": {
-    "@inquirer/prompts": "^8.7.2",
-    "@modelcontextprotocol/sdk": "^1.30.1",
-    "chalk": "^5.6.2",
-    "cli-highlight": "^2.1.11",
-    "commander": "^15.0.0",
-    "diff": "^9.0.0",
-    "esbuild": "^0.27.7",
-    "execa": "^10.0.1",
-    "fast-glob": "^3.3.3",
-    "ignore": "^7.0.10",
-    "marked": "^15.0.12",
-    "marked-terminal": "^7.3.0",
-    "ollama": "^0.6.3",
-    "ora": "^9.4.1",
-    "undici": "^8.11.2"
-  },
-  "devDependencies": {
-    "@types/diff": "^7.0.2",
-    "@types/node": "^26.6.3",
-    "tsup": "^8.5.1",
-    "tsx": "^4.23.15",
-    "typescript": "^7.0.2"
-  }
+  "license": "MIT"
 }

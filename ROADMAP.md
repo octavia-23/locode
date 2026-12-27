@@ -8,9 +8,9 @@ Locode's goal is to get the **best possible performance and reliability out of A
 
 ---
 
-## Current Release: `v0.5.0` *(plus active post-`v0.5.0` `main`)*
+## Current Release: `v0.6.0` *(Native Rust Core)*
 
-See the [v0.5.0 release notes](https://github.com/octavia-23/locode/releases/tag/v0.5.0) for the installer and checksums, and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full reproducible benchmark methodology and results.
+See the [v0.6.0 release](https://github.com/octavia-23/locode/releases/tag/v0.6.0) for the sidecar-free installer, standalone `locode.exe`, and checksums, and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full reproducible benchmark methodology and results. The legacy TypeScript/Node `v0.5.0` codebase is preserved on branch [`backup/typescript-v0.5.0`](https://github.com/octavia-23/locode/tree/backup/typescript-v0.5.0).
 
 ### Verified Benchmarks & Hardware Results (RTX 4050 Laptop, 6 GB VRAM, `i5-13420H`, 16 GB RAM, Windows 11)
 - **Locode vs. OpenCode `v2.2.7`** (`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, `llama-b13598` CUDA 12.4, `-c 65536`, `q4_0` KV, `--n-cpu-moe 34`, thinking strictly **off**):
@@ -28,8 +28,8 @@ See the [v0.5.0 release notes](https://github.com/octavia-23/locode/releases/tag
   - **High-reasoning live comparison (`768` tok):** optimal `--n-cpu-moe 34 -b 512 -ub 128` achieved **19.62 tok/s** (`41.1` prompt tok/s, `40.4 s`) vs. legacy saved `--moe-cache-fit --n-cpu-moe 41 -b 2048 -ub 2048` (`16.89 tok/s`, `16.9` prompt tok/s, `48.6 s`).
   - **Footprint & startup:** `114.81 MiB` Node sidecar eliminated · desktop payload excl. `llama/` **22.41–23.56 MiB** (`-82.1%`) · NSIS installer **22.01 MiB** (`-54.9%` vs. v0.4.0's `48.83 MiB`) · CLI `--version` **8.4 ms** (~128–372× faster) · CLI `--help` PeakWS **5.49 MiB** (~19.6× lower).
 
-### Shipped in Native Rust Core Cutover *(Post-`v0.5.0` `main`)*
-- **Shared 3-crate native Rust architecture (`locode-core`, `locode-cli`, `locode-desktop`):** Replaced the Node.js agent backend, CLI, and sidecar IPC with an in-process Rust core shared by the standalone `locode.exe` (`12.65 MiB`) and Tauri desktop app (`locode-desktop.exe`, `23.56 MiB`). Eliminated `node.exe`, `agent.mjs`, and `node_modules/` from `desktop/src-tauri/agent/` (`llama/` `b13598` only). Legacy `src/` and `desktop/*.ts` are temporarily retained for one release as reference.
+### Shipped in `v0.6.0` — Native Rust Core Rewrite
+- **Shared 3-crate native Rust architecture (`locode-core`, `locode-cli`, `locode-desktop`):** Replaced the Node.js agent backend, CLI, and sidecar IPC with an in-process Rust core shared by the standalone `locode.exe` (`12.65 MiB`) and Tauri desktop app (`locode-desktop.exe`, `23.56 MiB`). Eliminated `node.exe`, `agent.mjs`, and `node_modules/` from `desktop/src-tauri/agent/` (`llama/` `b13598` only). Legacy TypeScript backend files were removed from `main` after cutover and remain preserved on `backup/typescript-v0.5.0`.
 - **Full agent & tool parity:** Ported all 64 `src/**/*.ts` and 23 `desktop/*.ts` modules (87/87 feature parity items), including cached `RepoMapGenerator` in Turn 1 prompts, Windows `\\?\` prefix stripping, anti-procrastination nudge, project-only skill discovery in `AgentLoop`, compaction gating, `oxc_parser 0.164` pre-write syntax rollback in `multi_edit_file`, hardened `TestAssertionGuard` (blocking tautological `assert.equal` / `assert.strictEqual` / `assert.deepEqual` / `expect` literals), durable journal `--resume` safety, ConPTY terminal (`portable-pty`), and Win32 Job Object cleanup.
 - **Automatic stale-flag migration & Engine Reset:** One-shot migration strips legacy `--moe-cache-fit` / `--moe-cache-cpu-share` / `--n-cpu-moe 41` / `-b 2048 -ub 2048` overrides from saved `localStorage` so `autotune.rs` takes over automatically, plus a **Reset to Auto** button in Model settings.
 

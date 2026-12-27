@@ -39,13 +39,14 @@ import {
   saveApiKeyToGlobalEnv,
   getEnvKeyNameForProvider
 } from './utils/config.js';
+import { LOCODE_VERSION } from './version.js';
 
 const program = new Command();
 
 program
   .name('locode')
   .description('Local-First AI Developer CLI (Node.js & Local LLM)')
-  .version('0.4.0')
+  .version(LOCODE_VERSION)
   .argument('[prompt...]', 'Initial coding instruction to execute')
   .option('-m, --model <name>', 'Model to use (or alias for local TurboQuant model)')
   .option('-p, --provider <type>', 'Provider: gemini | anthropic | apinex | openai | openrouter | groq | nim | nvidia | llamacpp | ollama | lmstudio | vllm')

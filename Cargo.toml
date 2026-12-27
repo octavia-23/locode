@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/locode-core",
+    "crates/locode-cli",
+    "desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.5.0"
+edition = "2021"
+license = "MIT"
+authors = ["Akshat Yadav"]
+
+[workspace.dependencies]
+base64 = "0.23"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+oxc_allocator = "0.164"
+oxc_parser = "0.164"
+oxc_span = "0.164"
+portable-pty = "0.9"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "fs", "net"] }
+url = "2"
+
+[profile.dev]
+debug = 0

@@ -1257,9 +1257,7 @@ pub fn has_shell_output_redirection(cmd: &str) -> bool {
         }
         if !in_single && !in_double && b == b'>' {
             if bytes.get(i + 1) == Some(&b'&')
-                && bytes
-                    .get(i + 2)
-                    .is_some_and(|c| matches!(c, b'0' | b'1' | b'2'))
+                && bytes.get(i + 2).is_some_and(|c| matches!(c, b'0'..=b'2'))
             {
                 i += 3;
                 continue;

@@ -38,6 +38,7 @@ use locode_core::runtime::profiles::{
     default_qwen_model_path, resolve_profile_config, resolve_profile_for_hardware,
     InferenceProfileName,
 };
+use locode_core::security::strip_verbatim_prefix;
 use locode_core::tools::index::canonical_tool_schemas;
 use locode_core::types::{AgentContext, AgentMode, CommandProgress, ProviderType};
 use locode_core::LOCODE_VERSION;
@@ -438,7 +439,7 @@ impl CliRuntime {
             Some(d) => PathBuf::from(d),
             None => std::env::current_dir().map_err(|e| format!("failed to resolve cwd: {e}"))?,
         };
-        let cwd = cwd.canonicalize().unwrap_or(cwd);
+        let cwd = strip_verbatim_prefix(&cwd.canonicalize().unwrap_or(cwd));
 
         let _ = load_environment_variables(&cwd);
 

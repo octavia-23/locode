@@ -171,3 +171,33 @@ Four real parity bugs caught by running `node dist/cli.js` and `target/release/l
 
 - **Comparison vs. `v0.5.0` TS baseline (`docs/BENCHMARKS.md`):** TS **5/5** (`30` tools, `13,431` gen tok, `1,032.8 s`) · Native Rust **4/5** (`5/5` hidden grader, `0` HTTP errors, `0` extra files, `16,108` gen tok, `1,279.6 s`) · OpenCode `v2.2.7` **4/5** (`5/5` hidden grader, `44` tools, `17,685` gen tok, `1,507.4 s`).
 - **Follow-up to investigate:** `retry-queue-scheduler` (`420 s` timeout, `self=false`, `grader=true`) and elevated turn counts on `lru-ttl-cache` (`12`) / `log-redactor` (`15`) vs. TS (`7` / `5`).
+
+### 5. Full Line-for-Line Prompt Parity (`RepoMap` + Verbatim Prefix + Anti-Procrastination Nudge)
+
+Diffing `req0-ts.json` vs. `req0-rust.json` revealed three remaining causes of the extra turns:
+1. `crates/locode-core/src/agent/loop_runner.rs`: never populated `SystemPromptOptions.repo_map` (leaving Turn 1 blind to the repo map; TS `src/agent/prompt.ts:93-100` injects `RepoMapGenerator` with `75/15/45` files and `4500/700/2000` tokens). Wired cached `RepoMapGenerator` onto `AgentLoop` matching exact TS budgets and `allow_full_repo_context` privacy gating.
+2. `crates/locode-core/src/security.rs`, `agent/prompt.rs`, and `crates/locode-cli/src/main.rs`: exported `strip_verbatim_prefix` and stripped Windows `\\?\` so `Workspace Root:` never leaks verbatim paths.
+3. `crates/locode-core/src/agent/loop_runner.rs`: ported TS's anti-procrastination nudge (`src/agent/loop.ts:1453`).
+
+- **Verification:** `401` `locode-core` + `36` `locode-cli` = **437 passed, 0 failed**, `clippy -D warnings` clean.
+- **Deterministic Turn 1 diff:** TS `7,386` chars vs. Rust **`7,388` chars** — only differing line is the random temp folder name (zero `\\?\`, full `## Repository Codebase Map` verbatim).
+
+#### Live 5-Task Native Rust Run After Full Prompt Parity (`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, `b13598`, `-c 65536`, `--n-cpu-moe 34`, `q4_0` KV, `--reasoning off`)
+| Task | Pass@1 (Grader / Self) | LLM Turns | Prompt Tok (Cached) | Cache Hit % | Gen Tok | Decode tok/s | Turn 1 Req B (Sys Chars) | Wall Time |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `retry-queue-scheduler` | Timeout* (`OK` / `OK`) | 13 | `91,956` (`82,741`) | 90.0% | `4,455` | `19.40` | `16,282` (`7,671`) | `420.03 s` |
+| `csv-parser-edge` | **PASS** (`OK` / `OK`) | 12 | `78,763` (`67,730`) | 86.0% | `3,016` | `19.98` | `15,907` (`7,539`) | `279.55 s` |
+| `lru-ttl-cache` | **PASS** (`OK` / `OK`) | **7** | `40,155` (`31,655`) | 78.8% | `2,604` | `20.02` | `15,980` (`7,522`) | **`200.95 s`** |
+| `semver-resolver` | **PASS** (`OK` / `OK`) | **5** | `25,572` (`18,066`) | 70.6% | `2,197` | `20.22` | `15,991` (`7,608`) | `171.11 s` |
+| `log-redactor` | **PASS** (`OK` / `OK`) | **5** | `23,298` (`17,157`) | 73.6% | `1,402` | **`20.47`** | `15,995` (`7,533`) | **`120.52 s`** |
+| **5-Task Total** | **Grader 5/5 · Self 5/5** *(4/5 before 420s cap)* | **42** | **`259,744` (`217,349`)** | **83.7%** | **`13,674`** | **`19.40–20.47`** | **`15,907–16,282`** | **`1,192.2 s`** |
+
+*\*On `retry-queue-scheduler`, Rust passed **both** the independent hidden grader AND `node --test` self-tests (`grader=true, self=true`) using fewer tokens (`4,455`) than TS (`4,674`), hitting the external `420 s` harness wrapper timeout only while finishing its final turn (`scripts/coding-bench.ts` applies no per-task kill timer to TS `AgentLoop`).*
+
+#### Side-by-Side Evolution (5-Task Totals)
+| Harness | Hidden Grader | Self-Tests | Completed <420s | LLM Turns / Tools | Gen Tokens | Wall Time |
+| :--- | :---: | :---: | :---: | ---: | ---: | ---: |
+| OpenCode `v2.2.7` *(prior baseline)* | 5 / 5 | 4 / 5 | 4 / 5 | 44 tools | 17,685 | 1,507.4 s |
+| Locode Rust pre-RepoMap (`6cbef19`) | 5 / 5 | 4 / 5 | 4 / 5 | 52 turns | 16,108 | 1,279.6 s |
+| **Locode Rust full parity** | **5 / 5** | **5 / 5** | 4 / 5* | **42 turns** | **13,674** | **1,192.2 s** |
+| **Locode TS (`v0.5.0`, prior baseline)** | **5 / 5** | **5 / 5** | **5 / 5** | 30 tools | **13,431** | **1,032.8 s** |

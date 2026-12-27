@@ -13,6 +13,7 @@ use crate::agent::context::{
 };
 use crate::agent::mentions::resolve_file_mentions;
 use crate::agent::prompt::{build_system_prompt, SystemPromptOptions};
+use crate::agent::repomap::RepoMapGenerator;
 use crate::agent::review::{is_review_tool, ReviewSession};
 use crate::agent::skills::{
     discover_skills, format_skills_index, DiscoverSkillsOptions, DiscoveredSkill,
@@ -382,6 +383,7 @@ pub struct AgentLoop {
     last_prompt_key: String,
     small_model_history: Vec<ToolCallRecord>,
     discovered_skills: Vec<DiscoveredSkill>,
+    repo_map_gen: RepoMapGenerator,
     state: ExecutionState,
     event_sink: Option<AgentEventSink>,
     prompt_handler: Option<Arc<dyn PromptHandler>>,
@@ -541,6 +543,7 @@ impl AgentLoop {
             last_prompt_key: String::new(),
             small_model_history: Vec::new(),
             discovered_skills: Vec::new(),
+            repo_map_gen: RepoMapGenerator::new(cwd),
             state: ExecutionState::Idle,
             event_sink,
             prompt_handler,
@@ -1764,6 +1767,39 @@ impl AgentLoop {
                     continue;
                 }
 
+                // Anti-Procrastination Nudge (matches TS loop.ts:1453):
+                // If user requested code modification on a local model, but model only returned text without edits.
+                if review.is_none()
+                    && can_nudge_tools
+                    && !is_cloud
+                    && task_requests_mod
+                    && !has_modified_code
+                    && read_step_count >= 1
+                    && !progress.action_nudge_given
+                {
+                    progress.action_nudge_given = true;
+                    self.emit(AgentEvent::Warning {
+                        message: "Model described modifications without invoking edit tools. Nudging to apply changes...".to_string(),
+                    });
+                    self.messages.push(ChatMessage {
+                        role: MessageRole::Assistant,
+                        content: outcome.raw_content.clone(),
+                        images: None,
+                        name: None,
+                        tool_call_id: None,
+                        tool_calls: None,
+                    });
+                    self.messages.push(ChatMessage {
+                        role: MessageRole::User,
+                        content: "[ACTION DIRECTIVE] Do not just describe the plan or findings. Please execute 'edit_file' or 'write_file' now to apply these concrete changes to the codebase.".to_string(),
+                        images: None,
+                        name: None,
+                        tool_call_id: None,
+                        tool_calls: None,
+                    });
+                    continue;
+                }
+
                 // Commit assistant final text message
                 let assistant_text = if let Some(ref rev) = review {
                     let report = rev.report(None);
@@ -2354,6 +2390,41 @@ impl AgentLoop {
         let project_memory_summary = self.ensure_project_memory_loaded();
         let effective_mode = mode.or(self.pinned_mode).or(self.active_mode);
         let skills_index = format_skills_index(&self.discovered_skills);
+        let repo_map = if allow_full_repo {
+            let max_files = if is_cloud {
+                75
+            } else if compact {
+                15
+            } else {
+                45
+            };
+            let max_tokens = if is_cloud {
+                4500
+            } else if compact {
+                700
+            } else {
+                2000
+            };
+            let focus_owned: Vec<String> =
+                self.context_engine.get_task_state().relevant_files.clone();
+            let focus_refs: Vec<&str> = focus_owned.iter().map(String::as_str).collect();
+            let map = self.repo_map_gen.generate_map(
+                max_files,
+                max_tokens,
+                if focus_refs.is_empty() {
+                    None
+                } else {
+                    Some(&focus_refs)
+                },
+            );
+            if map.trim().is_empty() {
+                None
+            } else {
+                Some(map)
+            }
+        } else {
+            None
+        };
         let opts = SystemPromptOptions {
             mode: effective_mode,
             project_memory_summary: if project_memory_summary.is_empty() {
@@ -2361,6 +2432,7 @@ impl AgentLoop {
             } else {
                 Some(project_memory_summary.clone())
             },
+            repo_map,
             skills_index: if skills_index.is_empty() {
                 None
             } else {
@@ -3168,6 +3240,89 @@ mod tests {
             0,
             "lightweight [Superseded] dedup under 64K budget must NOT emit Compacted"
         );
+        let updated = fs::read_to_string(tmp.0.join("hello.js")).expect("read");
+        assert!(updated.contains("return a + b;"));
+    }
+
+    #[tokio::test]
+    async fn e2e_system_prompt_includes_repo_map_and_strips_verbatim_prefix() {
+        let tmp = TempDir::new("repomap_prompt");
+        fs::write(
+            tmp.0.join("math.js"),
+            "export function add(a, b) {\n  return a + b;\n}\n",
+        )
+        .expect("write math.js");
+
+        let mut ctx = base_ctx(&tmp, true, Some(false));
+        #[cfg(windows)]
+        {
+            ctx.cwd = format!(r"\\?\{}", tmp.0.display());
+        }
+        let provider = Arc::new(ScriptedProvider::new(vec![text_resp("Done.")]));
+        let mut agent = AgentLoop::new(ctx, Some(provider), None, None);
+        agent.init().await.expect("init");
+
+        let sys_prompt = agent.messages()[0].content.clone();
+        assert!(
+            sys_prompt.contains("Repository Codebase Map"),
+            "local system prompt must include Repository Codebase Map, got:\n{sys_prompt}"
+        );
+        assert!(sys_prompt.contains("math.js"));
+        assert!(sys_prompt.contains("add"));
+        assert!(
+            !sys_prompt.contains(r"\\?\"),
+            "system prompt must never leak Windows verbatim prefix"
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_anti_procrastination_nudge_fires_once_after_read_without_edit() {
+        let tmp = TempDir::new("action_nudge");
+        fs::write(
+            tmp.0.join("hello.js"),
+            "export function add(a, b) {\n  return a - b;\n}\n",
+        )
+        .expect("write hello.js");
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            tool_call_resp("view_file", json!({ "path": "hello.js" }), "c1"),
+            text_resp("The bug is on line 2: replace minus with plus."),
+            tool_call_resp(
+                "edit_file",
+                json!({
+                    "path": "hello.js",
+                    "target_content": "return a - b;",
+                    "replacement_content": "return a + b;"
+                }),
+                "c2",
+            ),
+            text_resp("Applied fix to hello.js."),
+        ]));
+
+        let nudged = Arc::new(AtomicUsize::new(0));
+        let nc = Arc::clone(&nudged);
+        let sink: AgentEventSink = Arc::new(move |evt| {
+            if let AgentEvent::Warning { message } = evt {
+                if message.contains("without invoking edit tools") {
+                    nc.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+
+        let mut agent = AgentLoop::new(
+            base_ctx(&tmp, true, Some(false)),
+            Some(provider),
+            Some(sink),
+            None,
+        );
+        agent.set_skip_auto_verification(true);
+        agent.init().await.expect("init");
+        agent
+            .run("Fix add(a, b) in hello.js.", None)
+            .await
+            .expect("run");
+
+        assert_eq!(nudged.load(Ordering::SeqCst), 1);
         let updated = fs::read_to_string(tmp.0.join("hello.js")).expect("read");
         assert!(updated.contains("return a + b;"));
     }

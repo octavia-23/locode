@@ -381,7 +381,8 @@ pub fn is_git_internal_path(raw_path: &str) -> bool {
         .any(|seg| seg.eq_ignore_ascii_case(".git"))
 }
 
-fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+/// Strips Windows verbatim (`\\?\` / `\\?\UNC\`) path prefixes for clean display and comparisons.
+pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         PathBuf::from(format!(r"\\{rest}"))

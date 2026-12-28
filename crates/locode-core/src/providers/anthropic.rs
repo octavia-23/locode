@@ -284,7 +284,15 @@ impl AnthropicProvider {
                     payload["thinking"] = json!({ "type": "disabled" });
                 }
                 ThinkingOption::Enabled(true) => {
-                    payload["thinking"] = json!({ "type": "enabled", "budget_tokens": 2048 });
+                    let budget = 2048u32;
+                    payload["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
+                    if max_tokens <= budget {
+                        max_tokens = budget.saturating_add(4096);
+                        payload["max_tokens"] = json!(max_tokens);
+                    }
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.remove("temperature");
+                    }
                 }
                 ThinkingOption::Config {
                     kind,
@@ -302,6 +310,9 @@ impl AnthropicProvider {
                         if max_tokens <= budget {
                             max_tokens = budget.saturating_add(4096);
                             payload["max_tokens"] = json!(max_tokens);
+                        }
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.remove("temperature");
                         }
                     }
                 }
@@ -1180,11 +1191,125 @@ mod tests {
 
         let captured = bodies.lock().expect("lock");
         assert_eq!(captured[0]["thinking"], json!({ "type": "disabled" }));
+        assert!(captured[0].get("temperature").is_some());
         assert_eq!(
             captured[1]["thinking"],
             json!({ "type": "enabled", "budget_tokens": 4096 })
         );
         assert!(captured[1]["max_tokens"].as_u64().expect("max_tokens") > 4096);
+        assert!(
+            captured[1].get("temperature").is_none(),
+            "temperature must be omitted when thinking is enabled"
+        );
+    }
+
+    #[test]
+    fn anthropic_thinking_enabled_omits_temperature_and_bumps_max_tokens() {
+        let provider = AnthropicProvider::new(
+            "claude-sonnet-5.5",
+            Some("sk-ant-test".to_string()),
+            Some("http://127.0.0.1:9999".to_string()),
+            200_000,
+        );
+        let msgs = vec![ChatMessage {
+            role: MessageRole::User,
+            content: "solve this carefully".to_string(),
+            images: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }];
+
+        // ThinkingOption::Enabled(true) with max_tokens <= 2048 and explicit temperature
+        let body_bool = provider.build_request_body(
+            &msgs,
+            &[],
+            Some(&ChatOptions {
+                max_tokens: Some(1024),
+                temperature: Some(0.5),
+                thinking: Some(ThinkingOption::Enabled(true)),
+                ..Default::default()
+            }),
+            false,
+        );
+        assert_eq!(
+            body_bool["thinking"],
+            json!({ "type": "enabled", "budget_tokens": 2048 })
+        );
+        assert!(
+            body_bool["max_tokens"].as_u64().expect("max_tokens") > 2048,
+            "max_tokens must exceed budget_tokens (2048), got {}",
+            body_bool["max_tokens"]
+        );
+        assert!(
+            body_bool.get("temperature").is_none(),
+            "temperature must be omitted for ThinkingOption::Enabled(true)"
+        );
+
+        // ThinkingOption::Enabled(true) at exact boundary max_tokens == 2048
+        let body_boundary = provider.build_request_body(
+            &msgs,
+            &[],
+            Some(&ChatOptions {
+                max_tokens: Some(2048),
+                thinking: Some(ThinkingOption::Enabled(true)),
+                ..Default::default()
+            }),
+            false,
+        );
+        assert!(body_boundary["max_tokens"].as_u64().expect("max_tokens") > 2048);
+        assert!(body_boundary.get("temperature").is_none());
+
+        // ThinkingOption::Enabled(true) with large max_tokens keeps it unchanged
+        let body_large = provider.build_request_body(
+            &msgs,
+            &[],
+            Some(&ChatOptions {
+                max_tokens: Some(16_384),
+                thinking: Some(ThinkingOption::Enabled(true)),
+                ..Default::default()
+            }),
+            false,
+        );
+        assert_eq!(body_large["max_tokens"], json!(16_384));
+        assert!(body_large.get("temperature").is_none());
+
+        // ThinkingOption::Config with kind="enabled" and default temperature also omits temperature
+        let body_cfg = provider.build_request_body(
+            &msgs,
+            &[],
+            Some(&ChatOptions {
+                max_tokens: Some(512),
+                thinking: Some(ThinkingOption::Config {
+                    kind: Some("enabled".to_string()),
+                    budget_tokens: None,
+                    effort: None,
+                }),
+                ..Default::default()
+            }),
+            false,
+        );
+        assert_eq!(
+            body_cfg["thinking"],
+            json!({ "type": "enabled", "budget_tokens": 2048 })
+        );
+        assert!(body_cfg["max_tokens"].as_u64().expect("max_tokens") > 2048);
+        assert!(body_cfg.get("temperature").is_none());
+
+        // ThinkingOption::Enabled(false) keeps temperature
+        let body_disabled = provider.build_request_body(
+            &msgs,
+            &[],
+            Some(&ChatOptions {
+                max_tokens: Some(1024),
+                thinking: Some(ThinkingOption::Enabled(false)),
+                ..Default::default()
+            }),
+            false,
+        );
+        assert_eq!(body_disabled["thinking"], json!({ "type": "disabled" }));
+        assert_eq!(body_disabled["max_tokens"], json!(1024));
+        assert_eq!(body_disabled["temperature"], json!(0.2));
     }
 
     #[tokio::test]

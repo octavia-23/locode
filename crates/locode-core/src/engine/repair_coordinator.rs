@@ -14,7 +14,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 
 static TYPECHECK_CMD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(tsc|typecheck|check|lint|py_compile)\b").expect("static regex")
@@ -166,8 +166,7 @@ pub struct RepairEvaluationResult {
 /// and Architect escalation across repair attempts.
 pub struct RepairCoordinator {
     cwd: PathBuf,
-    checkpoint_manager: CheckpointManager,
-    stagnation_detector: StagnationDetector,
+    checkpoint_manager: Arc<Mutex<CheckpointManager>>,
     max_repair_attempts: usize,
     current_repair_attempts: usize,
 }
@@ -183,18 +182,15 @@ pub struct RepairRunRequest<'a> {
 impl RepairCoordinator {
     pub fn new(
         cwd: impl Into<PathBuf>,
-        checkpoint_manager: Option<CheckpointManager>,
-        stagnation_detector: Option<StagnationDetector>,
+        checkpoint_manager: Option<Arc<Mutex<CheckpointManager>>>,
         max_repair_attempts: usize,
     ) -> Self {
         let cwd = cwd.into();
-        let checkpoint_manager =
-            checkpoint_manager.unwrap_or_else(|| CheckpointManager::new(cwd.clone()));
-        let stagnation_detector = stagnation_detector.unwrap_or_default();
+        let checkpoint_manager = checkpoint_manager
+            .unwrap_or_else(|| Arc::new(Mutex::new(CheckpointManager::new(cwd.clone()))));
         Self {
             cwd,
             checkpoint_manager,
-            stagnation_detector,
             max_repair_attempts,
             current_repair_attempts: 0,
         }
@@ -212,22 +208,16 @@ impl RepairCoordinator {
         self.current_repair_attempts = 0;
     }
 
-    pub fn stagnation_detector(&self) -> &StagnationDetector {
-        &self.stagnation_detector
-    }
-
-    pub fn stagnation_detector_mut(&mut self) -> &mut StagnationDetector {
-        &mut self.stagnation_detector
-    }
-
     /// Runs verification, persists `verification_completed` to `journal` (when supplied),
-    /// tracks stagnation signals, and coordinates Architect escalation.
+    /// tracks stagnation signals on the shared `stagnation_detector`, and coordinates
+    /// repair-attempt limits and Architect escalation.
     pub fn run_verification_and_diagnosis(
         &mut self,
         request: &RepairRunRequest<'_>,
         verifier: &dyn CodeVerifierRunner,
         architect: &dyn ArchitectDiagnoser,
         journal: Option<&mut ExecutionJournal>,
+        stagnation_detector: &mut StagnationDetector,
     ) -> RepairEvaluationResult {
         let v_result = verifier.run(&self.cwd);
 
@@ -254,7 +244,7 @@ impl RepairCoordinator {
         let current_ws = StagnationDetector::compute_workspace_fingerprint(&self.cwd);
         let mut norm_args = Map::new();
         norm_args.insert("command".to_string(), Value::String(cmd_str.clone()));
-        self.stagnation_detector.record_step(SignalHistoryRecord {
+        stagnation_detector.record_step(SignalHistoryRecord {
             turn: request.step_count,
             tool_call_id: format!(
                 "verify-{}-{}",
@@ -319,10 +309,26 @@ impl RepairCoordinator {
         // Failure path
         self.current_repair_attempts += 1;
 
-        let stag_diag = self.stagnation_detector.diagnose();
+        if self.current_repair_attempts > self.max_repair_attempts {
+            return RepairEvaluationResult {
+                passed: false,
+                should_continue: false,
+                status: RepairStatus::StagnationHalt,
+                v_result: Some(v_result),
+                feedback_directive: None,
+                architect_diagnosis: None,
+                reason: Some(format!(
+                    "Maximum repair attempts exceeded ({} > {}). Halting cleanly with verification failure evidence.",
+                    self.current_repair_attempts, self.max_repair_attempts
+                )),
+                journal_error,
+            };
+        }
+
+        let stag_diag = stagnation_detector.diagnose();
         if stag_diag.stagnated {
-            let rec_attempts = self.stagnation_detector.increment_recovery_attempts();
-            if rec_attempts > self.stagnation_detector.thresholds().max_recovery_attempts {
+            let rec_attempts = stagnation_detector.increment_recovery_attempts();
+            if rec_attempts > stagnation_detector.thresholds().max_recovery_attempts {
                 return RepairEvaluationResult {
                     passed: false,
                     should_continue: false,
@@ -337,9 +343,8 @@ impl RepairCoordinator {
                 };
             }
 
-            let directive = self
-                .stagnation_detector
-                .build_recovery_directive(request.user_input, &stag_diag);
+            let directive =
+                stagnation_detector.build_recovery_directive(request.user_input, &stag_diag);
             return RepairEvaluationResult {
                 passed: false,
                 should_continue: true,
@@ -402,7 +407,13 @@ The modifications introduced compilation, syntax, or test errors. Analyze the st
     }
 
     pub fn rollback_to_checkpoint(&mut self) -> UndoResult {
-        self.checkpoint_manager.undo()
+        match self.checkpoint_manager.lock() {
+            Ok(mut cm) => cm.undo(),
+            Err(_) => UndoResult {
+                success: false,
+                message: "Checkpoint manager lock poisoned.".to_string(),
+            },
+        }
     }
 }
 
@@ -555,12 +566,13 @@ mod tests {
         let mut journal = ExecutionJournal::new(ExecutionJournalOptions::new(&dir), redactor);
         journal.init().expect("journal init");
 
-        let detector = StagnationDetector::new(StagnationThresholds {
+        let mut detector = StagnationDetector::new(StagnationThresholds {
             max_unchanged_failures: 3,
             max_recovery_attempts: 1,
             ..Default::default()
         });
-        let mut coord = RepairCoordinator::new(&dir, None, Some(detector), 3);
+        // Set max_repair_attempts above the 6 failure cycles so stagnation halt is exercised.
+        let mut coord = RepairCoordinator::new(&dir, None, 10);
         let arch = StubArchitect("ROOT CAUSE: missing field");
 
         // 1st failure -> standard repair feedback
@@ -581,6 +593,7 @@ mod tests {
             &v1,
             &arch,
             Some(&mut journal),
+            &mut detector,
         );
         assert_eq!(r1.status, RepairStatus::RepairFeedback);
         assert!(r1.should_continue);
@@ -604,6 +617,7 @@ mod tests {
             &v2,
             &arch,
             Some(&mut journal),
+            &mut detector,
         );
         assert_eq!(r2.status, RepairStatus::ArchitectEscalated);
         assert_eq!(
@@ -652,6 +666,7 @@ mod tests {
             &v_same,
             &arch,
             Some(&mut journal),
+            &mut detector,
         );
         let _ = coord.run_verification_and_diagnosis(
             &RepairRunRequest {
@@ -663,6 +678,7 @@ mod tests {
             &v_same,
             &arch,
             Some(&mut journal),
+            &mut detector,
         );
         let r5 = coord.run_verification_and_diagnosis(
             &RepairRunRequest {
@@ -674,6 +690,7 @@ mod tests {
             &v_same,
             &arch,
             Some(&mut journal),
+            &mut detector,
         );
         assert_eq!(r5.status, RepairStatus::RepairFeedback);
         assert!(r5
@@ -690,6 +707,7 @@ mod tests {
             &v_same,
             &arch,
             Some(&mut journal),
+            &mut detector,
         );
         assert_eq!(r6.status, RepairStatus::StagnationHalt);
         assert!(!r6.should_continue);
@@ -723,6 +741,7 @@ mod tests {
             &v_nr,
             &arch,
             Some(&mut journal),
+            &mut detector,
         );
         assert_eq!(r_nr.status, RepairStatus::NotRun);
         assert!(!r_nr.should_continue);
@@ -746,6 +765,7 @@ mod tests {
             &v_pass,
             &arch,
             Some(&mut journal),
+            &mut detector,
         );
         assert_eq!(r_pass.status, RepairStatus::Passed);
         assert!(r_pass.passed);
@@ -763,7 +783,8 @@ mod tests {
         let dir = temp_dir("locode-repair-ro-journal");
         let ctx = test_ctx(&dir);
         let mut ro_journal = ExecutionJournal::open_read_only(ExecutionJournalOptions::new(&dir));
-        let mut coord = RepairCoordinator::new(&dir, None, None, 3);
+        let mut coord = RepairCoordinator::new(&dir, None, 3);
+        let mut detector = StagnationDetector::default();
         let v = QueueVerifier(RefCell::new(VecDeque::from([VerifierOutcome {
             status: VerificationStatus::Passed,
             passed: true,
@@ -782,9 +803,152 @@ mod tests {
             &v,
             &arch,
             Some(&mut ro_journal),
+            &mut detector,
         );
         assert!(res.passed);
         assert!(res.journal_error.is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforces_max_repair_attempts_and_resets_cleanly() {
+        let dir = temp_dir("locode-repair-max-attempts");
+        let ctx = test_ctx(&dir);
+        let mut detector = StagnationDetector::new(StagnationThresholds {
+            max_unchanged_failures: 1,
+            max_recovery_attempts: 5,
+            ..Default::default()
+        });
+        let mut coord = RepairCoordinator::new(&dir, None, 2);
+        let arch = StubArchitect("fix root cause");
+        let fail = |msg: &str| VerifierOutcome {
+            status: VerificationStatus::Failed,
+            passed: false,
+            command: Some("cargo test".to_string()),
+            error_output: Some(msg.to_string()),
+            reason: None,
+        };
+
+        // Attempts 1 and 2 are permitted (<= 2)
+        let v = QueueVerifier(RefCell::new(VecDeque::from([
+            fail("err 1"),
+            fail("err 2"),
+            fail("err 3"),
+        ])));
+        let r1 = coord.run_verification_and_diagnosis(
+            &RepairRunRequest {
+                user_input: "fix",
+                step_count: 1,
+                recent_messages: &[],
+                context: &ctx,
+            },
+            &v,
+            &arch,
+            None,
+            &mut detector,
+        );
+        assert!(r1.should_continue);
+        assert_eq!(coord.repair_attempts(), 1);
+
+        let r2 = coord.run_verification_and_diagnosis(
+            &RepairRunRequest {
+                user_input: "fix",
+                step_count: 2,
+                recent_messages: &[],
+                context: &ctx,
+            },
+            &v,
+            &arch,
+            None,
+            &mut detector,
+        );
+        assert!(r2.should_continue);
+        assert_eq!(coord.repair_attempts(), 2);
+
+        // Attempt 3 (> 2) MUST halt even though stagnation recovery still has budget
+        let r3 = coord.run_verification_and_diagnosis(
+            &RepairRunRequest {
+                user_input: "fix",
+                step_count: 3,
+                recent_messages: &[],
+                context: &ctx,
+            },
+            &v,
+            &arch,
+            None,
+            &mut detector,
+        );
+        assert!(!r3.should_continue);
+        assert!(!r3.passed);
+        assert_eq!(r3.status, RepairStatus::StagnationHalt);
+        assert!(r3
+            .reason
+            .as_deref()
+            .is_some_and(|s| s.contains("Maximum repair attempts exceeded")));
+
+        // Reset restores repair budget
+        coord.reset_repair_attempts();
+        assert_eq!(coord.repair_attempts(), 0);
+        let v_after_reset = QueueVerifier(RefCell::new(VecDeque::from([fail("err after reset")])));
+        let r_after = coord.run_verification_and_diagnosis(
+            &RepairRunRequest {
+                user_input: "new turn",
+                step_count: 4,
+                recent_messages: &[],
+                context: &ctx,
+            },
+            &v_after_reset,
+            &arch,
+            None,
+            &mut detector,
+        );
+        assert!(r_after.should_continue);
+        assert_eq!(coord.repair_attempts(), 1);
+
+        // Zero max_repair_attempts halts on the very first failure
+        let mut zero_coord = RepairCoordinator::new(&dir, None, 0);
+        let v_zero = QueueVerifier(RefCell::new(VecDeque::from([fail("instant fail")])));
+        let r_zero = zero_coord.run_verification_and_diagnosis(
+            &RepairRunRequest {
+                user_input: "check",
+                step_count: 1,
+                recent_messages: &[],
+                context: &ctx,
+            },
+            &v_zero,
+            &arch,
+            None,
+            &mut detector,
+        );
+        assert!(!r_zero.should_continue);
+        assert_eq!(r_zero.status, RepairStatus::StagnationHalt);
+        assert_eq!(zero_coord.repair_attempts(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_to_checkpoint_operates_on_shared_checkpoint_manager() {
+        let dir = temp_dir("locode-repair-shared-ckpt");
+        let file = dir.join("app.rs");
+        fs::write(&file, "v1\n").expect("seed");
+
+        let shared_cm = Arc::new(Mutex::new(CheckpointManager::new(&dir)));
+        let mut coord = RepairCoordinator::new(&dir, Some(Arc::clone(&shared_cm)), 3);
+
+        // Checkpoint created and file snapshotted via the shared manager (simulating AgentLoop / TurnExecutor)
+        {
+            let mut cm = shared_cm.lock().expect("lock");
+            cm.create_checkpoint(true);
+            cm.record_pre_edit_file("app.rs")
+                .expect("record pre-edit snapshot");
+        }
+        fs::write(&file, "v2\n").expect("modify");
+
+        let undo = coord.rollback_to_checkpoint();
+        assert!(undo.success, "expected real rollback: {}", undo.message);
+        assert_eq!(fs::read_to_string(&file).expect("read"), "v1\n");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

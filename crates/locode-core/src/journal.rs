@@ -558,7 +558,8 @@ impl ExecutionJournal {
 
         if let Some(existing_snapshot) = self.read_snapshot() {
             if existing_snapshot.version == CURRENT_JOURNAL_VERSION {
-                self.seq = existing_snapshot.last_seq;
+                let snapshot_last_seq = existing_snapshot.last_seq;
+                self.seq = snapshot_last_seq;
                 self.session_id = existing_snapshot.session_id.clone();
                 self.task_id = existing_snapshot.task_id.clone();
                 self.snapshot = existing_snapshot;
@@ -568,6 +569,20 @@ impl ExecutionJournal {
                     .keys()
                     .next_back()
                     .cloned();
+
+                // Replay any tail events appended to journal.jsonl after snapshot.json.
+                let read = self.read_events_with_stats()?;
+                let mut last_verif = self.last_verification_command.clone();
+                for event in &read.events {
+                    if event.seq > snapshot_last_seq {
+                        apply_event_to_snapshot(&mut self.snapshot, event, &mut last_verif);
+                    }
+                }
+                self.seq = self.snapshot.last_seq;
+                self.session_id = self.snapshot.session_id.clone();
+                self.task_id = self.snapshot.task_id.clone();
+                self.last_verification_command = last_verif;
+
                 self.initialized = true;
                 return Ok(());
             }
@@ -2712,5 +2727,215 @@ mod tests {
             recorded.checksum.as_deref(),
             Some(&sha256_hex(expected_input.as_bytes())[..16])
         );
+    }
+
+    #[test]
+    fn init_replays_tail_events_after_matching_version_snapshot_and_advances_seq() {
+        let tmp = TempDir::new("locode-journal-tail-replay");
+        let journal_dir = tmp.path().join(".locode").join("journal");
+        fs::create_dir_all(&journal_dir).expect("mkdir");
+
+        // Record event 1 (TaskStarted) and event 2 (FileChangeRecorded milestone -> writes snapshot.json at seq=2).
+        let mut j1 = ExecutionJournal::new(
+            ExecutionJournalOptions {
+                cwd: tmp.path().to_path_buf(),
+                journal_dir: Some(journal_dir.clone()),
+                session_id: Some("sess-tail".to_owned()),
+                task_id: Some("task-tail".to_owned()),
+            },
+            test_redactor(),
+        );
+        j1.init().expect("init j1");
+        let e1 = j1
+            .record_event(
+                JournalEventType::TaskStarted,
+                &serde_json::json!({
+                    "objective": "Tail replay test",
+                    "model": "m",
+                    "provider": "p",
+                    "executionProfile": {},
+                    "cwd": "."
+                }),
+                None,
+            )
+            .expect("record e1");
+        assert_eq!(e1.seq, 1);
+
+        let e2 = j1
+            .record_event(
+                JournalEventType::FileChangeRecorded,
+                &serde_json::json!({
+                    "path": "a.rs",
+                    "afterHash": "abc123",
+                    "changed": true
+                }),
+                None,
+            )
+            .expect("record e2");
+        assert_eq!(e2.seq, 2);
+
+        // Append non-milestone tail events (seq=3, 4) that do NOT rewrite snapshot.json.
+        let e3 = j1
+            .record_event(
+                JournalEventType::ToolCallProposed,
+                &serde_json::json!({
+                    "toolCallId": "tc_tail",
+                    "toolName": "edit_file",
+                    "arguments": { "path": "a.rs" }
+                }),
+                Some("tc_tail"),
+            )
+            .expect("record e3");
+        assert_eq!(e3.seq, 3);
+
+        let e4 = j1
+            .record_event(
+                JournalEventType::ToolExecutionStarted,
+                &serde_json::json!({
+                    "toolCallId": "tc_tail",
+                    "toolName": "edit_file",
+                    "startTime": 12345
+                }),
+                Some("tc_tail"),
+            )
+            .expect("record e4");
+        assert_eq!(e4.seq, 4);
+
+        // Confirm snapshot.json on disk is stale at lastSeq == 2.
+        let on_disk_snap = j1.read_snapshot().expect("snapshot on disk");
+        assert_eq!(on_disk_snap.version, CURRENT_JOURNAL_VERSION);
+        assert_eq!(on_disk_snap.last_seq, 2);
+        assert!(!on_disk_snap.tool_calls.contains_key("tc_tail"));
+
+        // Reopen journal: init() must load snapshot (seq=2) AND replay tail events (seq=3, 4).
+        let mut j2 = ExecutionJournal::new(
+            ExecutionJournalOptions {
+                cwd: tmp.path().to_path_buf(),
+                journal_dir: Some(journal_dir),
+                session_id: None,
+                task_id: None,
+            },
+            test_redactor(),
+        );
+        j2.init().expect("init j2");
+        let replayed = j2.snapshot();
+        assert_eq!(replayed.last_seq, 4);
+        assert_eq!(replayed.objective, "Tail replay test");
+        assert_eq!(
+            replayed.file_hashes.get("a.rs").map(String::as_str),
+            Some("abc123")
+        );
+        let tc = replayed
+            .tool_calls
+            .get("tc_tail")
+            .expect("tail tool call must be replayed from journal.jsonl");
+        assert!(tc.proposed);
+        assert!(tc.started);
+        assert!(!tc.completed);
+
+        // Next recorded event must advance strictly past seq=4 (no collision with seq=3!).
+        let e5 = j2
+            .record_event(
+                JournalEventType::ToolExecutionCompleted,
+                &serde_json::json!({
+                    "toolCallId": "tc_tail",
+                    "toolName": "edit_file",
+                    "status": "success",
+                    "isError": false,
+                    "durationMs": 5,
+                    "outputSummary": "ok"
+                }),
+                Some("tc_tail"),
+            )
+            .expect("record e5");
+        assert_eq!(e5.seq, 5);
+        assert_eq!(j2.snapshot().last_seq, 5);
+        assert!(j2.snapshot().tool_calls["tc_tail"].completed);
+    }
+
+    #[test]
+    fn recovery_manager_detects_interrupted_tail_tool_after_stale_snapshot_and_corrupt_line() {
+        let tmp = TempDir::new("locode-journal-tail-recovery");
+        let journal_dir = tmp.path().join(".locode").join("journal");
+        fs::create_dir_all(&journal_dir).expect("mkdir");
+        fs::write(tmp.path().join("a.rs"), "fn main() {}\n").expect("write a.rs");
+        let a_hash = sha256_hex(b"fn main() {}\n");
+
+        let mut j = ExecutionJournal::new(
+            ExecutionJournalOptions {
+                cwd: tmp.path().to_path_buf(),
+                journal_dir: Some(journal_dir.clone()),
+                session_id: Some("sess-rec".to_owned()),
+                task_id: Some("task-rec".to_owned()),
+            },
+            test_redactor(),
+        );
+        j.init().expect("init");
+        j.record_event(
+            JournalEventType::TaskStarted,
+            &serde_json::json!({
+                "objective": "Recover interrupted tail",
+                "model": "m",
+                "provider": "p",
+                "executionProfile": {},
+                "cwd": "."
+            }),
+            None,
+        )
+        .expect("e1");
+        j.record_event(
+            JournalEventType::FileChangeRecorded,
+            &serde_json::json!({
+                "path": "a.rs",
+                "afterHash": a_hash,
+                "changed": true
+            }),
+            None,
+        )
+        .expect("e2");
+        j.record_event(
+            JournalEventType::ToolCallProposed,
+            &serde_json::json!({
+                "toolCallId": "tc_interrupted",
+                "toolName": "run_command",
+                "arguments": { "command": "echo hi" }
+            }),
+            Some("tc_interrupted"),
+        )
+        .expect("e3");
+        j.record_event(
+            JournalEventType::ToolExecutionStarted,
+            &serde_json::json!({
+                "toolCallId": "tc_interrupted",
+                "toolName": "run_command",
+                "startTime": 1000
+            }),
+            Some("tc_interrupted"),
+        )
+        .expect("e4");
+
+        // Append a torn/corrupt trailing line simulating a crash mid-append.
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(j.journal_file_path())
+            .expect("open journal");
+        f.write_all(b"{\"version\":1,\"seq\":5,\"type\":\"tool_exec")
+            .expect("write torn line");
+        drop(f);
+
+        assert_eq!(j.read_snapshot().expect("snap").last_seq, 2);
+
+        let mut mgr = JournalRecoveryManager::new(tmp.path(), Some(journal_dir));
+        let report = mgr.inspect_workspace_and_journal().expect("inspect");
+        assert!(report.has_journal);
+        assert_eq!(report.skipped_corrupt_lines, 1);
+        assert_eq!(report.snapshot.as_ref().expect("snap").last_seq, 4);
+        assert_eq!(report.reconciled_tools.len(), 1);
+        assert_eq!(report.reconciled_tools[0].tool_call_id, "tc_interrupted");
+        assert_eq!(
+            report.reconciled_tools[0].resolution,
+            InterruptedToolResolution::UncertainNonIdempotent
+        );
+        assert!(!report.can_safely_resume);
     }
 }

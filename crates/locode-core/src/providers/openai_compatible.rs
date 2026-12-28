@@ -11,7 +11,7 @@ use crate::providers::types::{
     TokenCallback, ToolChoice,
 };
 use crate::secret_redactor::redact_secrets_from_messages;
-use crate::types::{ChatMessage, ToolDefinitionSchema};
+use crate::types::{ChatMessage, ToolCallArguments, ToolDefinitionSchema};
 use futures_util::StreamExt;
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -128,6 +128,28 @@ pub(crate) fn strip_leaked_tool_tags(content: &str) -> String {
     FUNC_CALL_BLOCK_RE.replace_all(&s, "").trim().to_string()
 }
 
+fn normalize_args_json_str(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return "{}".to_string();
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(_) => trimmed.to_string(),
+        Err(_) => "{}".to_string(),
+    }
+}
+
+fn format_tool_call_arguments_json(args: &ToolCallArguments) -> String {
+    match args {
+        ToolCallArguments::String(s) => normalize_args_json_str(s),
+        ToolCallArguments::Value(Value::Null) => "{}".to_string(),
+        ToolCallArguments::Value(Value::String(s)) => normalize_args_json_str(s),
+        ToolCallArguments::Value(v) => {
+            serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string())
+        }
+    }
+}
+
 pub(crate) fn format_openai_messages(messages: &[ChatMessage]) -> Vec<Value> {
     messages
         .iter()
@@ -151,7 +173,28 @@ pub(crate) fn format_openai_messages(messages: &[ChatMessage]) -> Vec<Value> {
                 "content": content,
             });
             if let Some(tcs) = &m.tool_calls {
-                msg["tool_calls"] = serde_json::to_value(tcs).unwrap_or(Value::Null);
+                let formatted_tcs: Vec<Value> = tcs
+                    .iter()
+                    .map(|tc| {
+                        let args_str = format_tool_call_arguments_json(&tc.function.arguments);
+                        let mut obj = Map::new();
+                        if let Some(id) = &tc.id {
+                            obj.insert("id".to_string(), json!(id));
+                        }
+                        if let Some(call_type) = &tc.call_type {
+                            obj.insert("type".to_string(), json!(call_type));
+                        }
+                        obj.insert(
+                            "function".to_string(),
+                            json!({
+                                "name": tc.function.name,
+                                "arguments": args_str,
+                            }),
+                        );
+                        Value::Object(obj)
+                    })
+                    .collect();
+                msg["tool_calls"] = Value::Array(formatted_tcs);
             }
             if let Some(name) = &m.name {
                 msg["name"] = json!(name);
@@ -1272,5 +1315,138 @@ mod tests {
         assert!(first.is_empty());
         let second = decoder.push(&full[split..]);
         assert_eq!(second, vec!["data: café", ""]);
+    }
+
+    #[test]
+    fn format_openai_messages_always_serializes_tool_call_arguments_as_json_string() {
+        use crate::types::{ToolCall, ToolCallFunction};
+
+        let messages = vec![
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: String::new(),
+                images: None,
+                name: None,
+                tool_call_id: None,
+                tool_calls: Some(vec![
+                    ToolCall {
+                        id: Some("call_obj".to_string()),
+                        call_type: Some("function".to_string()),
+                        function: ToolCallFunction {
+                            name: "edit_file".to_string(),
+                            arguments: ToolCallArguments::Value(json!({
+                                "path": "src/main.rs",
+                                "line": 42
+                            })),
+                        },
+                    },
+                    ToolCall {
+                        id: Some("call_str".to_string()),
+                        call_type: Some("function".to_string()),
+                        function: ToolCallFunction {
+                            name: "view_file".to_string(),
+                            arguments: ToolCallArguments::String(
+                                r#"{"path":"README.md"}"#.to_string(),
+                            ),
+                        },
+                    },
+                    ToolCall {
+                        id: Some("call_null".to_string()),
+                        call_type: None,
+                        function: ToolCallFunction {
+                            name: "list_dir".to_string(),
+                            arguments: ToolCallArguments::Value(Value::Null),
+                        },
+                    },
+                    ToolCall {
+                        id: Some("call_empty".to_string()),
+                        call_type: Some("function".to_string()),
+                        function: ToolCallFunction {
+                            name: "noop".to_string(),
+                            arguments: ToolCallArguments::String("   ".to_string()),
+                        },
+                    },
+                    ToolCall {
+                        id: Some("call_malformed".to_string()),
+                        call_type: Some("function".to_string()),
+                        function: ToolCallFunction {
+                            name: "broken".to_string(),
+                            arguments: ToolCallArguments::String("{not json".to_string()),
+                        },
+                    },
+                    ToolCall {
+                        id: Some("call_val_str".to_string()),
+                        call_type: Some("function".to_string()),
+                        function: ToolCallFunction {
+                            name: "preencoded".to_string(),
+                            arguments: ToolCallArguments::Value(Value::String(
+                                r#"{"ok":true}"#.to_string(),
+                            )),
+                        },
+                    },
+                ]),
+            },
+            ChatMessage {
+                role: MessageRole::Tool,
+                content: "ok".to_string(),
+                images: None,
+                name: Some("edit_file".to_string()),
+                tool_call_id: Some("call_obj".to_string()),
+                tool_calls: None,
+            },
+        ];
+
+        let formatted = format_openai_messages(&messages);
+        let tcs = formatted[0]["tool_calls"]
+            .as_array()
+            .expect("tool_calls array");
+        assert_eq!(tcs.len(), 6);
+
+        // Object arguments must become a JSON string that roundtrips cleanly
+        let raw_obj_args = tcs[0]["function"]["arguments"]
+            .as_str()
+            .expect("object args must be serialized as JSON string");
+        let parsed_obj: Value = serde_json::from_str(raw_obj_args).expect("valid JSON string");
+        assert_eq!(parsed_obj, json!({ "path": "src/main.rs", "line": 42 }));
+
+        // Already-stringified JSON arguments must not be double-encoded
+        let raw_str_args = tcs[1]["function"]["arguments"]
+            .as_str()
+            .expect("string args must stay a JSON string");
+        assert_eq!(raw_str_args, r#"{"path":"README.md"}"#);
+        let parsed_str: Value = serde_json::from_str(raw_str_args).expect("valid JSON string");
+        assert_eq!(parsed_str, json!({ "path": "README.md" }));
+
+        // Null, blank, and malformed arguments normalize to "{}"
+        assert_eq!(tcs[2]["function"]["arguments"], json!("{}"));
+        assert!(tcs[2].get("type").is_none());
+        assert_eq!(tcs[3]["function"]["arguments"], json!("{}"));
+        assert_eq!(tcs[4]["function"]["arguments"], json!("{}"));
+        // Value::String containing JSON is not double-encoded
+        assert_eq!(tcs[5]["function"]["arguments"], json!(r#"{"ok":true}"#));
+
+        // Full serde roundtrip back to ChatMessage preserves arguments as String variant
+        let roundtripped: ChatMessage =
+            serde_json::from_value(formatted[0].clone()).expect("roundtrip ChatMessage");
+        let rt_tcs = roundtripped.tool_calls.expect("roundtripped tool_calls");
+        assert_eq!(
+            rt_tcs[0].function.arguments,
+            ToolCallArguments::String(raw_obj_args.to_string())
+        );
+        assert_eq!(
+            rt_tcs[1].function.arguments,
+            ToolCallArguments::String(r#"{"path":"README.md"}"#.to_string())
+        );
+
+        // Outbound build_request_body (after secret redaction) also emits JSON string arguments
+        let provider = OpenAICompatibleProvider::default();
+        let body = provider.build_request_body(&messages, &[], None, false);
+        let body_args = body["messages"][0]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .expect("outbound request body arguments must be JSON string");
+        assert_eq!(
+            serde_json::from_str::<Value>(body_args).expect("valid JSON"),
+            json!({ "path": "src/main.rs", "line": 42 })
+        );
     }
 }

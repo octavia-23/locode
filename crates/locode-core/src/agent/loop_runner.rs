@@ -467,12 +467,8 @@ impl AgentLoop {
         let thresholds =
             parse_stagnation_thresholds(context.stagnation_thresholds.as_ref(), is_cloud);
         let stagnation_detector = StagnationDetector::new(thresholds);
-        let repair_coordinator = RepairCoordinator::new(
-            &cwd,
-            Some(CheckpointManager::new(&cwd)),
-            Some(StagnationDetector::new(thresholds)),
-            3,
-        );
+        let repair_coordinator =
+            RepairCoordinator::new(&cwd, Some(Arc::clone(&checkpoint_manager)), 3);
         let recovery_controller =
             RecoveryController::new(thresholds, if is_cloud { 10 } else { 5 });
 
@@ -733,6 +729,7 @@ impl AgentLoop {
 
     pub fn clear_history(&mut self) -> Result<(), AgentLoopError> {
         self.small_model_history.clear();
+        self.repair_coordinator.reset_repair_attempts();
         self.context_engine.reset_telemetry();
         let sys_prompt = self.build_current_system_prompt(self.mode());
         self.messages = vec![ChatMessage {
@@ -997,6 +994,7 @@ impl AgentLoop {
                 | AgentTaskMode::Research
         );
         self.small_model_history.clear();
+        self.repair_coordinator.reset_repair_attempts();
 
         // Ensure system prompt reflects active mode & project memory
         let mem_summary = self.ensure_project_memory_loaded();
@@ -1064,6 +1062,7 @@ impl AgentLoop {
         let mut review_failure = "the review stopped before a final answer".to_string();
         let mut final_message = String::new();
         let mut cancelled = false;
+        let mut halted_by_verification = false;
         let mut progress = TurnBatchProgressTracker::default();
         let task_requests_mod =
             !tools_disabled && !is_read_only_mode && TASK_MOD_RE.is_match(user_input);
@@ -1822,7 +1821,7 @@ impl AgentLoop {
                 // Autonomous verification & self-repair only if code was actually modified
                 if has_modified_code
                     && !self.skip_auto_verification
-                    && self.repair_coordinator.repair_attempts() < max_repair_attempts
+                    && self.repair_coordinator.repair_attempts() <= max_repair_attempts
                 {
                     self.set_state(ExecutionState::Verifying);
                     self.stats.verification_runs += 1;
@@ -1852,6 +1851,7 @@ impl AgentLoop {
                             &PrecomputedVerifier(verifier_outcome),
                             &PlaceholderArchitect,
                             j_guard.as_deref_mut(),
+                            &mut self.stagnation_detector,
                         )
                     };
 
@@ -1866,6 +1866,7 @@ impl AgentLoop {
 
                     match repair_eval.status {
                         RepairStatus::Passed => {
+                            self.repair_coordinator.reset_repair_attempts();
                             if let Some(cmd) = repair_eval
                                 .v_result
                                 .as_ref()
@@ -1877,6 +1878,7 @@ impl AgentLoop {
                         RepairStatus::StagnationHalt => {
                             self.stats.progress_loops_detected += 1;
                             self.stats.recoveries += 1;
+                            halted_by_verification = true;
                             let halt_msg = format!(
                                 "[VERIFICATION STAGNATION TERMINATION]\n{}",
                                 repair_eval.reason.unwrap_or_else(|| {
@@ -2291,6 +2293,12 @@ impl AgentLoop {
                 ExecutionState::Halted,
                 SessionFinalizeStatus::Cancelled,
                 "cancelled",
+            )
+        } else if halted_by_verification {
+            (
+                ExecutionState::Halted,
+                SessionFinalizeStatus::Failed,
+                "failed",
             )
         } else if step_count >= safety_ceiling && !ended_with_text {
             (
@@ -3435,5 +3443,154 @@ mod tests {
         assert_eq!(pens[4], Some(1.12));
         // Call 5 (after Proceed, without any disk edit): back to normal!
         assert_eq!(pens[5], None);
+    }
+
+    #[tokio::test]
+    async fn e2e_repair_coordinator_shares_live_checkpoint_and_stagnation_detector() {
+        let tmp = TempDir::new("shared_repair_state");
+        let file = tmp.0.join("note.txt");
+        fs::write(&file, "before\n").expect("seed");
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            tool_call_resp(
+                "write_file",
+                json!({ "path": "note.txt", "content": "after\n" }),
+                "c1",
+            ),
+            text_resp("Updated note.txt."),
+        ]));
+
+        let mut agent = AgentLoop::new(
+            base_ctx(&tmp, true, Some(false)),
+            Some(provider),
+            None,
+            None,
+        );
+        agent.set_skip_auto_verification(true);
+        agent.run("Update note.txt", None).await.expect("run");
+        assert_eq!(fs::read_to_string(&file).expect("read"), "after\n");
+
+        // Rollback via RepairCoordinator must restore the checkpoint taken by AgentLoop
+        let undo = agent.repair_coordinator.rollback_to_checkpoint();
+        assert!(
+            undo.success,
+            "RepairCoordinator must share AgentLoop's live CheckpointManager: {}",
+            undo.message
+        );
+        assert_eq!(fs::read_to_string(&file).expect("read"), "before\n");
+
+        // Verify live stagnation detector receives verification step records
+        let before_history = agent.stagnation_detector().history().len();
+        let req = RepairRunRequest {
+            user_input: "verify",
+            step_count: 1,
+            recent_messages: &agent.messages,
+            context: &agent.context,
+        };
+        let fail_outcome = VerifierOutcome {
+            status: JournalVerificationStatus::Failed,
+            passed: false,
+            command: Some("cargo test".to_string()),
+            error_output: Some("test failed".to_string()),
+            reason: None,
+        };
+        let eval = agent.repair_coordinator.run_verification_and_diagnosis(
+            &req,
+            &PrecomputedVerifier(fail_outcome),
+            &PlaceholderArchitect,
+            None,
+            &mut agent.stagnation_detector,
+        );
+        assert!(eval.should_continue);
+        assert_eq!(
+            agent.stagnation_detector().history().len(),
+            before_history + 1,
+            "RepairCoordinator must update AgentLoop's live StagnationDetector"
+        );
+        assert_eq!(agent.repair_coordinator.repair_attempts(), 1);
+
+        // Starting a new user turn must reset repair_attempts back to 0
+        let _ = agent.run("Say done", None).await.expect("second run");
+        assert_eq!(agent.repair_coordinator.repair_attempts(), 0);
+    }
+
+    #[tokio::test]
+    async fn e2e_max_repair_attempts_halts_instead_of_reporting_completed() {
+        let tmp = TempDir::new("max_repair_halt");
+        let file = tmp.0.join("note.txt");
+        fs::write(&file, "before\n").expect("seed");
+
+        // Initial edit + 4 final texts (max_repair_attempts=3) + 2 architect diagnosis replies
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            tool_call_resp(
+                "write_file",
+                json!({ "path": "note.txt", "content": "after\n" }),
+                "c1",
+            ),
+            text_resp("Done 0"),
+            text_resp("Done 1"),
+            text_resp("Architect diagnosis 1"),
+            text_resp("Done 2"),
+            text_resp("Architect diagnosis 2"),
+            text_resp("Done 3"),
+        ]));
+
+        let mut ctx = base_ctx(&tmp, true, Some(false));
+        ctx.stagnation_thresholds = Some(serde_json::json!({
+            "maxUnchangedFailures": 100,
+            "maxRecoveryAttempts": 10
+        }));
+        let mut agent = AgentLoop::new(ctx, Some(provider), None, None);
+        let events: Arc<Mutex<Vec<AgentEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        agent.set_event_sink(Some(Arc::new(move |ev| {
+            if let Ok(mut guard) = events_sink.lock() {
+                guard.push(ev);
+            }
+        })));
+        let fail_cmd = if cfg!(windows) {
+            "cmd /C \"echo verify boom 1>&2 && exit 1\""
+        } else {
+            "sh -c \"echo verify boom >&2; exit 1\""
+        };
+        agent.set_custom_verify_command(Some(fail_cmd.to_string()));
+
+        let res = agent.run("Update note.txt", None).await.expect("run");
+        assert_eq!(
+            res.final_state,
+            ExecutionState::Halted,
+            "exceeding max_repair_attempts must halt, not report Completed"
+        );
+        assert!(
+            res.final_message
+                .contains("Maximum repair attempts exceeded"),
+            "unexpected final message: {}",
+            res.final_message
+        );
+        assert!(
+            !res.cancelled,
+            "verification halt should not be flagged as cancelled"
+        );
+        assert_eq!(agent.repair_coordinator.repair_attempts(), 4);
+        assert_eq!(
+            agent.journal.lock().expect("journal").snapshot().task_state,
+            crate::journal::TaskLifecycleState::Failed
+        );
+        let turn_status = events
+            .lock()
+            .expect("events")
+            .iter()
+            .find_map(|ev| match ev {
+                AgentEvent::TurnCompleted { final_status, .. } => Some(final_status.clone()),
+                _ => None,
+            });
+        assert_eq!(turn_status.as_deref(), Some("failed"));
+
+        // Starting a new user turn resets repair_attempts back to 0.
+        agent.provider = Arc::new(ScriptedProvider::new(vec![text_resp("Fresh turn.")]));
+        agent.set_skip_auto_verification(true);
+        let res2 = agent.run("Follow up", None).await.expect("second run");
+        assert_eq!(res2.final_state, ExecutionState::Completed);
+        assert_eq!(agent.repair_coordinator.repair_attempts(), 0);
     }
 }

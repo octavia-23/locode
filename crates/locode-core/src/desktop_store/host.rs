@@ -25,11 +25,11 @@ use crate::agent::small_model::AgentTaskMode;
 use crate::agent::vector_index::{LocalVectorIndex, LocalVectorIndexOptions, VectorSearchOptions};
 use crate::config::home_dir;
 use crate::desktop_store::changes::{
-    accept_or_reject_hunk, apply_hunk_selection, detect_external_modification,
-    group_changes_by_task, list_task_checkpoints, parse_unified_hunks_diff,
-    parse_unified_hunks_pair, prune_snapshots_policy, restore_task_checkpoint,
-    save_task_checkpoint, ChangeRecord, ExpectedContent, ExpectedFileState, HunkApplyContext,
-    HunkDecision, HunkDecisions,
+    accept_or_reject_hunk, apply_hunk_selection, changes as compute_patch_data,
+    detect_external_modification, group_changes_by_task, list_task_checkpoints,
+    parse_unified_hunks_diff, parse_unified_hunks_pair, prune_snapshots_policy,
+    restore_task_checkpoint, save_task_checkpoint, ChangeRecord, ExpectedContent,
+    ExpectedFileState, HunkApplyContext, HunkDecision, HunkDecisions, PatchData,
 };
 use crate::desktop_store::demos::{check_demo, create_demo};
 use crate::desktop_store::diagnostics::{
@@ -55,8 +55,9 @@ use crate::desktop_store::workspace::{
     create_directory, create_file, delete_entry, delete_snapshot, inspect_file, list_files,
     list_pinned_files, list_snapshots, move_entry, pin_file, prune_snapshots, read_code,
     read_image_preview, rename_entry, replace_in_workspace, restore_snapshot, reveal_in_explorer,
-    save_file, search_workspace, set_pinned_files, unpin_file, ListFilesOptions, PrunePolicy,
-    ReplaceOptions, SaveFileOptions, SearchOptions, Snapshot, WorkspaceError,
+    save_file, save_snapshot, search_workspace, set_pinned_files, strip_verbatim_prefix,
+    unpin_file, ListFilesOptions, PrunePolicy, ReplaceOptions, SaveFileOptions, SearchOptions,
+    Snapshot, WorkspaceError,
 };
 use crate::engine::tool_dispatcher::PromptHandler;
 use crate::memory::{
@@ -81,7 +82,7 @@ use crate::runtime::discovery::{
     DiscoveryHooks, DiscoveryScanOptions, QuantFit as ScanQuantFit,
 };
 use crate::runtime::local::{ActiveModelInfo, LocalLoadRequest, LocalModelController};
-use crate::runtime::manager::CancelSignal;
+use crate::runtime::manager::{chat_completions_url, CancelSignal};
 use crate::runtime::recommendations::{
     evaluate_fit, rank_quants, recommend_catalog_models, ArchitectureMap, DiscoveryHardware,
     GgufArchitectureHint,
@@ -212,7 +213,7 @@ struct HostState {
     allowed_image_paths: HashSet<String>,
     context_agents: Vec<(String, Arc<AsyncMutex<AgentLoop>>)>,
     last_context_chat_id: Option<String>,
-    vector_indexes: HashMap<String, LocalVectorIndex>,
+    vector_indexes: HashMap<String, Arc<AsyncMutex<LocalVectorIndex>>>,
     model_architectures: ArchitectureMap,
     recent_worker_logs: VecDeque<String>,
 }
@@ -721,7 +722,7 @@ impl DesktopHost {
             "diagnostics" => self.handle_diagnostics(req).await,
             "prompts" => self.handle_prompts(req),
             "memory" => self.handle_memory(req),
-            "vector" => self.handle_vector(req),
+            "vector" => self.handle_vector(req).await,
             "context" => self.handle_context(req),
             "chats" => self.handle_chats(req),
             other => Err(RpcError::msg(format!("Unknown RPC handler: {other}"))),
@@ -1037,7 +1038,10 @@ impl DesktopHost {
         }
         let api_base = self.local.get_active_api_base();
         let model_alias = self.local.get_active_model_alias();
-        let url = format!("{}/v1/chat/completions", api_base.trim_end_matches('/'));
+        let url = chat_completions_url(&api_base);
+        if url.is_empty() {
+            return Ok(json!({ "message": fallback, "source": "diff-summary" }));
+        }
         let snippet: String = diff.raw.chars().take(8000).collect();
         let body = json!({
             "model": model_alias,
@@ -1948,23 +1952,26 @@ impl DesktopHost {
     // -----------------------------------------------------------------------
     // 11. vector (4 ops)
     // -----------------------------------------------------------------------
-    fn handle_vector(&self, req: &Map<String, Value>) -> RpcResult<Value> {
-        let op = require_string(req, "op", "vector operation")?;
+    async fn handle_vector(&self, req: &Map<String, Value>) -> RpcResult<Value> {
+        let op = require_string(req, "op", "vector operation")?.to_string();
         let cwd = require_workspace_dir(req.get("cwd"))?;
         let key = normalize_compare_path(&cwd);
 
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| RpcError::msg("Vector index state unavailable."))?;
-        let index = state
-            .vector_indexes
-            .entry(key)
-            .or_insert_with(|| LocalVectorIndex::new(&cwd, LocalVectorIndexOptions::default()));
-        index.load();
+        enum VectorOp {
+            Status,
+            Index {
+                force: bool,
+            },
+            Search {
+                query: String,
+                limit: Option<usize>,
+                path_prefix: Option<String>,
+            },
+            Clear,
+        }
 
-        match op {
-            "status" => Ok(serde_json::to_value(index.status())?),
+        let parsed_op = match op.as_str() {
+            "status" => VectorOp::Status,
             "index" => {
                 let options = req.get("options").and_then(Value::as_object);
                 let force = req.get("force").and_then(Value::as_bool) == Some(true)
@@ -1972,12 +1979,11 @@ impl DesktopHost {
                         .and_then(|o| o.get("force"))
                         .and_then(Value::as_bool)
                         == Some(true);
-                let status = index.index_workspace(force)?;
-                Ok(serde_json::to_value(status)?)
+                VectorOp::Index { force }
             }
             "search" => {
                 let options = req.get("options").and_then(Value::as_object);
-                let query = require_string(req, "query", "search query")?;
+                let query = require_string(req, "query", "search query")?.to_string();
                 let limit = opt_usize(req, "limit").or_else(|| {
                     options
                         .and_then(|o| o.get("limit"))
@@ -1991,15 +1997,68 @@ impl DesktopHost {
                             .and_then(Value::as_str)
                     })
                     .map(ToOwned::to_owned);
-                let hits = index.search(query, &VectorSearchOptions { limit, path_prefix });
-                Ok(serde_json::to_value(hits)?)
+                VectorOp::Search {
+                    query,
+                    limit,
+                    path_prefix,
+                }
             }
-            "clear" => {
-                index.clear()?;
-                Ok(json!({ "ok": true }))
+            "clear" => VectorOp::Clear,
+            other => return Err(RpcError::msg(format!("Unknown vector operation: {other}"))),
+        };
+
+        let index = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| RpcError::msg("Vector index state unavailable."))?;
+            state.vector_indexes.get(&key).cloned()
+        };
+        let index = match index {
+            Some(existing) => existing,
+            None => {
+                let cwd_for_new = cwd.clone();
+                let created = tokio::task::spawn_blocking(move || {
+                    Arc::new(AsyncMutex::new(LocalVectorIndex::new(
+                        &cwd_for_new,
+                        LocalVectorIndexOptions::default(),
+                    )))
+                })
+                .await
+                .map_err(|e| RpcError::msg(format!("Vector index init failed: {e}")))?;
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| RpcError::msg("Vector index state unavailable."))?;
+                Arc::clone(state.vector_indexes.entry(key).or_insert(created))
             }
-            other => Err(RpcError::msg(format!("Unknown vector operation: {other}"))),
-        }
+        };
+
+        let mut guard = index.lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            guard.load();
+            match parsed_op {
+                VectorOp::Status => Ok(serde_json::to_value(guard.status())?),
+                VectorOp::Index { force } => {
+                    let status = guard.index_workspace(force)?;
+                    Ok(serde_json::to_value(status)?)
+                }
+                VectorOp::Search {
+                    query,
+                    limit,
+                    path_prefix,
+                } => {
+                    let hits = guard.search(&query, &VectorSearchOptions { limit, path_prefix });
+                    Ok(serde_json::to_value(hits)?)
+                }
+                VectorOp::Clear => {
+                    guard.clear()?;
+                    Ok(json!({ "ok": true }))
+                }
+            }
+        })
+        .await
+        .map_err(|e| RpcError::msg(format!("Vector index task failed: {e}")))?
     }
 
     // -----------------------------------------------------------------------
@@ -2063,18 +2122,36 @@ impl DesktopHost {
         let file = self.data_dir.join("chats.json");
         match op {
             "load" => {
-                let Ok(meta) = fs::symlink_metadata(&file) else {
-                    return Ok(Value::Array(Vec::new()));
+                let meta = match fs::symlink_metadata(&file) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(Value::Array(Vec::new()));
+                    }
+                    Err(e) => {
+                        return Err(RpcError::msg(format!("Failed to stat chats.json: {e}")));
+                    }
                 };
-                if !meta.file_type().is_file() || meta.len() > MAX_CHATS_BYTES as u64 {
-                    return Ok(Value::Array(Vec::new()));
+                if !meta.file_type().is_file() {
+                    return Err(RpcError::msg("chats.json is not a regular file."));
                 }
-                let Ok(raw) = fs::read_to_string(&file) else {
-                    return Ok(Value::Array(Vec::new()));
+                if meta.len() > MAX_CHATS_BYTES as u64 {
+                    return Err(RpcError::msg(
+                        "Chat history exceeds maximum storage limit (32 MB).",
+                    ));
+                }
+                let raw = match fs::read_to_string(&file) {
+                    Ok(s) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(Value::Array(Vec::new()));
+                    }
+                    Err(e) => {
+                        return Err(RpcError::msg(format!("Failed to read chats.json: {e}")));
+                    }
                 };
                 match serde_json::from_str::<Value>(&raw) {
                     Ok(Value::Array(arr)) => Ok(Value::Array(arr)),
-                    _ => Ok(Value::Array(Vec::new())),
+                    Ok(_) => Err(RpcError::msg("chats.json must contain a JSON array.")),
+                    Err(e) => Err(RpcError::msg(format!("Failed to parse chats.json: {e}"))),
                 }
             }
             "save" => {
@@ -2345,7 +2422,10 @@ impl DesktopHost {
         let client = self.http.clone();
 
         let measure_result: Result<crate::runtime::calibration::TuneResult, String> = async {
-            let url = format!("{}/v1/chat/completions", api_base.trim_end_matches('/'));
+            let url = chat_completions_url(&api_base);
+            if url.is_empty() {
+                return Err("No active local inference endpoint configured.".to_string());
+            }
             let resp = client
                 .post(url)
                 .timeout(Duration::from_secs(30))
@@ -2705,6 +2785,8 @@ impl DesktopHost {
 
             let host_for_sink = Arc::clone(self);
             let chat_id_for_sink = target_chat_id.clone();
+            let task_id_for_sink = task_id.clone();
+            let cwd_for_sink = cwd_str.to_string();
             let ft_sink = Arc::clone(&first_token_ms);
             let usage_sink = Arc::clone(&last_usage);
             let event_sink: AgentEventSink = Arc::new(move |evt: AgentEvent| match evt {
@@ -2747,6 +2829,13 @@ impl DesktopHost {
                     host_for_sink.send(
                         "tool",
                         json!({ "name": result.tool_name, "text": truncated, "failed": failed }),
+                    );
+                    emit_patch_events_for_tool_result(
+                        &host_for_sink,
+                        &cwd_for_sink,
+                        &task_id_for_sink,
+                        &chat_id_for_sink,
+                        &result,
                     );
                 }
                 AgentEvent::Warning { message } => {
@@ -3078,6 +3167,116 @@ impl PromptHandler for HostPromptHandler {
 // ===========================================================================
 // Helpers & Parsers
 // ===========================================================================
+
+fn relative_change_path(cwd: &Path, raw: &str) -> String {
+    let clean_raw = strip_verbatim_prefix(Path::new(raw));
+    let clean_cwd = strip_verbatim_prefix(cwd);
+    let raw_str = clean_raw.to_string_lossy().replace('\\', "/");
+    let cwd_str = clean_cwd.to_string_lossy().replace('\\', "/");
+    let cwd_trimmed = cwd_str.trim_end_matches('/');
+
+    if clean_raw.is_absolute() && !cwd_trimmed.is_empty() {
+        let matched = if cfg!(windows) {
+            raw_str
+                .get(..cwd_trimmed.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(cwd_trimmed))
+        } else {
+            raw_str.starts_with(cwd_trimmed)
+        };
+        if matched {
+            let rest = &raw_str[cwd_trimmed.len()..];
+            if let Some(rel) = rest.strip_prefix('/') {
+                return rel.to_string();
+            }
+        }
+    }
+    raw_str
+}
+
+fn emit_patch_events_for_tool_result(
+    host: &DesktopHost,
+    cwd_str: &str,
+    task_id: &str,
+    chat_id: &str,
+    result: &crate::engine::types::DurableToolResult,
+) {
+    let Some(fc) = result.file_changes.as_ref() else {
+        return;
+    };
+    if !fc.changed && fc.content_before == fc.content_after {
+        return;
+    }
+    let name = relative_change_path(Path::new(cwd_str), &fc.path);
+    if crate::secret_redactor::is_sensitive_file(&name) {
+        return;
+    }
+    let before_str = fc.content_before.as_deref().unwrap_or("");
+    let after_str = fc.content_after.as_deref().unwrap_or("");
+    let patch = match compute_patch_data(before_str, after_str) {
+        Some(p) => {
+            if p.rows.is_empty() && p.added == 0 && p.removed == 0 && !p.truncated {
+                return;
+            }
+            p
+        }
+        None => {
+            // Myers diff complexity cap exceeded on a real change: still emit a truncated
+            // preview and persist the undo snapshot so large edits remain recoverable.
+            if !fc.changed || before_str == after_str {
+                return;
+            }
+            PatchData {
+                added: 0,
+                removed: 0,
+                rows: Vec::new(),
+                truncated: true,
+                hunks: None,
+            }
+        }
+    };
+    let change_id = result.call_id.clone();
+    host.send(
+        "patch",
+        json!({
+            "name": name,
+            "patch": patch,
+            "changeId": change_id,
+            "before": fc.content_before,
+            "after": fc.content_after,
+        }),
+    );
+
+    let snapshot_id = if !result.is_error && fc.changed {
+        fc.content_after.as_deref().and_then(|after| {
+            save_snapshot(
+                &host.data_dir,
+                &Snapshot {
+                    root: cwd_str.to_string(),
+                    name: name.clone(),
+                    before: fc.content_before.clone(),
+                    after: after.to_string(),
+                    task_id: Some(task_id.to_string()),
+                    chat_id: Some(chat_id.to_string()),
+                    created_at: None,
+                },
+            )
+            .ok()
+            .flatten()
+        })
+    } else {
+        None
+    };
+
+    host.send(
+        "patchStatus",
+        json!({
+            "status": result.status.as_str(),
+            "snapshotId": snapshot_id,
+            "changeId": change_id,
+            "name": name,
+        }),
+    );
+}
 
 fn require_string<'a>(req: &'a Map<String, Value>, key: &str, label: &str) -> RpcResult<&'a str> {
     req.get(key)
@@ -3848,6 +4047,341 @@ mod tests {
         assert!(host.is_shutting_down());
         assert_eq!(host.active_terminal_count(), 0);
 
+        let _ = fs::remove_dir_all(data_dir);
+        let _ = fs::remove_dir_all(work_dir);
+    }
+
+    #[tokio::test]
+    async fn chats_load_returns_empty_only_for_not_found_and_errors_otherwise() {
+        let (host, _events, data_dir, work_dir) = make_host("chats-err");
+        let load_req = json!({ "type": "chats", "op": "load" })
+            .as_object()
+            .cloned()
+            .expect("req map");
+
+        // Missing file -> Ok([])
+        let missing = host
+            .dispatch_rpc("chats", &load_req)
+            .await
+            .expect("missing chats.json should return Ok([])");
+        assert_eq!(missing, json!([]));
+
+        // Corrupt JSON -> Err
+        let chats_path = data_dir.join("chats.json");
+        fs::write(&chats_path, "{not valid json").expect("write corrupt chats");
+        assert!(host.dispatch_rpc("chats", &load_req).await.is_err());
+
+        // Empty file -> Err (corrupted/truncated, not NotFound)
+        fs::write(&chats_path, "").expect("write empty chats");
+        assert!(host.dispatch_rpc("chats", &load_req).await.is_err());
+
+        // Invalid UTF-8 bytes -> Err
+        fs::write(&chats_path, [0xffu8, 0xfeu8]).expect("write non-utf8 chats");
+        assert!(host.dispatch_rpc("chats", &load_req).await.is_err());
+
+        // Non-array JSON -> Err
+        fs::write(&chats_path, r#"{"not":"an array"}"#).expect("write object chats");
+        assert!(host.dispatch_rpc("chats", &load_req).await.is_err());
+
+        // Valid JSON array -> Ok([...])
+        let valid_chats = json!([{ "id": "chat-1", "title": "Saved" }]);
+        fs::write(
+            &chats_path,
+            serde_json::to_vec(&valid_chats).expect("serialize chats"),
+        )
+        .expect("write valid chats");
+        assert_eq!(
+            host.dispatch_rpc("chats", &load_req)
+                .await
+                .expect("valid chats should load"),
+            valid_chats
+        );
+
+        // Directory instead of file -> Err
+        fs::remove_file(&chats_path).expect("remove chats file");
+        fs::create_dir(&chats_path).expect("create chats dir");
+        assert!(host.dispatch_rpc("chats", &load_req).await.is_err());
+
+        host.shutdown().await;
+        let _ = fs::remove_dir_all(data_dir);
+        let _ = fs::remove_dir_all(work_dir);
+    }
+
+    #[tokio::test]
+    async fn handle_vector_does_not_hold_host_state_lock_during_io() {
+        let (host, _events, data_dir, work_dir) = make_host("vector-lock");
+        let src_dir = work_dir.join("src");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        fs::write(
+            src_dir.join("lib.rs"),
+            "pub fn needle_token() -> usize { 42 }\n",
+        )
+        .expect("write lib.rs");
+        let cwd = work_dir.to_string_lossy().into_owned();
+
+        // Populate index once so entry exists in host.state.vector_indexes.
+        let indexed = rpc_call(
+            &host,
+            json!({ "type": "vector", "op": "index", "cwd": cwd, "force": true }),
+        )
+        .await;
+        assert!(indexed.is_object());
+
+        let key = normalize_compare_path(&work_dir);
+        let per_ws_index = {
+            let guard = host.state.lock().expect("state lock");
+            Arc::clone(
+                guard
+                    .vector_indexes
+                    .get(&key)
+                    .expect("workspace vector index registered"),
+            )
+        };
+
+        // Hold the per-workspace AsyncMutex to simulate a slow in-flight index/search.
+        let held = Arc::clone(&per_ws_index).lock_owned().await;
+        let host_bg = Arc::clone(&host);
+        let cwd_bg = cwd.clone();
+        let bg = tokio::spawn(async move {
+            let req =
+                json!({ "type": "vector", "op": "search", "cwd": cwd_bg, "query": "needle_token" })
+                    .as_object()
+                    .cloned()
+                    .expect("req map");
+            host_bg.dispatch_rpc("vector", &req).await
+        });
+
+        // Wait until the background vector task has looked up and released `host.state`,
+        // holding its own Arc clone while waiting on `per_ws_index.lock_owned().await`.
+        // Refcounts: host.state (1) + per_ws_index (1) + held guard (1) + bg task (1) = 4.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&per_ws_index) < 4 && tokio::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(Arc::strong_count(&per_ws_index), 4);
+
+        // HostState mutex MUST remain immediately acquirable while vector waits/runs.
+        assert!(host.state.try_lock().is_ok());
+
+        // Concurrent non-vector RPC also completes immediately while vector is blocked.
+        let load_req = json!({ "type": "chats", "op": "load" })
+            .as_object()
+            .cloned()
+            .expect("chats req");
+        assert_eq!(
+            host.dispatch_rpc("chats", &load_req)
+                .await
+                .expect("concurrent chats load"),
+            json!([])
+        );
+
+        drop(held);
+        let hits = bg.await.expect("join").expect("search result");
+        assert!(hits.as_array().is_some_and(|a| !a.is_empty()));
+
+        host.shutdown().await;
+        let _ = fs::remove_dir_all(data_dir);
+        let _ = fs::remove_dir_all(work_dir);
+    }
+
+    #[tokio::test]
+    async fn emit_patch_events_emits_patch_patch_status_and_restorable_snapshot() {
+        let (host, events, data_dir, work_dir) = make_host("patch-events");
+        let file = work_dir.join("hello.rs");
+        let before = "fn main() { println!(\"old\"); }\n";
+        let after = "fn main() { println!(\"new\"); }\n";
+        fs::write(&file, after).expect("write updated file");
+
+        let cwd = work_dir.to_string_lossy().into_owned();
+        let result = crate::engine::types::DurableToolResult {
+            call_id: "call-1".to_string(),
+            tool_name: "edit_file".to_string(),
+            arguments: Map::new(),
+            status: crate::engine::types::DurableToolStatus::Success,
+            output: "updated hello.rs".to_string(),
+            is_error: false,
+            duration_ms: 5,
+            file_changes: Some(crate::engine::types::FileChangeRecord {
+                path: file.to_string_lossy().into_owned(),
+                changed: true,
+                content_before: Some(before.to_string()),
+                content_after: Some(after.to_string()),
+                hash_before: None,
+                hash_after: None,
+            }),
+        };
+
+        emit_patch_events_for_tool_result(&host, &cwd, "task-1", "chat-1", &result);
+
+        let captured = events.lock().expect("events lock").clone();
+        let patch_evt = captured
+            .iter()
+            .find(|e| e.get("type") == Some(&json!("patch")))
+            .expect("patch event emitted");
+        assert_eq!(patch_evt.get("name"), Some(&json!("hello.rs")));
+        assert_eq!(patch_evt.get("changeId"), Some(&json!("call-1")));
+        assert_eq!(patch_evt.get("before"), Some(&json!(before)));
+        assert_eq!(patch_evt.get("after"), Some(&json!(after)));
+        assert!(patch_evt
+            .pointer("/patch/rows")
+            .and_then(Value::as_array)
+            .is_some_and(|r| !r.is_empty()));
+
+        let status_evt = captured
+            .iter()
+            .find(|e| e.get("type") == Some(&json!("patchStatus")))
+            .expect("patchStatus event emitted");
+        assert_eq!(status_evt.get("status"), Some(&json!("success")));
+        assert_eq!(status_evt.get("changeId"), Some(&json!("call-1")));
+        assert_eq!(status_evt.get("name"), Some(&json!("hello.rs")));
+        let snap_id = status_evt
+            .get("snapshotId")
+            .and_then(Value::as_str)
+            .expect("snapshotId saved");
+
+        // Snapshot actually restores the file back to `before`.
+        restore_snapshot(&data_dir, &work_dir, snap_id, false).expect("restore snapshot");
+        assert_eq!(fs::read_to_string(&file).expect("read restored"), before);
+
+        // No-op change emits nothing.
+        events.lock().expect("events lock").clear();
+        let noop = crate::engine::types::DurableToolResult {
+            call_id: "call-noop".to_string(),
+            tool_name: "edit_file".to_string(),
+            arguments: Map::new(),
+            status: crate::engine::types::DurableToolStatus::Success,
+            output: "unchanged".to_string(),
+            is_error: false,
+            duration_ms: 1,
+            file_changes: Some(crate::engine::types::FileChangeRecord {
+                path: "hello.rs".to_string(),
+                changed: false,
+                content_before: Some(before.to_string()),
+                content_after: Some(before.to_string()),
+                hash_before: None,
+                hash_after: None,
+            }),
+        };
+        emit_patch_events_for_tool_result(&host, &cwd, "task-1", "chat-1", &noop);
+        assert!(events.lock().expect("events lock").is_empty());
+
+        // New file creation emits before: null and a restorable snapshot.
+        let created = work_dir.join("new.rs");
+        fs::write(&created, "pub const X: u8 = 1;\n").expect("write new file");
+        let create_res = crate::engine::types::DurableToolResult {
+            call_id: "call-create".to_string(),
+            tool_name: "write_file".to_string(),
+            arguments: Map::new(),
+            status: crate::engine::types::DurableToolStatus::Success,
+            output: "created".to_string(),
+            is_error: false,
+            duration_ms: 2,
+            file_changes: Some(crate::engine::types::FileChangeRecord {
+                path: "new.rs".to_string(),
+                changed: true,
+                content_before: None,
+                content_after: Some("pub const X: u8 = 1;\n".to_string()),
+                hash_before: None,
+                hash_after: None,
+            }),
+        };
+        emit_patch_events_for_tool_result(&host, &cwd, "task-1", "chat-1", &create_res);
+        let created_evts = events.lock().expect("events lock").clone();
+        let created_patch = created_evts
+            .iter()
+            .find(|e| e.get("type") == Some(&json!("patch")))
+            .expect("create patch event");
+        assert_eq!(created_patch.get("before"), Some(&Value::Null));
+        assert_eq!(
+            created_patch.get("after"),
+            Some(&json!("pub const X: u8 = 1;\n"))
+        );
+        let created_snap = created_evts
+            .iter()
+            .find(|e| e.get("type") == Some(&json!("patchStatus")))
+            .and_then(|e| e.get("snapshotId"))
+            .and_then(Value::as_str)
+            .expect("create snapshotId");
+        restore_snapshot(&data_dir, &work_dir, created_snap, false).expect("undo create");
+        assert!(!created.exists());
+
+        // Sensitive file (.env) emits no raw secret patch or status event.
+        events.lock().expect("events lock").clear();
+        let env_file = work_dir.join(".env");
+        fs::write(&env_file, "SECRET_KEY=supersecret\n").expect("write .env");
+        let env_res = crate::engine::types::DurableToolResult {
+            call_id: "call-env".to_string(),
+            tool_name: "write_file".to_string(),
+            arguments: Map::new(),
+            status: crate::engine::types::DurableToolStatus::Success,
+            output: "wrote .env".to_string(),
+            is_error: false,
+            duration_ms: 1,
+            file_changes: Some(crate::engine::types::FileChangeRecord {
+                path: env_file.to_string_lossy().into_owned(),
+                changed: true,
+                content_before: None,
+                content_after: Some("SECRET_KEY=supersecret\n".to_string()),
+                hash_before: None,
+                hash_after: None,
+            }),
+        };
+        emit_patch_events_for_tool_result(&host, &cwd, "task-1", "chat-1", &env_res);
+        assert!(events.lock().expect("events lock").is_empty());
+
+        // Huge diff exceeding Myers MAX_EDIT_LENGTH (4000) still emits truncated patch +
+        // restorable snapshot + patchStatus.
+        events.lock().expect("events lock").clear();
+        let huge_before: String = (0..4100).map(|i| format!("old line {i}\n")).collect();
+        let huge_after: String = (0..4100).map(|i| format!("new line {i}\n")).collect();
+        let huge_file = work_dir.join("huge.txt");
+        fs::write(&huge_file, &huge_after).expect("write huge file");
+        let huge_res = crate::engine::types::DurableToolResult {
+            call_id: "call-huge".to_string(),
+            tool_name: "write_file".to_string(),
+            arguments: Map::new(),
+            status: crate::engine::types::DurableToolStatus::Success,
+            output: "rewrote huge.txt".to_string(),
+            is_error: false,
+            duration_ms: 10,
+            file_changes: Some(crate::engine::types::FileChangeRecord {
+                path: huge_file.to_string_lossy().into_owned(),
+                changed: true,
+                content_before: Some(huge_before.clone()),
+                content_after: Some(huge_after.clone()),
+                hash_before: None,
+                hash_after: None,
+            }),
+        };
+        emit_patch_events_for_tool_result(&host, &cwd, "task-1", "chat-1", &huge_res);
+        let huge_evts = events.lock().expect("events lock").clone();
+        let huge_patch = huge_evts
+            .iter()
+            .find(|e| e.get("type") == Some(&json!("patch")))
+            .expect("huge patch event");
+        assert_eq!(huge_patch.pointer("/patch/truncated"), Some(&json!(true)));
+        let huge_snap = huge_evts
+            .iter()
+            .find(|e| e.get("type") == Some(&json!("patchStatus")))
+            .and_then(|e| e.get("snapshotId"))
+            .and_then(Value::as_str)
+            .expect("huge snapshotId");
+        restore_snapshot(&data_dir, &work_dir, huge_snap, false).expect("undo huge rewrite");
+        assert_eq!(
+            fs::read_to_string(&huge_file).expect("read huge"),
+            huge_before
+        );
+
+        // Windows drive-letter case difference resolves to relative path cleanly.
+        #[cfg(windows)]
+        {
+            let upper = "C:\\Temp\\Repo";
+            let lower = "c:\\Temp\\Repo\\src\\main.rs";
+            assert_eq!(relative_change_path(Path::new(upper), lower), "src/main.rs");
+        }
+
+        host.shutdown().await;
         let _ = fs::remove_dir_all(data_dir);
         let _ = fs::remove_dir_all(work_dir);
     }

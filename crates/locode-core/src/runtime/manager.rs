@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -91,6 +91,46 @@ impl CancelSignal {
         }
         notified.await;
     }
+}
+
+static SHARED_LLAMA_RUNTIME: OnceLock<Mutex<Option<Arc<LlamaCppRuntime>>>> = OnceLock::new();
+
+/// Returns or lazily constructs the process-wide shared [`LlamaCppRuntime`] instance.
+pub fn get_shared_llama_runtime(overrides: Option<LlamaRuntimeOverrides>) -> Arc<LlamaCppRuntime> {
+    let cell = SHARED_LLAMA_RUNTIME.get_or_init(|| Mutex::new(None));
+    let mut guard = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(rt) = guard.as_ref() {
+        return Arc::clone(rt);
+    }
+    let rt = Arc::new(LlamaCppRuntime::new(overrides));
+    *guard = Some(Arc::clone(&rt));
+    rt
+}
+
+/// Normalizes an OpenAI-compatible server base URL so it ends with `/v1`
+/// (with no trailing slash). Returns an empty string for empty input.
+pub fn normalize_api_base_v1(api_base: &str) -> String {
+    let trimmed = api_base.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(prefix) = trimmed.strip_suffix("/v1") {
+        format!("{}/v1", prefix.trim_end_matches('/'))
+    } else {
+        format!("{trimmed}/v1")
+    }
+}
+
+/// Builds the `/v1/chat/completions` endpoint URL from either an origin base
+/// (e.g. `http://127.0.0.1:8080`) or a `/v1` base (e.g. `http://127.0.0.1:8080/v1`).
+pub fn chat_completions_url(api_base: &str) -> String {
+    let base = normalize_api_base_v1(api_base);
+    if base.is_empty() {
+        return String::new();
+    }
+    format!("{base}/chat/completions")
 }
 
 /// Output of [`sanitize_extra_args`].
@@ -1237,5 +1277,43 @@ mod tests {
         assert!(!rt_big_ctx.check_existing_server().await);
 
         srv.abort();
+    }
+
+    #[test]
+    fn api_base_normalization_and_chat_completions_url_handle_origin_and_v1() {
+        assert_eq!(
+            normalize_api_base_v1("http://127.0.0.1:8080"),
+            "http://127.0.0.1:8080/v1"
+        );
+        assert_eq!(
+            normalize_api_base_v1("http://127.0.0.1:8080/"),
+            "http://127.0.0.1:8080/v1"
+        );
+        assert_eq!(
+            normalize_api_base_v1("http://127.0.0.1:8080/v1"),
+            "http://127.0.0.1:8080/v1"
+        );
+        assert_eq!(
+            normalize_api_base_v1("http://127.0.0.1:8080/v1/"),
+            "http://127.0.0.1:8080/v1"
+        );
+        assert_eq!(normalize_api_base_v1(""), "");
+        assert_eq!(
+            chat_completions_url("http://127.0.0.1:8080"),
+            "http://127.0.0.1:8080/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("http://127.0.0.1:8080/"),
+            "http://127.0.0.1:8080/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("http://127.0.0.1:8080/v1"),
+            "http://127.0.0.1:8080/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("http://127.0.0.1:8080/v1/"),
+            "http://127.0.0.1:8080/v1/chat/completions"
+        );
+        assert_eq!(chat_completions_url("   "), "");
     }
 }

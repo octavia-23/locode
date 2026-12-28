@@ -17,7 +17,7 @@ use crate::runtime::manager::LlamaCppRuntime;
 use crate::runtime::profiles::{LlamaRuntimeOverrides, DEFAULT_QWEN_MODEL_ALIAS};
 use crate::types::{AgentContext, ChatMessage, ProviderType, ToolDefinitionSchema};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 /// Metadata entry describing a supported provider in [`SUPPORTED_PROVIDERS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,8 +184,6 @@ impl LlmProvider for BuiltProvider {
     }
 }
 
-static SHARED_LLAMA_RUNTIME: OnceLock<Mutex<Option<Arc<LlamaCppRuntime>>>> = OnceLock::new();
-
 /// Returns the default model ID for `provider`.
 pub fn get_default_model_for_provider(provider: ProviderType) -> &'static str {
     SUPPORTED_PROVIDERS
@@ -218,16 +216,7 @@ pub fn is_cloud_provider(provider: Option<&str>) -> bool {
 
 /// Returns or lazily constructs the shared [`LlamaCppRuntime`] instance.
 pub fn get_shared_llama_runtime(overrides: Option<LlamaRuntimeOverrides>) -> Arc<LlamaCppRuntime> {
-    let cell = SHARED_LLAMA_RUNTIME.get_or_init(|| Mutex::new(None));
-    let mut guard = cell
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(rt) = guard.as_ref() {
-        return Arc::clone(rt);
-    }
-    let rt = Arc::new(LlamaCppRuntime::new(overrides));
-    *guard = Some(Arc::clone(&rt));
-    rt
+    crate::runtime::manager::get_shared_llama_runtime(overrides)
 }
 
 /// Resolves the active [`ProviderType`] using a caller-supplied environment lookup.

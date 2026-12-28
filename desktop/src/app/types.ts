@@ -45,7 +45,8 @@ export type Message = {
   text: string
   images?: ChatImage[]
   name?: string
-  after?: string
+  before?: string | null
+  after?: string | null
   failed?: boolean
   beforeTokens?: number
   afterTokens?: number

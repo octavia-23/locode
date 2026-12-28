@@ -214,7 +214,7 @@ export function formatChatMarkdown(chat: Chat): string {
       lines.push(`<details><summary>${m.name || 'Reasoning'}</summary>`, '', '```', m.text || '', '```', '</details>', '')
     } else if (m.type === 'tool' || m.type === 'diff') {
       lines.push(`### ${m.type === 'diff' ? 'Diff' : 'Tool'}: ${m.name || ''}`, '', '```', m.text || '', '```', '')
-      if (m.after !== undefined) {
+      if (m.after !== undefined && m.after !== null) {
         lines.push('After:', '', '```', m.after, '```', '')
       }
     } else if (m.type === 'patch' && m.patch) {

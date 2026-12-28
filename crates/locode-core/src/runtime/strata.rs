@@ -911,7 +911,7 @@ impl StrataServerProcess {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .as_ref()
-            .map(|r| r.api_base.clone())
+            .map(|r| crate::runtime::manager::normalize_api_base_v1(&r.api_base))
             .unwrap_or_default()
     }
 
@@ -942,8 +942,10 @@ impl StrataServerProcess {
         if api_base.is_empty() {
             return false;
         }
+        let origin = api_base.trim_end_matches('/');
+        let origin = origin.strip_suffix("/v1").unwrap_or(origin);
         self.client
-            .get(format!("{api_base}/health"))
+            .get(format!("{origin}/health"))
             .timeout(timeout)
             .send()
             .await
@@ -1044,7 +1046,8 @@ impl StrataServerProcess {
             });
         }
 
-        let api_base = format!("http://127.0.0.1:{port}");
+        let api_base =
+            crate::runtime::manager::normalize_api_base_v1(&format!("http://127.0.0.1:{port}"));
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             *guard = Some(RunningStrata {
@@ -1460,6 +1463,7 @@ mod tests {
 
         let proc = StrataServerProcess::new();
         assert!(!proc.is_running());
+        assert_eq!(proc.get_api_base(), "");
         assert!(!proc.check_health(Duration::from_millis(200)).await);
         proc.stop_and_wait().await;
 
@@ -1486,5 +1490,72 @@ mod tests {
             .await
             .expect_err("incomplete runtime should fail");
         assert!(matches!(err, StrataError::IncompleteRuntime));
+    }
+
+    #[tokio::test]
+    async fn strata_get_api_base_normalizes_v1_and_check_health_hits_root_health() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let req_path = Arc::new(Mutex::new(String::new()));
+        let req_path_srv = Arc::clone(&req_path);
+        let srv = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first = head.lines().next().unwrap_or("").to_string();
+                *req_path_srv.lock().unwrap_or_else(|e| e.into_inner()) = first;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        let proc = StrataServerProcess::new();
+        let mut child_cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "ping", "-n", "10", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = Command::new("sleep");
+            c.arg("10");
+            c
+        };
+        child_cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let child = child_cmd.spawn().expect("spawn dummy child");
+        {
+            let mut guard = proc.state.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(RunningStrata {
+                child,
+                _job: None,
+                port,
+                model_alias: "strata-test".to_string(),
+                // Simulate an un-normalized origin stored inside RunningStrata.
+                api_base: format!("http://127.0.0.1:{port}"),
+            });
+        }
+
+        let api_base = proc.get_api_base();
+        assert_eq!(api_base, format!("http://127.0.0.1:{port}/v1"));
+        assert_eq!(
+            crate::runtime::manager::chat_completions_url(&api_base),
+            format!("http://127.0.0.1:{port}/v1/chat/completions")
+        );
+
+        assert!(proc.check_health(Duration::from_secs(2)).await);
+        let first_line = req_path.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            first_line.starts_with("GET /health "),
+            "expected GET /health, got: {first_line}"
+        );
+
+        proc.stop_and_wait().await;
+        let _ = srv.await;
     }
 }

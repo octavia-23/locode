@@ -1041,7 +1041,7 @@ fn kv_type_label(kv: Option<crate::runtime::catalog::KvType>) -> &'static str {
 pub struct LocalModelController {
     data_dir: PathBuf,
     bundled_server: PathBuf,
-    runtime: LlamaCppRuntime,
+    runtime: Arc<LlamaCppRuntime>,
     active: Mutex<Option<ActiveModelInfo>>,
     active_strata: Mutex<Option<Arc<StrataServerProcess>>>,
     model_architectures: Mutex<BTreeMap<String, GgufArchitectureHint>>,
@@ -1050,18 +1050,35 @@ pub struct LocalModelController {
 
 impl LocalModelController {
     pub fn new(data_dir: PathBuf, bundled_server: PathBuf) -> Self {
+        Self::with_runtime(
+            data_dir,
+            bundled_server,
+            crate::runtime::manager::get_shared_llama_runtime(None),
+        )
+    }
+
+    pub fn with_runtime(
+        data_dir: PathBuf,
+        bundled_server: PathBuf,
+        runtime: Arc<LlamaCppRuntime>,
+    ) -> Self {
         let client = reqwest::Client::builder()
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             data_dir,
             bundled_server,
-            runtime: LlamaCppRuntime::new(None),
+            runtime,
             active: Mutex::new(None),
             active_strata: Mutex::new(None),
             model_architectures: Mutex::new(BTreeMap::new()),
             client,
         }
+    }
+
+    /// Returns a clone of the shared [`LlamaCppRuntime`] handle used by this controller.
+    pub fn shared_runtime(&self) -> Arc<LlamaCppRuntime> {
+        Arc::clone(&self.runtime)
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -2644,5 +2661,33 @@ mod tests {
         assert_eq!(arch.eager_table, Some(false));
         account_for_table(&mut arch, &["--no-mmap".to_string()], None, None);
         assert_eq!(arch.eager_table, Some(true));
+    }
+
+    #[test]
+    fn local_controller_shares_singleton_llama_runtime_with_factory() {
+        struct PortRestore {
+            rt: Arc<LlamaCppRuntime>,
+            orig: u16,
+        }
+        impl Drop for PortRestore {
+            fn drop(&mut self) {
+                self.rt.update_config(|c| c.port = self.orig);
+            }
+        }
+
+        let dir = TempDir::new("shared-rt");
+        let ctrl = LocalModelController::new(dir.0.clone(), dir.0.join("missing.exe"));
+        let from_factory = crate::providers::factory::get_shared_llama_runtime(None);
+        let from_manager = crate::runtime::manager::get_shared_llama_runtime(None);
+        assert!(Arc::ptr_eq(&ctrl.shared_runtime(), &from_factory));
+        assert!(Arc::ptr_eq(&ctrl.shared_runtime(), &from_manager));
+
+        let orig_port = ctrl.shared_runtime().get_config().port;
+        let _restore = PortRestore {
+            rt: ctrl.shared_runtime(),
+            orig: orig_port,
+        };
+        ctrl.shared_runtime().update_config(|c| c.port = 18082);
+        assert_eq!(from_factory.get_api_base(), "http://127.0.0.1:18082/v1");
     }
 }

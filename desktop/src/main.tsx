@@ -436,9 +436,13 @@ function App() {
   const hydrateChatsOnce = useCallback(async () => {
     if (!native || chatsLoadStartedRef.current) return
     chatsLoadStartedRef.current = true
+    let loadedOk = false
     try {
       const loaded = await chatsApi.load<Chat>()
-      if (Array.isArray(loaded) && loaded.length > 0) {
+      if (!Array.isArray(loaded)) {
+        throw new Error('Invalid chat history payload.')
+      }
+      if (loaded.length > 0) {
         setChats((current) => {
           if (!current.length) return loaded
           const ids = new Set(loaded.map((c) => c.id))
@@ -480,10 +484,13 @@ function App() {
           }
         }
       }
-    } catch {
-      // Keep current in-memory state if load fails transiently
+      loadedOk = true
+    } catch (e) {
+      // Keep current in-memory state and block overwrites until a clean load succeeds
+      chatsLoadStartedRef.current = false
+      setNotice(`Could not load chat history: ${e instanceof Error ? e.message : String(e)}`)
     } finally {
-      chatsHydratedRef.current = true
+      if (loadedOk) chatsHydratedRef.current = true
     }
   }, [])
 
@@ -907,6 +914,8 @@ function App() {
           name: event.name,
           patch: event.patch,
           changeId: event.changeId,
+          before: event.before,
+          after: event.after,
         })
         return
       case 'patchStatus':

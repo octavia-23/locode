@@ -173,6 +173,18 @@ import type {
 
 const native = isTauri()
 const send = (message: object) => invoke<void>('request', { message })
+const MESSAGE_EVENT_TYPES = new Set(['assistant', 'tool', 'diff', 'warning', 'error', 'success'])
+
+type BoundQueuedPrompt = QueuedPrompt & {
+  chatId: string
+  cwd: string
+  images?: Array<{ url: string; name: string }>
+}
+
+function sameLocalPath(a?: string, b?: string): boolean {
+  if (!a || !b) return false
+  return a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase()
+}
 
 function App() {
   const [projects, setProjects] = useState(() => saved<string[]>('projects', []))
@@ -213,7 +225,7 @@ function App() {
   const [editingChatId, setEditingChatId] = useState('')
   const [editingTitle, setEditingTitle] = useState('')
   const [editingMessage, setEditingMessage] = useState<EditingTarget | null>(null)
-  const [queuedPrompts, setQueuedPrompts] = useState<QueuedPrompt[]>([])
+  const [queuedPrompts, setQueuedPrompts] = useState<BoundQueuedPrompt[]>([])
   const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceEntry[]>([])
   const [mentionTrigger, setMentionTrigger] = useState<TriggerState | null>(null)
   const [mentionActiveIdx, setMentionActiveIdx] = useState(0)
@@ -278,6 +290,7 @@ function App() {
   const chatsLoadStartedRef = useRef(false)
   const chatsLatestRef = useRef(chats)
   const lastRunCancelledRef = useRef(false)
+  const dispatchingQueueIdRef = useRef<string | null>(null)
   const cancelRenameRef = useRef(false)
   const saveTimerRef = useRef<number | null>(null)
   const saveErrorShownRef = useRef(false)
@@ -799,7 +812,15 @@ function App() {
       return
     }
     if (event.type === 'localError' || event.type === 'unloaded') {
-      setLocal({ ...event, loading: false })
+      const keepLoading =
+        event.type === 'localError' && Boolean((event as { busy?: boolean }).busy)
+      setLocal((prev) => ({ ...event, loading: keepLoading ? Boolean(prev.loading) : false }))
+      return
+    }
+    if (event.type === 'cudaProgress' || event.type === 'strataProgress') {
+      if (event.type === 'strataProgress' && typeof event.text === 'string' && event.text) {
+        setStrataNote(event.text)
+      }
       return
     }
     if (event.type === 'models') {
@@ -975,6 +996,12 @@ function App() {
         finish(Boolean(event.cancelled))
         return
     }
+    if (!MESSAGE_EVENT_TYPES.has(event.type)) return
+    if (event.type === 'warning' || event.type === 'error') {
+      const { type, name, text, after, failed } = event
+      append(run.chat, { type, name, text, after, failed })
+      return
+    }
     if (reasoningTiming.current.text && (event.type === 'assistant' || event.type === 'tool')) {
       const elapsed = reasoningTiming.current.start
         ? Math.max(0.1, (performance.now() - reasoningTiming.current.start) / 1000)
@@ -994,12 +1021,15 @@ function App() {
     append(run.chat, { type, name, text, after, failed })
   }
 
+  const handleRef = useRef(handle)
+  handleRef.current = handle
+
   useEffect(() => {
     if (!native) {
       setNotice('Open the desktop app to connect to the agent.')
       return
     }
-    const subscription = listen<AgentEvent>('agent', (e) => handle(e.payload))
+    const subscription = listen<AgentEvent>('agent', (e) => handleRef.current(e.payload))
     subscription.then(() => send({ type: 'init', optimizationMode: optimizationModeRef.current })).catch((e) => setNotice(String(e)))
     return () => {
       void subscription.then((unlisten) => unlisten())
@@ -1096,10 +1126,33 @@ function App() {
     if (busy || !ready || queuedPrompts.length === 0 || lastRunCancelledRef.current) return
     if (local.loading || (config.provider === 'llamacpp' && !config.gguf && !config.endpoint)) return
     const nextItem = queuedPrompts[0]
+    if (dispatchingQueueIdRef.current === nextItem.id) return
     const timer = window.setTimeout(() => {
-      if (running.current.id) return
-      setQueuedPrompts((prev) => prev.filter((q) => q.id !== nextItem.id))
-      void startRun({ promptText: nextItem.text })
+      if (running.current.id || dispatchingQueueIdRef.current === nextItem.id) return
+      dispatchingQueueIdRef.current = nextItem.id
+      const boundChat = nextItem.chatId
+        ? chatsLatestRef.current.find((c) => c.id === nextItem.chatId)
+        : undefined
+      void startRunRef
+        .current({
+          promptText: nextItem.text,
+          targetChat: boundChat,
+          targetChatId: nextItem.chatId || undefined,
+          targetCwd: boundChat?.cwd || nextItem.cwd || undefined,
+          images: nextItem.images,
+          follow: true,
+          fromQueue: true,
+        })
+        .then((started) => {
+          if (started) {
+            setQueuedPrompts((prev) => prev.filter((q) => q.id !== nextItem.id))
+          }
+        })
+        .finally(() => {
+          if (dispatchingQueueIdRef.current === nextItem.id) {
+            dispatchingQueueIdRef.current = null
+          }
+        })
     }, 60)
     return () => window.clearTimeout(timer)
   }, [busy, ready, queuedPrompts, local.loading, config.provider, config.gguf, config.endpoint])
@@ -1285,6 +1338,10 @@ function App() {
     engine?: EngineConfig
   }) {
     if (message.type === 'load') {
+      if (running.current.id) {
+        setNotice('Wait for the current task to finish before loading a model.')
+        return
+      }
       const mmproj =
         message.mmproj !== undefined
           ? message.mmproj
@@ -1303,10 +1360,12 @@ function App() {
         optimizationMode: engineCfg.optimizationMode,
         engine: engineCfg,
         ...(mmproj !== undefined ? { mmproj } : {}),
-      }).catch((error) => setLocal({ text: String(error) }))
+      }).catch((error) =>
+        setLocal((prev) => ({ ...prev, loading: false, text: String(error) })),
+      )
       return
     }
-    void send(message).catch((error) => setLocal({ text: String(error) }))
+    void send(message).catch((error) => setNotice(String(error)))
   }
 
   function changeThinking(next: ThinkingLevel) {
@@ -1503,14 +1562,22 @@ function App() {
   }
 
   // Prompt queue controls
-  function enqueuePrompt(text: string) {
+  function enqueuePrompt(text: string, images?: Array<{ url: string; name: string }>) {
     const trimmed = text.trim()
     if (!trimmed) return
     setQueuedPrompts((prev) => [
       ...prev,
-      { id: crypto.randomUUID(), text: trimmed, createdAt: Date.now() },
+      {
+        id: crypto.randomUUID(),
+        text: trimmed,
+        createdAt: Date.now(),
+        chatId: selectedChat?.id || '',
+        cwd: selectedChat?.cwd || cwd || '',
+        ...(images && images.length > 0 ? { images: [...images] } : {}),
+      },
     ])
     setPrompt('')
+    setPendingImages([])
     setMentionTrigger(null)
   }
   function removeQueuedPrompt(id: string) {
@@ -1586,24 +1653,35 @@ function App() {
     promptText: string
     sample?: Demo
     targetChat?: Chat
+    targetChatId?: string
+    targetCwd?: string
     images?: Array<{ url: string; name: string }>
     follow?: boolean
-  }) {
+    fromQueue?: boolean
+  }): Promise<boolean> {
     const text = opts.promptText.trim()
-    if (!text || !ready || running.current.id) return
+    if (!text || !ready || running.current.id) return false
     if (local.loading || (config.provider === 'llamacpp' && !config.gguf && !config.endpoint)) {
-      return settings()
+      settings()
+      return false
     }
     const imagesToSend = opts.images && opts.images.length > 0 ? opts.images : undefined
     if (!opts.sample && imagesToSend && config.provider === 'llamacpp' && !local.vision) {
       setNotice('Attach a vision projector (mmproj) in Models to send images to this local model.')
-      return settings()
+      settings()
+      return false
     }
-    const folder = opts.sample?.cwd || opts.targetChat?.cwd || cwd || (await chooseProject())
-    if (!folder) return
+    const folder = opts.sample?.cwd || opts.targetChat?.cwd || opts.targetCwd || cwd || (await chooseProject())
+    if (!folder) return false
+    const reuseSelected =
+      !opts.sample &&
+      !opts.fromQueue &&
+      selectedChat &&
+      (!opts.targetChatId || selectedChat.id === opts.targetChatId) &&
+      (!opts.targetCwd || sameLocalPath(selectedChat.cwd, opts.targetCwd))
     const chat: Chat =
       opts.targetChat ||
-      (!opts.sample && selectedChat
+      (reuseSelected
         ? selectedChat
         : {
             id: crypto.randomUUID(),
@@ -1629,10 +1707,12 @@ function App() {
     if (opts.follow) requestFollow((request) => request + 1)
     setGuided(Boolean(opts.sample))
     setBusy(true)
-    setPrompt('')
-    setPendingImages([])
-    setEditingMessage(null)
-    setMentionTrigger(null)
+    if (!opts.fromQueue) {
+      setPrompt('')
+      setPendingImages([])
+      setEditingMessage(null)
+      setMentionTrigger(null)
+    }
     setNotice('')
     setMetrics(emptyMetrics)
     streamTiming.current = { ...emptyStreamTiming }
@@ -1663,11 +1743,16 @@ function App() {
         fast: fastMode,
         demoFile: opts.sample?.file,
       })
+      return true
     } catch (error) {
       append(chat.id, { type: 'error', text: String(error) })
       finish(true)
+      return false
     }
   }
+
+  const startRunRef = useRef(startRun)
+  startRunRef.current = startRun
 
   async function submit(sample?: Demo) {
     if (sample) {
@@ -1676,11 +1761,11 @@ function App() {
     }
     const text = prompt.trim()
     if (!text) return
+    const imagesToSend = pendingImages.length > 0 ? pendingImages : undefined
     if (busy) {
-      enqueuePrompt(text)
+      enqueuePrompt(text, imagesToSend)
       return
     }
-    const imagesToSend = pendingImages.length > 0 ? pendingImages : undefined
     if (editingMessage && selectedChat && editingMessage.chatId === selectedChat.id) {
       const baseMessages = selectedChat.messages.slice(0, editingMessage.index)
       await startRun({
@@ -3327,10 +3412,10 @@ function App() {
                   setCredential(secret)
                   if (!isManagedLlama) {
                     if (local.path) command({ type: 'unload' })
-                  } else if (engineChanged && (local.path || config.gguf)) {
+                  } else if ((engineChanged || !local.path) && (local.path || next.gguf || config.gguf)) {
                     command({
                       type: 'load',
-                      path: local.path || config.gguf,
+                      path: local.path || next.gguf || config.gguf,
                       context: contextRef.current,
                       thinking: thinkingRef.current,
                       engine: nextEngine,
@@ -3456,9 +3541,29 @@ function App() {
                       onUseServerPath={(serverPath) =>
                         setEngineDraft((prev) => ({ ...prev, serverPath }))
                       }
-                      onClearServerPath={() =>
-                        setEngineDraft((prev) => ({ ...prev, serverPath: undefined }))
-                      }
+                      onClearServerPath={(removedServerPath) => {
+                        setEngineDraft((prev) =>
+                          !removedServerPath || sameLocalPath(prev.serverPath, removedServerPath)
+                            ? { ...prev, serverPath: undefined }
+                            : prev,
+                        )
+                        if (
+                          !removedServerPath ||
+                          sameLocalPath(engineRef.current.serverPath, removedServerPath)
+                        ) {
+                          const cleared: EngineConfig = {
+                            ...engineRef.current,
+                            serverPath: undefined,
+                          }
+                          engineRef.current = cleared
+                          setEngine(cleared)
+                          try {
+                            localStorage.setItem('engine', JSON.stringify(cleared))
+                          } catch {
+                            // Ignore storage errors
+                          }
+                        }
+                      }}
                     />
                     <div className="engineGrid">
                       <label>

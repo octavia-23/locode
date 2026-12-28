@@ -61,18 +61,18 @@ export type GitPanelProps = {
   busy?: boolean
   error?: string
   onRefresh?: () => void
-  onCheckoutBranch?: (branch: string) => void | Promise<void>
-  onCreateBranch?: (name: string) => void | Promise<void>
-  onStage?: (path: string) => void | Promise<void>
-  onUnstage?: (path: string) => void | Promise<void>
-  onStageAll?: () => void | Promise<void>
-  onUnstageAll?: () => void | Promise<void>
+  onCheckoutBranch?: (branch: string) => boolean | void | Promise<boolean | void>
+  onCreateBranch?: (name: string) => boolean | void | Promise<boolean | void>
+  onStage?: (path: string) => boolean | void | Promise<boolean | void>
+  onUnstage?: (path: string) => boolean | void | Promise<boolean | void>
+  onStageAll?: () => boolean | void | Promise<boolean | void>
+  onUnstageAll?: () => boolean | void | Promise<boolean | void>
   onOpenDiff?: (path: string, staged: boolean) => void
-  onCommit?: (message: string) => void | Promise<void>
+  onCommit?: (message: string) => boolean | void | Promise<boolean | void>
   onGenerateCommitMessage?: () => string | void | Promise<string | void>
-  onStashSave?: (message?: string) => void | Promise<void>
-  onStashPop?: (ref: string) => void | Promise<void>
-  onInitRepo?: () => void | Promise<void>
+  onStashSave?: (message?: string) => boolean | void | Promise<boolean | void>
+  onStashPop?: (ref: string) => boolean | void | Promise<boolean | void>
+  onInitRepo?: () => boolean | void | Promise<boolean | void>
 }
 
 function statusBadge(raw: string): { code: string; tone: string } {
@@ -141,8 +141,8 @@ export default function GitPanel({
   async function handleCommit() {
     const trimmed = commitMsg.trim()
     if (!trimmed || !onCommit || busy || !status?.staged.length) return
-    await onCommit(trimmed)
-    setCommitMsg('')
+    const ok = await onCommit(trimmed)
+    if (ok !== false) setCommitMsg('')
   }
 
   async function handleGenerate() {
@@ -162,15 +162,17 @@ export default function GitPanel({
     e.preventDefault()
     const name = newBranch.trim()
     if (!name || !onCreateBranch || busy) return
-    await onCreateBranch(name)
-    setNewBranch('')
-    setCreatingBranch(false)
+    const ok = await onCreateBranch(name)
+    if (ok !== false) {
+      setNewBranch('')
+      setCreatingBranch(false)
+    }
   }
 
   async function handleStashSave() {
     if (!onStashSave || busy) return
-    await onStashSave(stashMsg.trim() || undefined)
-    setStashMsg('')
+    const ok = await onStashSave(stashMsg.trim() || undefined)
+    if (ok !== false) setStashMsg('')
   }
 
   if (loading && !status) {

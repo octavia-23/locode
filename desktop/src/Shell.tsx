@@ -209,10 +209,15 @@ const TerminalPane = forwardRef<PaneHandle, PaneProps>(function TerminalPane(
     }
     if (shell) startPayload.shell = shell
 
-    void request<number>(startPayload)
-      .then(() => {
+    void request<{ ok: boolean; session: string; pid: number }>(startPayload)
+      .then((res) => {
         if (!alive) {
           void post('close')
+          return
+        }
+        if (!res || res.ok === false) {
+          onStatusRef.current(id, 'Failed')
+          term.writeln('Failed to start terminal session.')
           return
         }
         ready = true

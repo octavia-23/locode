@@ -205,8 +205,11 @@ struct ActiveTask {
 #[derive(Default)]
 struct HostState {
     current: Option<ActiveTask>,
+    current_gen: u64,
     loading: Option<CancelSignal>,
+    loading_gen: u64,
     measuring: Option<CancelSignal>,
+    measuring_gen: u64,
     measured: bool,
     cuda_install_in_flight: bool,
     approvals: HashMap<String, oneshot::Sender<bool>>,
@@ -216,6 +219,67 @@ struct HostState {
     vector_indexes: HashMap<String, Arc<AsyncMutex<LocalVectorIndex>>>,
     model_architectures: ArchitectureMap,
     recent_worker_logs: VecDeque<String>,
+}
+
+struct CudaInstallGuard<'a>(&'a Mutex<HostState>);
+
+impl Drop for CudaInstallGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.cuda_install_in_flight = false;
+        }
+    }
+}
+
+struct LoadingGuard<'a> {
+    state: &'a Mutex<HostState>,
+    generation: u64,
+}
+
+impl LoadingGuard<'_> {
+    fn clear(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            if state.loading_gen == self.generation {
+                state.loading = None;
+            }
+        }
+    }
+}
+
+impl Drop for LoadingGuard<'_> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+struct MeasuringGuard<'a> {
+    state: &'a Mutex<HostState>,
+    generation: u64,
+}
+
+impl Drop for MeasuringGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            if state.measuring_gen == self.generation {
+                state.measuring = None;
+            }
+        }
+    }
+}
+
+struct ActiveTaskGuard<'a> {
+    state: &'a Mutex<HostState>,
+    generation: u64,
+}
+
+impl Drop for ActiveTaskGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            if state.current_gen == self.generation {
+                state.current = None;
+            }
+        }
+    }
 }
 
 /// In-process desktop engine host replacing the legacy Node.js sidecar.
@@ -794,7 +858,7 @@ impl DesktopHost {
                 let cwd = PathBuf::from(require_string(req, "cwd", "project path")?);
                 let path = require_string(req, "path", "folder path")?;
                 let res = create_directory(&cwd, path).map_err(RpcError::from_workspace)?;
-                Ok(Value::String(res))
+                Ok(json!({ "path": res }))
             }
             "rename" => {
                 let cwd = PathBuf::from(require_string(req, "cwd", "project path")?);
@@ -1305,6 +1369,8 @@ impl DesktopHost {
                 Ok(json!({ "ok": true, "killed": killed }))
             }
             "ports" => {
+                // Intentionally ignores `cwd`: listening ports are filtered by optional `pids`
+                // and scanned with `timeoutMs`.
                 let pids: Option<Vec<u32>> = req.get("pids").and_then(Value::as_array).map(|arr| {
                     arr.iter()
                         .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
@@ -1400,7 +1466,7 @@ impl DesktopHost {
                     .unwrap_or(0) as u16;
                 let host = Arc::clone(self);
                 let cb = move |text: &str| {
-                    host.send("status", json!({ "text": text }));
+                    host.send("strataProgress", json!({ "text": text }));
                 };
                 let cancel = CancelSignal::new();
                 let res = prepare_strata_pack(
@@ -1431,13 +1497,14 @@ impl DesktopHost {
                     }
                     state.cuda_install_in_flight = true;
                 }
+                let _cuda_guard = CudaInstallGuard(&self.state);
                 let host = Arc::clone(self);
                 let opts = InstallCudaOptions {
                     cancel: None,
                     manifest: None,
                     on_progress: Some(Arc::new(move |progress| {
                         host.send(
-                            "status",
+                            "cudaProgress",
                             json!({ "text": progress.message, "cudaRuntime": progress }),
                         );
                     })),
@@ -1446,9 +1513,6 @@ impl DesktopHost {
                     available_disk_bytes: None,
                 };
                 let res = install_cuda_runtime(&self.data_dir, Some(opts)).await;
-                if let Ok(mut state) = self.state.lock() {
-                    state.cuda_install_in_flight = false;
-                }
                 Ok(serde_json::to_value(res?)?)
             }
             "removeCudaRuntime" => {
@@ -1460,6 +1524,16 @@ impl DesktopHost {
                     if state.cuda_install_in_flight {
                         return Err(RpcError::msg(
                             "Cannot remove CUDA runtime while an installation is in progress.",
+                        ));
+                    }
+                    if state.loading.is_some() {
+                        return Err(RpcError::msg(
+                            "Cannot remove CUDA runtime while a model is loading.",
+                        ));
+                    }
+                    if state.measuring.is_some() {
+                        return Err(RpcError::msg(
+                            "Cannot remove CUDA runtime while calibration is running.",
                         ));
                     }
                 }
@@ -2304,7 +2378,7 @@ impl DesktopHost {
     }
 
     async fn load(self: &Arc<Self>, req: LocalLoadRequest) {
-        {
+        let (cancel, loading_gen) = {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
@@ -2329,16 +2403,18 @@ impl DesktopHost {
                 self.send("localError", payload);
                 return;
             }
+            let sig = CancelSignal::new();
             state.measured = false;
-            state.loading = Some(CancelSignal::new());
-        }
+            state.loading_gen = state.loading_gen.wrapping_add(1);
+            let generation = state.loading_gen;
+            state.loading = Some(sig.clone());
+            (sig, generation)
+        };
+        let loading_guard = LoadingGuard {
+            state: &self.state,
+            generation: loading_gen,
+        };
         self.pause_benchmark();
-        let cancel = self
-            .state
-            .lock()
-            .ok()
-            .and_then(|s| s.loading.clone())
-            .unwrap_or_default();
 
         self.send("localProgress", json!({ "text": "Preparing model…" }));
         let host = Arc::clone(self);
@@ -2357,9 +2433,7 @@ impl DesktopHost {
                         self.send("localReady", val);
                     }
                 }
-                if let Ok(mut s) = self.state.lock() {
-                    s.loading = None;
-                }
+                loading_guard.clear();
                 let host_bench = Arc::clone(self);
                 tokio::spawn(async move {
                     host_bench.benchmark(false).await;
@@ -2379,9 +2453,7 @@ impl DesktopHost {
                     );
                 }
                 self.send("localError", payload);
-                if let Ok(mut s) = self.state.lock() {
-                    s.loading = None;
-                }
+                loading_guard.clear();
             }
         }
     }
@@ -2390,7 +2462,7 @@ impl DesktopHost {
         let Some(model) = self.local.active_model() else {
             return;
         };
-        let cancel = {
+        let (cancel, measuring_gen) = {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
@@ -2398,8 +2470,14 @@ impl DesktopHost {
                 return;
             }
             let sig = CancelSignal::new();
+            state.measuring_gen = state.measuring_gen.wrapping_add(1);
+            let generation = state.measuring_gen;
             state.measuring = Some(sig.clone());
-            sig
+            (sig, generation)
+        };
+        let _measuring_guard = MeasuringGuard {
+            state: &self.state,
+            generation: measuring_gen,
         };
         self.send("calibration", json!({ "phase": "measuring" }));
 
@@ -2521,9 +2599,6 @@ impl DesktopHost {
                 }
             }
         }
-        if let Ok(mut s) = self.state.lock() {
-            s.measuring = None;
-        }
     }
 
     async fn ollama_models(
@@ -2579,7 +2654,7 @@ impl DesktopHost {
             .to_string();
         let cancel_token = CancellationToken::new();
         let load_cancel = CancelSignal::new();
-        {
+        let current_gen = {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
@@ -2591,12 +2666,19 @@ impl DesktopHost {
                 );
                 return;
             }
+            state.current_gen = state.current_gen.wrapping_add(1);
+            let generation = state.current_gen;
             state.current = Some(ActiveTask {
                 id: task_id.clone(),
                 cancel: cancel_token.clone(),
                 load_cancel: load_cancel.clone(),
             });
-        }
+            generation
+        };
+        let _active_task_guard = ActiveTaskGuard {
+            state: &self.state,
+            generation: current_gen,
+        };
 
         let run_start = Instant::now();
         let first_token_ms: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
@@ -2918,7 +3000,11 @@ impl DesktopHost {
                 });
 
             if !cancel_token.is_cancelled() {
-                let _ = agent.run(prompt, valid_images).await;
+                if let Err(err) = agent.run(prompt, valid_images).await {
+                    if !cancel_token.is_cancelled() {
+                        self.send("error", json!({ "text": err.to_string() }));
+                    }
+                }
             }
             let end_budget = agent.get_context_budget();
             self.send(
@@ -3021,7 +3107,9 @@ impl DesktopHost {
 
         let should_bench = {
             if let Ok(mut s) = self.state.lock() {
-                s.current = None;
+                if s.current_gen == current_gen {
+                    s.current = None;
+                }
                 !s.measured
             } else {
                 false
@@ -3449,7 +3537,7 @@ fn parse_search_options(val: Option<&Value>) -> SearchOptions {
         case_sensitive: obj.get("caseSensitive").and_then(Value::as_bool) == Some(true),
         whole_word: obj.get("wholeWord").and_then(Value::as_bool) == Some(true),
         include_ignored: obj.get("includeIgnored").and_then(Value::as_bool) == Some(true),
-        max_results: opt_usize(obj, "maxResults"),
+        max_results: opt_usize(obj, "maxResults").or_else(|| opt_usize(obj, "maxMatches")),
         max_files: opt_usize(obj, "maxFiles"),
         max_file_bytes: opt_u64(obj, "maxFileBytes"),
         max_matches_per_file: opt_usize(obj, "maxMatchesPerFile"),
@@ -4379,6 +4467,165 @@ mod tests {
             let upper = "C:\\Temp\\Repo";
             let lower = "c:\\Temp\\Repo\\src\\main.rs";
             assert_eq!(relative_change_path(Path::new(upper), lower), "src/main.rs");
+        }
+
+        host.shutdown().await;
+        let _ = fs::remove_dir_all(data_dir);
+        let _ = fs::remove_dir_all(work_dir);
+    }
+
+    #[tokio::test]
+    async fn wave2_host_guards_and_ipc_contracts() {
+        let data_dir = temp_dir("wave2-contracts");
+        let work_dir = temp_dir("wave2-work");
+        let events: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = Arc::clone(&events);
+        let host = DesktopHost::new(
+            data_dir.clone(),
+            PathBuf::from("llama-server"),
+            Arc::new(move |evt| {
+                sink_events.lock().expect("events lock").push(evt);
+            }),
+        );
+
+        // createDirectory returns { path }.
+        host.handle_message(json!({
+            "type": "workspace",
+            "rid": "cd1",
+            "op": "createDirectory",
+            "cwd": work_dir,
+            "path": "nested/dir"
+        }))
+        .await;
+        let created = events
+            .lock()
+            .expect("events lock")
+            .iter()
+            .find(|e| e.get("rid") == Some(&json!("cd1")))
+            .cloned()
+            .expect("createDirectory reply");
+        assert!(created
+            .pointer("/value/path")
+            .and_then(Value::as_str)
+            .is_some());
+
+        // parse_search_options accepts maxResults and falls back to maxMatches.
+        let opts_new = parse_search_options(Some(&json!({ "maxResults": 12 })));
+        assert_eq!(opts_new.max_results, Some(12));
+        let opts_old = parse_search_options(Some(&json!({ "maxMatches": 7 })));
+        assert_eq!(opts_old.max_results, Some(7));
+        let opts_both = parse_search_options(Some(&json!({ "maxResults": 5, "maxMatches": 9 })));
+        assert_eq!(opts_both.max_results, Some(5));
+
+        // removeCudaRuntime is blocked while loading or measuring is active.
+        events.lock().expect("events lock").clear();
+        {
+            let mut st = host.state.lock().expect("state lock");
+            st.loading_gen = 1;
+            st.loading = Some(CancelSignal::new());
+        }
+        host.handle_message(json!({
+            "type": "inference",
+            "rid": "rm-load",
+            "op": "removeCudaRuntime"
+        }))
+        .await;
+        let rm_load_err = events
+            .lock()
+            .expect("events lock")
+            .iter()
+            .find(|e| e.get("rid") == Some(&json!("rm-load")))
+            .and_then(|e| e.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            rm_load_err.contains("loading"),
+            "expected loading error, got: {rm_load_err}"
+        );
+
+        {
+            let mut st = host.state.lock().expect("state lock");
+            st.loading = None;
+            st.measuring_gen = 1;
+            st.measuring = Some(CancelSignal::new());
+        }
+        host.handle_message(json!({
+            "type": "inference",
+            "rid": "rm-meas",
+            "op": "removeCudaRuntime"
+        }))
+        .await;
+        let rm_meas_err = events
+            .lock()
+            .expect("events lock")
+            .iter()
+            .find(|e| e.get("rid") == Some(&json!("rm-meas")))
+            .and_then(|e| e.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            rm_meas_err.contains("calibration"),
+            "expected calibration error, got: {rm_meas_err}"
+        );
+
+        // RAII drop guards clear flags on drop, and stale generation guards do not clear newer state.
+        {
+            let mut st = host.state.lock().expect("state lock");
+            st.cuda_install_in_flight = true;
+            st.loading_gen = 2;
+            st.loading = Some(CancelSignal::new());
+            st.measuring_gen = 2;
+            st.measuring = Some(CancelSignal::new());
+            st.current_gen = 2;
+            st.current = Some(ActiveTask {
+                id: "t2".to_string(),
+                cancel: CancellationToken::new(),
+                load_cancel: CancelSignal::new(),
+            });
+        }
+        {
+            let _stale_load = LoadingGuard {
+                state: &host.state,
+                generation: 1,
+            };
+            let _stale_meas = MeasuringGuard {
+                state: &host.state,
+                generation: 1,
+            };
+            let _stale_task = ActiveTaskGuard {
+                state: &host.state,
+                generation: 1,
+            };
+        }
+        {
+            let st = host.state.lock().expect("state lock");
+            assert!(st.loading.is_some());
+            assert!(st.measuring.is_some());
+            assert!(st.current.is_some());
+        }
+        {
+            let _cuda = CudaInstallGuard(&host.state);
+            let _load = LoadingGuard {
+                state: &host.state,
+                generation: 2,
+            };
+            let _meas = MeasuringGuard {
+                state: &host.state,
+                generation: 2,
+            };
+            let _task = ActiveTaskGuard {
+                state: &host.state,
+                generation: 2,
+            };
+        }
+        {
+            let st = host.state.lock().expect("state lock");
+            assert!(!st.cuda_install_in_flight);
+            assert!(st.loading.is_none());
+            assert!(st.measuring.is_none());
+            assert!(st.current.is_none());
         }
 
         host.shutdown().await;

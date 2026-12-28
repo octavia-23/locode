@@ -12,7 +12,13 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Default)]
-pub struct Worker(Mutex<Option<Arc<DesktopHost>>>);
+struct WorkerState {
+    host: Option<Arc<DesktopHost>>,
+    shutting_down: bool,
+}
+
+#[derive(Default)]
+pub struct Worker(Mutex<WorkerState>);
 
 fn resolve_bundled_server(app: &AppHandle) -> PathBuf {
     let base = if cfg!(debug_assertions) {
@@ -31,33 +37,50 @@ fn resolve_bundled_server(app: &AppHandle) -> PathBuf {
 }
 
 impl Worker {
-    fn get_or_init(&self, app: &AppHandle) -> Result<Arc<DesktopHost>, String> {
+    fn get_or_init_with<F>(&self, init: F) -> Result<Arc<DesktopHost>, String>
+    where
+        F: FnOnce() -> Result<Arc<DesktopHost>, String>,
+    {
         let mut guard = self
             .0
             .lock()
             .map_err(|_| "Engine state unavailable".to_string())?;
-        if let Some(ref existing) = *guard {
-            if !existing.is_shutting_down() {
-                return Ok(Arc::clone(existing));
-            }
+        if guard.shutting_down {
+            return Err("Engine shutting down.".into());
         }
-        let data_dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
-        let bundled_server = resolve_bundled_server(app);
-        let emitter_app = app.clone();
-        let host = DesktopHost::new(
-            data_dir,
-            bundled_server,
-            Arc::new(move |event| {
-                let _ = emitter_app.emit("agent", event);
-            }),
-        );
-        *guard = Some(Arc::clone(&host));
+        if let Some(ref existing) = guard.host {
+            if existing.is_shutting_down() {
+                guard.shutting_down = true;
+                return Err("Engine shutting down.".into());
+            }
+            return Ok(Arc::clone(existing));
+        }
+        let host = init()?;
+        guard.host = Some(Arc::clone(&host));
         Ok(host)
+    }
+
+    fn get_or_init(&self, app: &AppHandle) -> Result<Arc<DesktopHost>, String> {
+        self.get_or_init_with(|| {
+            let data_dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+            let bundled_server = resolve_bundled_server(app);
+            let emitter_app = app.clone();
+            Ok(DesktopHost::new(
+                data_dir,
+                bundled_server,
+                Arc::new(move |event| {
+                    let _ = emitter_app.emit("agent", event);
+                }),
+            ))
+        })
     }
 
     /// Synchronously cancels active tasks and closes all PTY terminals.
     pub fn shutdown_sync(&self) {
-        let host = self.0.lock().ok().and_then(|mut g| g.take());
+        let host = self.0.lock().ok().and_then(|mut g| {
+            g.shutting_down = true;
+            g.host.take()
+        });
         if let Some(h) = host {
             h.shutdown_sync();
         }
@@ -65,7 +88,10 @@ impl Worker {
 
     /// Full graceful shutdown awaiting local inference server termination.
     pub async fn shutdown(&self) {
-        let host = self.0.lock().ok().and_then(|mut g| g.take());
+        let host = self.0.lock().ok().and_then(|mut g| {
+            g.shutting_down = true;
+            g.host.take()
+        });
         if let Some(h) = host {
             h.shutdown().await;
         }
@@ -120,7 +146,10 @@ mod tests {
             }),
         );
 
-        let worker = Worker(Mutex::new(Some(Arc::clone(&host))));
+        let worker = Worker(Mutex::new(WorkerState {
+            host: Some(Arc::clone(&host)),
+            shutting_down: false,
+        }));
         host.handle_message(json!({ "type": "prompts", "rid": "r1", "op": "list" }))
             .await;
 
@@ -136,7 +165,8 @@ mod tests {
         worker.shutdown().await;
         assert!(host.is_shutting_down());
         assert_eq!(host.active_terminal_count(), 0);
-        assert!(worker.0.lock().expect("worker lock").is_none());
+        assert!(worker.0.lock().expect("worker lock").host.is_none());
+        assert!(worker.0.lock().expect("worker lock").shutting_down);
 
         let _ = std::fs::remove_dir_all(data_dir);
     }
@@ -150,9 +180,75 @@ mod tests {
             Arc::new(|_| {}),
         );
         {
-            let _worker = Worker(Mutex::new(Some(Arc::clone(&host))));
+            let _worker = Worker(Mutex::new(WorkerState {
+                host: Some(Arc::clone(&host)),
+                shutting_down: false,
+            }));
         }
         assert!(host.is_shutting_down());
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn worker_get_or_init_blocks_respawn_during_and_after_shutdown() {
+        let data_dir = temp_data_dir();
+        let init_calls = Arc::new(AtomicUsize::new(0));
+        let host = DesktopHost::new(
+            data_dir.clone(),
+            PathBuf::from("llama-server"),
+            Arc::new(|_| {}),
+        );
+
+        // Case 1: explicit shutdown marks worker shutting_down and blocks future get_or_init.
+        let worker = Worker(Mutex::new(WorkerState {
+            host: Some(Arc::clone(&host)),
+            shutting_down: false,
+        }));
+        worker.shutdown().await;
+        let calls_ref = Arc::clone(&init_calls);
+        let dir_clone = data_dir.clone();
+        let err = match worker.get_or_init_with(|| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(DesktopHost::new(
+                dir_clone,
+                PathBuf::from("llama-server"),
+                Arc::new(|_| {}),
+            ))
+        }) {
+            Ok(_) => panic!("expected shutdown error after shutdown()"),
+            Err(e) => e,
+        };
+        assert_eq!(err, "Engine shutting down.");
+        assert_eq!(init_calls.load(Ordering::SeqCst), 0);
+
+        // Case 2: existing host already shutting down blocks fallthrough respawn.
+        let host2 = DesktopHost::new(
+            data_dir.clone(),
+            PathBuf::from("llama-server"),
+            Arc::new(|_| {}),
+        );
+        host2.shutdown_sync();
+        let worker2 = Worker(Mutex::new(WorkerState {
+            host: Some(host2),
+            shutting_down: false,
+        }));
+        let calls_ref2 = Arc::clone(&init_calls);
+        let dir_clone2 = data_dir.clone();
+        let err2 = match worker2.get_or_init_with(|| {
+            calls_ref2.fetch_add(1, Ordering::SeqCst);
+            Ok(DesktopHost::new(
+                dir_clone2,
+                PathBuf::from("llama-server"),
+                Arc::new(|_| {}),
+            ))
+        }) {
+            Ok(_) => panic!("expected shutdown error when existing host is shutting down"),
+            Err(e) => e,
+        };
+        assert_eq!(err2, "Engine shutting down.");
+        assert_eq!(init_calls.load(Ordering::SeqCst), 0);
+        assert!(worker2.0.lock().expect("worker lock").shutting_down);
+
         let _ = std::fs::remove_dir_all(data_dir);
     }
 }

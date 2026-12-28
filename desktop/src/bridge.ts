@@ -47,6 +47,10 @@ export function route(event: any) {
   return false
 }
 
+const LONG_INSTALL_RPC_TIMEOUT_MS = 15 * 60_000
+const DISCOVERY_SCAN_TIMEOUT_MS = 120_000
+const VECTOR_INDEX_TIMEOUT_MS = 5 * 60_000
+
 /**
  * Clean explicit RPC call without implicit type override hacks.
  */
@@ -237,7 +241,7 @@ export const workspaceApi = {
   setPinned: (cwd: string, paths: string[]) =>
     call<string[]>('workspace', { op: 'setPinned', cwd, paths }),
   reveal: (cwd: string, path = '.') =>
-    call<{ target: string }>('workspace', { op: 'reveal', cwd, path }),
+    call<{ path: string }>('workspace', { op: 'reveal', cwd, path }),
   restore: (cwd: string, snapshotId: string, redo = false) =>
     call<string>('workspace', { op: 'restore', cwd, snapshotId, redo }),
   snapshots: (cwd?: string) => call<unknown[]>('workspace', { op: 'snapshots', cwd }),
@@ -288,7 +292,7 @@ export const gitApi = {
 
 export const terminalApi = {
   profiles: (refresh = false) =>
-    call<any[]>('terminal', { op: 'profiles', data: refresh ? 'refresh' : '' }),
+    call<any[]>('terminal', { op: 'profiles', refresh }),
   list: (cwd?: string) => call<any[]>('terminal', { op: 'list', cwd }),
   start: (payload: {
     session: string
@@ -297,7 +301,7 @@ export const terminalApi = {
     rows?: number
     shell?: string
     label?: string
-  }) => call<number>('terminal', { op: 'start', ...payload }),
+  }) => call<{ ok: boolean; session: string; pid: number }>('terminal', { op: 'start', ...payload }),
   write: (session: string, data: string) =>
     invoke('request', { message: { type: 'terminal', op: 'write', session, data } }),
   resize: (session: string, cols: number, rows: number) =>
@@ -306,7 +310,8 @@ export const terminalApi = {
     invoke('request', { message: { type: 'terminal', op: 'close', session } }),
   killProject: (cwd: string) => call<{ killed: number }>('terminal', { op: 'killProject', cwd }),
   killAll: () => call<{ killed: number }>('terminal', { op: 'killAll' }),
-  ports: (cwd?: string) => call<any[]>('terminal', { op: 'ports', cwd }),
+  ports: (options?: { pids?: number[]; timeoutMs?: number }) =>
+    call<any[]>('terminal', { op: 'ports', ...options }),
 }
 
 export const changesApi = {
@@ -387,7 +392,7 @@ export const inferenceApi = {
       plePath?: string
       profilePath: string
       ready: boolean
-    }>('inference', { op: 'prepareStrataPack', path }),
+    }>('inference', { op: 'prepareStrataPack', path }, LONG_INSTALL_RPC_TIMEOUT_MS),
   cudaRuntimeStatus: () =>
     call<{
       supported: boolean
@@ -413,7 +418,7 @@ export const inferenceApi = {
       installedBytes: number
       downloadBytes: number
       nvidiaDetected: boolean
-    }>('inference', { op: 'installCudaRuntime' }),
+    }>('inference', { op: 'installCudaRuntime' }, LONG_INSTALL_RPC_TIMEOUT_MS),
   removeCudaRuntime: () =>
     call<{
       supported: boolean
@@ -436,7 +441,8 @@ export const chatsApi = {
 
 export const discoveryApi = {
   dirs: () => call<any[]>('discovery', { op: 'dirs' }),
-  scan: (options?: Record<string, unknown>) => call<any>('discovery', { op: 'scan', ...options }),
+  scan: (options?: Record<string, unknown>) =>
+    call<any>('discovery', { op: 'scan', ...options }, DISCOVERY_SCAN_TIMEOUT_MS),
   recommend: (options?: { hardware?: Record<string, unknown>; mode?: string; limit?: number }) =>
     call<any[]>('discovery', { op: 'recommend', ...options }),
 }
@@ -574,7 +580,7 @@ export type VectorIndexStatus = {
 export const vectorApi = {
   status: (cwd: string) => call<VectorIndexStatus>('vector', { op: 'status', cwd }),
   index: (cwd: string, options?: { force?: boolean }) =>
-    call<VectorIndexStatus>('vector', { op: 'index', cwd, ...options }),
+    call<VectorIndexStatus>('vector', { op: 'index', cwd, ...options }, VECTOR_INDEX_TIMEOUT_MS),
   search: (cwd: string, query: string, options?: { limit?: number; pathPrefix?: string }) =>
     call<VectorChunkHit[]>('vector', { op: 'search', cwd, query, ...options }),
   clear: (cwd: string) => call<{ ok: boolean }>('vector', { op: 'clear', cwd }),

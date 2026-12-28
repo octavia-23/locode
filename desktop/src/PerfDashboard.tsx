@@ -320,10 +320,14 @@ export default function PerfDashboard({
 }: PerfDashboardProps) {
   const [confirmClear, setConfirmClear] = useState(false)
 
-  const currentRun = latestRun ?? (history.length ? history[history.length - 1] : null)
+  const sortedHistory = useMemo(
+    () => [...history].sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0)),
+    [history],
+  )
+  const currentRun = latestRun ?? (sortedHistory.length ? sortedHistory[sortedHistory.length - 1] : null)
   const tableRows = useMemo(
-    () => (summaries?.length ? summaries : aggregateRuns(history)),
-    [summaries, history],
+    () => (summaries?.length ? summaries : aggregateRuns(sortedHistory)),
+    [summaries, sortedHistory],
   )
 
   const memTotal = memoryEstimate
@@ -548,7 +552,7 @@ export default function PerfDashboard({
       {/* Historical trend chart */}
       <section className="perfCard">
         <div className="perfSectionHead">Speed history</div>
-        <TrendChart runs={history} />
+        <TrendChart runs={sortedHistory} />
       </section>
 
       {/* Comparison table */}

@@ -113,7 +113,7 @@ export function Shell(props: ShellProps) {
     if (!props.visible) return
     setCheckingPorts(true)
     try {
-      const list = await terminalApi.ports(props.cwd)
+      const list = await terminalApi.ports()
       if (!Array.isArray(list)) {
         setPorts([])
         return
@@ -755,7 +755,7 @@ export function Explorer({
           caseSensitive: srchCase,
           regex: srchRegex,
           includeIgnored,
-          maxMatches: 200,
+          maxResults: 200,
         })
         .then((res) => {
           if (live) setSrchResult(res)
@@ -1312,14 +1312,16 @@ export function GitView({ cwd, revision = 0, openFile }: GitViewProps) {
     void refreshAll()
   }, [refreshAll, revision])
 
-  async function runAction(fn: () => Promise<unknown>) {
+  async function runAction(fn: () => Promise<unknown>): Promise<boolean> {
     setBusy(true)
     setError('')
     try {
       await fn()
       await refreshAll()
+      return true
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
+      return false
     } finally {
       setBusy(false)
     }
@@ -1517,12 +1519,18 @@ export function Dock({
   const [hunkStateByChange, setHunkStateByChange] = useState<
     Record<string, Record<number, 'accepted' | 'rejected' | 'pending'>>
   >({})
+  const [currentHashByChange, setCurrentHashByChange] = useState<Record<string, string | null>>({})
   const editorId = useId()
   const filePanelId = (file: string) => editorId + '-' + encodeURIComponent(file)
 
   useEffect(() => {
     if (panel === 'Changes') setHasOpenedChanges(true)
   }, [panel])
+
+  useEffect(() => {
+    setCurrentHashByChange({})
+    setHunkStateByChange({})
+  }, [cwd])
 
   function closeEditorTab(file: string, restoreFocus: boolean) {
     if (!onCloseTab(file) || !restoreFocus) return
@@ -1550,7 +1558,7 @@ export function Dock({
     [cwd, onFileSaved],
   )
 
-  async function restore(m: Change) {
+  async function restore(m: Change, changeKey?: string) {
     if (!m.snapshotId) return
     if (confirm !== m.snapshotId) {
       setConfirm(m.snapshotId)
@@ -1560,6 +1568,20 @@ export function Dock({
     save(true)
     try {
       await workspaceApi.restore(cwd, m.snapshotId, Boolean(m.undone))
+      if (changeKey) {
+        setCurrentHashByChange((prev) => {
+          if (!Object.prototype.hasOwnProperty.call(prev, changeKey)) return prev
+          const next = { ...prev }
+          delete next[changeKey]
+          return next
+        })
+        setHunkStateByChange((prev) => {
+          if (!Object.prototype.hasOwnProperty.call(prev, changeKey)) return prev
+          const next = { ...prev }
+          delete next[changeKey]
+          return next
+        })
+      }
       restored(m.snapshotId)
     } catch (e) {
       setError(String(e))
@@ -1571,6 +1593,14 @@ export function Dock({
 
   function changeKeyFor(m: Change, index: number) {
     return m.changeId ? `${m.changeId}:${m.name}` : m.snapshotId || `${m.name || 'edit'}-${index}`
+  }
+
+  async function sha256Hex(text: string): Promise<string> {
+    const bytes = new TextEncoder().encode(text)
+    const digest = await crypto.subtle.digest('SHA-256', bytes)
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('')
   }
 
   async function decideChangeHunk(
@@ -1590,10 +1620,33 @@ export function Dock({
       const parsed = await changesApi.parseHunks(beforeText, afterText)
       const targetHunk = Array.isArray(parsed) ? parsed[hunkIndex] : undefined
       const hunkId = targetHunk?.id || `hunk-${hunkIndex}`
-      await changesApi.decideHunk(cwd, normalizedPath, hunkId, decision, {
+      let expectedCurrentHash: string | undefined
+      if (Object.prototype.hasOwnProperty.call(currentHashByChange, changeKey)) {
+        expectedCurrentHash = currentHashByChange[changeKey] ?? undefined
+      } else if (m.before === null && typeof m.after === 'string') {
+        if (decision === 'reject') {
+          expectedCurrentHash = await sha256Hex(m.after)
+        }
+      } else if (typeof m.before === 'string' && m.after === null) {
+        if (decision === 'accept') {
+          expectedCurrentHash = await sha256Hex(m.before)
+        }
+      } else if (typeof m.before === 'string' && typeof m.after === 'string') {
+        expectedCurrentHash = await sha256Hex(decision === 'reject' ? m.after : m.before)
+      }
+      const res = await changesApi.decideHunk(cwd, normalizedPath, hunkId, decision, {
         before: m.before ?? null,
         after: m.after ?? null,
+        ...(expectedCurrentHash !== undefined ? { expectedCurrentHash } : {}),
       })
+      if (res) {
+        // `HunkActionResult.hash` uses `skip_serializing_if = "Option::is_none"`,
+        // so an omitted key means the file no longer exists on disk (null).
+        setCurrentHashByChange((prev) => ({
+          ...prev,
+          [changeKey]: typeof res.hash === 'string' ? res.hash : null,
+        }))
+      }
       setHunkStateByChange((prev) => ({
         ...prev,
         [changeKey]: {
@@ -1643,6 +1696,12 @@ export function Dock({
         const map: Record<number, 'accepted' | 'rejected' | 'pending'> = {}
         for (let idx = 0; idx < count; idx++) map[idx] = nextStatus
         return { ...prev, [changeKey]: map }
+      })
+      setCurrentHashByChange((prev) => {
+        if (!Object.prototype.hasOwnProperty.call(prev, changeKey)) return prev
+        const next = { ...prev }
+        delete next[changeKey]
+        return next
       })
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -1849,7 +1908,7 @@ export function Dock({
                       {confirm === m.snapshotId && (
                         <button onClick={() => setConfirm('')}>Cancel</button>
                       )}
-                      <button disabled={busy || saving} onClick={() => void restore(m)}>
+                      <button disabled={busy || saving} onClick={() => void restore(m, cKey)}>
                         {m.undone ? <Redo2 /> : <Undo2 />}
                         {confirm === m.snapshotId ? 'Confirm ' : ''}
                         {m.undone ? 'Restore' : 'Undo'}

@@ -6,7 +6,6 @@ import PerfDashboard, {
   type OptimizationModeId,
   type PerfMemoryEstimate,
   type PerfMetricRun,
-  type PerfModelSummary,
 } from './PerfDashboard'
 import './hardware.css'
 
@@ -63,7 +62,6 @@ export function Hardware({ optimizationMode, onOptimizationModeChange }: Hardwar
   const perfTabRef = useRef<HTMLButtonElement>(null)
 
   const [history, setHistory] = useState<PerfMetricRun[]>([])
-  const [summaries, setSummaries] = useState<PerfModelSummary[]>([])
   const [memoryEstimate, setMemoryEstimate] = useState<PerfMemoryEstimate | null>(null)
   const [localMode, setLocalMode] = useState<OptimizationModeId>(optimizationMode || 'balanced')
   const [perfBusy, setPerfBusy] = useState(false)
@@ -111,32 +109,15 @@ export function Hardware({ optimizationMode, onOptimizationModeChange }: Hardwar
   const loadPerf = useCallback(async () => {
     if (!isTauri()) return
     try {
-      const [rawHistory, rawSummaries, active] = await Promise.all([
+      const [rawHistory, active] = await Promise.all([
         metricsApi.query().catch(() => []),
-        metricsApi.summary().catch(() => []),
         inferenceApi.active().catch(() => null),
       ])
       if (Array.isArray(rawHistory)) {
-        setHistory(rawHistory as PerfMetricRun[])
-      }
-      if (Array.isArray(rawSummaries)) {
-        setSummaries(
-          rawSummaries.map((s: any) => ({
-            key: s.key || `${s.modelId}-${s.optimizationMode}-${s.contextSize}`,
-            modelId: String(s.modelId || ''),
-            modelName: s.modelName,
-            quant: s.quant,
-            optimizationMode: s.optimizationMode,
-            contextSize: s.contextSize,
-            gpuLayers: s.gpuLayers,
-            kvCache: s.kvCache,
-            runs: Number(s.count ?? s.runs ?? 0),
-            medianGenTps: s.genTps?.median ?? s.medianGenTps,
-            meanGenTps: s.genTps?.mean ?? s.meanGenTps,
-            p95GenTps: s.genTps?.p95 ?? s.p95GenTps,
-            medianPromptTps: s.promptTps?.median ?? s.medianPromptTps,
-          })),
+        const sorted = [...(rawHistory as PerfMetricRun[])].sort(
+          (a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0),
         )
+        setHistory(sorted)
       }
       if (active?.memoryEstimate) {
         setMemoryEstimate(active.memoryEstimate as PerfMemoryEstimate)
@@ -185,7 +166,6 @@ export function Hardware({ optimizationMode, onOptimizationModeChange }: Hardwar
     try {
       await metricsApi.clear()
       setHistory([])
-      setSummaries([])
       setPerfNotice('Performance history cleared.')
     } catch (err) {
       setPerfNotice(err instanceof Error ? err.message : String(err))
@@ -383,7 +363,6 @@ export function Hardware({ optimizationMode, onOptimizationModeChange }: Hardwar
             onSelectMode={handleSelectMode}
             memoryEstimate={memoryEstimate}
             history={history}
-            summaries={summaries}
             busy={perfBusy}
             onExportDiagnostics={() => void handleExportDiagnostics()}
             onClearMetrics={() => void handleClearMetrics()}

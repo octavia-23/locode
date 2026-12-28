@@ -1,7 +1,20 @@
 import { useCallback, useEffect, useState } from 'react'
+import { listen } from '@tauri-apps/api/event'
+import { isTauri } from '@tauri-apps/api/core'
 import { inferenceApi } from './bridge'
 
 type CudaStatus = Awaited<ReturnType<typeof inferenceApi.cudaRuntimeStatus>>
+
+type CudaProgressEvent = {
+  type?: string
+  text?: string
+  cudaRuntime?: {
+    message?: string
+    bytes?: number
+    totalBytes?: number
+    phase?: string
+  }
+}
 
 function formatMb(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB'
@@ -21,10 +34,11 @@ export function CudaRuntimeRow({
 }: {
   activeServerPath?: string
   onUseServerPath: (serverPath: string) => void
-  onClearServerPath: () => void
+  onClearServerPath: (removedServerPath?: string) => void
 }) {
   const [status, setStatus] = useState<CudaStatus | null>(null)
   const [busy, setBusy] = useState<'install' | 'remove' | null>(null)
+  const [progressText, setProgressText] = useState('')
   const [error, setError] = useState('')
 
   const refresh = useCallback(async () => {
@@ -40,12 +54,40 @@ export function CudaRuntimeRow({
     void refresh()
   }, [refresh])
 
+  useEffect(() => {
+    if (!isTauri() || busy !== 'install') return
+    let active = true
+    const sub = listen<CudaProgressEvent>('agent', (e) => {
+      if (!active || e.payload?.type !== 'cudaProgress') return
+      const prog = e.payload.cudaRuntime
+      if (prog?.message) {
+        if (
+          typeof prog.bytes === 'number' &&
+          typeof prog.totalBytes === 'number' &&
+          prog.totalBytes > 0
+        ) {
+          const pct = Math.min(100, Math.round((prog.bytes / prog.totalBytes) * 100))
+          setProgressText(`${prog.message} (${pct}%)`)
+        } else {
+          setProgressText(prog.message)
+        }
+      } else if (typeof e.payload.text === 'string' && e.payload.text) {
+        setProgressText(e.payload.text)
+      }
+    })
+    return () => {
+      active = false
+      void sub.then((unlisten) => unlisten())
+    }
+  }, [busy])
+
   if (!status || !status.supported) return null
 
   const isSelected = samePath(activeServerPath, status.serverPath)
 
   const handleInstall = async () => {
     setError('')
+    setProgressText('Downloading and verifying SHA-256 digests…')
     setBusy('install')
     try {
       const next = await inferenceApi.installCudaRuntime()
@@ -58,16 +100,18 @@ export function CudaRuntimeRow({
       await refresh()
     } finally {
       setBusy(null)
+      setProgressText('')
     }
   }
 
   const handleRemove = async () => {
+    const removedPath = status.serverPath
     setError('')
     setBusy('remove')
     try {
       const next = await inferenceApi.removeCudaRuntime()
       setStatus(next)
-      if (isSelected) onClearServerPath()
+      if (isSelected || removedPath) onClearServerPath(removedPath)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
       await refresh()
@@ -107,7 +151,7 @@ export function CudaRuntimeRow({
       </div>
       {busy === 'install' && (
         <div className="choiceHint" style={{ marginTop: 4 }}>
-          Downloading and verifying SHA-256 digests…
+          {progressText || 'Downloading and verifying SHA-256 digests…'}
         </div>
       )}
       {error && (

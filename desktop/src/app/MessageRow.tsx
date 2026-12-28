@@ -60,7 +60,7 @@ export const MessageRow = memo(function MessageRow({ message: m, cwd }: { messag
         </summary>
         {m.type === 'diff' && <strong>Before</strong>}
         <pre>{m.text}</pre>
-        {m.after !== undefined && (
+        {m.after != null && (
           <>
             <strong>After</strong>
             <pre>{m.after}</pre>

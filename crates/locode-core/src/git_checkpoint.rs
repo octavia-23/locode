@@ -214,7 +214,7 @@ impl CheckpointManager {
                 id,
                 timestamp,
                 stash_created: false,
-                files_only: false,
+                files_only: true,
                 stash_message: None,
                 snapshots: Vec::new(),
                 pre_status,
@@ -224,20 +224,43 @@ impl CheckpointManager {
         }
 
         // Immediately re-apply stash@{0} to preserve the user's working copy.
-        let reapplied = run_git(&self.cwd, &["stash", "apply", "stash@{0}"])
-            .is_ok_and(|out| out.status.success());
-        if !reapplied {
-            let cp = Checkpoint {
-                id,
-                timestamp,
-                stash_created: true,
-                files_only: false,
-                stash_message: Some(stash_message),
-                snapshots: Vec::new(),
-                pre_status,
-            };
-            self.checkpoints.push(cp.clone());
-            return cp;
+        let reapply_res = run_git_checked(&self.cwd, &["stash", "apply", "stash@{0}"]);
+        if let Err(apply_err) = reapply_res {
+            eprintln!(
+                "[locode checkpoint] Failed to re-apply stash '{stash_message}': {apply_err}"
+            );
+            // Attempt fallback pop; git keeps the stash entry intact if pop fails.
+            match run_git_checked(&self.cwd, &["stash", "pop", "stash@{0}"]) {
+                Ok(_) => {
+                    let cp = Checkpoint {
+                        id,
+                        timestamp,
+                        stash_created: false,
+                        files_only: true,
+                        stash_message: None,
+                        snapshots: Vec::new(),
+                        pre_status,
+                    };
+                    self.checkpoints.push(cp.clone());
+                    return cp;
+                }
+                Err(pop_err) => {
+                    eprintln!(
+                        "[locode checkpoint] Fallback stash pop also failed for '{stash_message}': {pop_err}. Stash preserved for manual recovery or undo."
+                    );
+                    let cp = Checkpoint {
+                        id: stash_message.clone(),
+                        timestamp,
+                        stash_created: true,
+                        files_only: false,
+                        stash_message: Some(stash_message),
+                        snapshots: Vec::new(),
+                        pre_status,
+                    };
+                    self.checkpoints.push(cp.clone());
+                    return cp;
+                }
+            }
         }
 
         let cp = Checkpoint {
@@ -305,10 +328,26 @@ impl CheckpointManager {
                 }
             }
 
+            let mut stash_note = String::new();
+            if last.stash_created {
+                if let Some(stash_message) = last.stash_message.as_deref() {
+                    if let Ok(stash_list) = run_git_checked(&self.cwd, &["stash", "list"]) {
+                        if let Some(stash_ref) = find_stash_ref(&stash_list, stash_message) {
+                            if let Err(err) =
+                                run_git_checked(&self.cwd, &["stash", "drop", &stash_ref])
+                            {
+                                stash_note =
+                                    format!(" (warning: failed to drop stash {stash_ref}: {err})");
+                            }
+                        }
+                    }
+                }
+            }
+
             return UndoResult {
                 success: true,
                 message: format!(
-                    "Successfully rolled back {} file(s) to turn checkpoint ({}).",
+                    "Successfully rolled back {} file(s) to turn checkpoint ({}).{stash_note}",
                     last.snapshots.len(),
                     last.timestamp
                 ),
@@ -437,11 +476,13 @@ fn normalize_rel_key(rel_path: &str) -> String {
 }
 
 fn resolve_within_cwd(cwd: &Path, rel_path: &str) -> Result<PathBuf, CheckpointError> {
-    let base = fs::canonicalize(cwd).unwrap_or_else(|_| normalize_lexical(cwd));
+    let base = fs::canonicalize(cwd)
+        .map(|p| crate::security::strip_verbatim_prefix(&p))
+        .unwrap_or_else(|_| normalize_lexical(&crate::security::strip_verbatim_prefix(cwd)));
     let normalized_rel = rel_path.replace('\\', "/");
     let candidate = Path::new(&normalized_rel);
     let joined = if candidate.is_absolute() {
-        normalize_lexical(candidate)
+        normalize_lexical(&crate::security::strip_verbatim_prefix(candidate))
     } else {
         normalize_lexical(&base.join(candidate))
     };
@@ -454,6 +495,7 @@ fn resolve_within_cwd(cwd: &Path, rel_path: &str) -> Result<PathBuf, CheckpointE
     let mut ancestor = joined.as_path();
     loop {
         if let Ok(resolved) = fs::canonicalize(ancestor) {
+            let resolved = crate::security::strip_verbatim_prefix(&resolved);
             if !path_starts_with_ci(&resolved, &base) {
                 return Err(CheckpointError::PathOutsideWorkspace(rel_path.to_owned()));
             }
@@ -764,5 +806,70 @@ mod tests {
             Some("stash@{1}")
         );
         assert_eq!(find_stash_ref(list, "missing"), None);
+    }
+
+    #[test]
+    fn combined_stash_and_snapshot_undo_drops_checkpoint_stash() {
+        let tmp = TempDir::new("locode-cp-combined-drop");
+        init_git_repo(tmp.path());
+
+        fs::write(tmp.path().join("base.txt"), "Committed\n").expect("write base");
+        run_git_checked(tmp.path(), &["add", "."]).expect("git add");
+        run_git_checked(tmp.path(), &["commit", "-m", "Initial"]).expect("git commit");
+        fs::write(tmp.path().join("base.txt"), "User dirty\n").expect("dirty base");
+
+        let mut manager = CheckpointManager::new(tmp.path());
+        let cp = manager.create_checkpoint(false);
+        assert!(cp.stash_created);
+        let marker = cp.stash_message.expect("stash marker");
+
+        manager.record_pre_edit_file("base.txt").expect("record");
+        fs::write(tmp.path().join("base.txt"), "Agent edit\n").expect("edit");
+
+        let undo = manager.undo();
+        assert!(undo.success, "{}", undo.message);
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("base.txt")).expect("read"),
+            "User dirty\n"
+        );
+        let stash_list = run_git_checked(tmp.path(), &["stash", "list"]).expect("stash list");
+        assert!(
+            !stash_list.contains(&marker),
+            "expected stash '{marker}' to be dropped after snapshot rollback, got:\n{stash_list}"
+        );
+    }
+
+    #[test]
+    fn files_only_checkpoint_without_stash_does_not_wipe_dirty_work_on_undo() {
+        let tmp = TempDir::new("locode-cp-files-only-safe");
+        init_git_repo(tmp.path());
+
+        fs::write(tmp.path().join("base.txt"), "Committed\n").expect("write base");
+        run_git_checked(tmp.path(), &["add", "."]).expect("git add");
+        run_git_checked(tmp.path(), &["commit", "-m", "Initial"]).expect("git commit");
+        fs::write(tmp.path().join("base.txt"), "User dirty\n").expect("dirty base");
+        fs::write(tmp.path().join("untracked.txt"), "Keep me\n").expect("untracked");
+
+        let mut manager = CheckpointManager::new(tmp.path());
+        manager.checkpoints.push(Checkpoint {
+            id: "no-stash".to_owned(),
+            timestamp: "now".to_owned(),
+            stash_created: false,
+            files_only: true,
+            stash_message: None,
+            snapshots: Vec::new(),
+            pre_status: "M base.txt\n?? untracked.txt".to_owned(),
+        });
+
+        let undo = manager.undo();
+        assert!(undo.success, "{}", undo.message);
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("base.txt")).expect("read base"),
+            "User dirty\n"
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("untracked.txt")).expect("read untracked"),
+            "Keep me\n"
+        );
     }
 }

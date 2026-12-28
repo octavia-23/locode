@@ -20,7 +20,7 @@ use oxc_span::SourceType;
 
 use crate::runtime::job::assign_tokio_kill_on_close;
 
-pub const DEFAULT_VERIFY_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_VERIFY_TIMEOUT_MS: u64 = 120_000;
 pub const DEFAULT_FAST_LINT_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_SANITIZE_MAX_CHARS: usize = 2_500;
 
@@ -109,11 +109,8 @@ impl CodeVerifier {
             }
         }
 
-        // 2. Python project
-        if cwd.join("pyproject.toml").exists()
-            || cwd.join("pytest.ini").exists()
-            || cwd.join("tests").exists()
-        {
+        // 2. Python project with explicit configuration
+        if cwd.join("pyproject.toml").exists() || cwd.join("pytest.ini").exists() {
             return Some("pytest".to_string());
         }
 
@@ -125,6 +122,11 @@ impl CodeVerifier {
         // 4. Go project
         if cwd.join("go.mod").exists() {
             return Some("go test ./...".to_string());
+        }
+
+        // 5. Fallback for Python projects that only have a generic tests/ directory
+        if cwd.join("tests").exists() {
+            return Some("pytest".to_string());
         }
 
         None
@@ -726,6 +728,10 @@ async fn run_tokio_command(
     mut cmd: tokio::process::Command,
     timeout_ms: u64,
 ) -> Result<(i32, String, String), ExecError> {
+    cmd.env_clear()
+        .envs(crate::tools::terminal::build_sanitized_child_env(
+            std::env::vars(),
+        ));
     let child = cmd.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             ExecError::NotFound
@@ -980,5 +986,35 @@ mod tests {
         let sanitized = CodeVerifier::sanitize_error_output(&raw, 400);
         assert!(sanitized.contains("failing tests:"), "got: {sanitized}");
         assert!(sanitized.contains("AssertionError"), "got: {sanitized}");
+    }
+
+    #[test]
+    fn detect_command_prefers_cargo_and_go_over_generic_tests_dir() {
+        let rust_dir = make_temp_dir("locode-ver-rust-tests");
+        fs::create_dir_all(rust_dir.join("tests")).expect("mkdir tests");
+        fs::write(
+            rust_dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("write Cargo.toml");
+        assert_eq!(
+            CodeVerifier::detect_command(&rust_dir).as_deref(),
+            Some("cargo check")
+        );
+        let _ = fs::remove_dir_all(&rust_dir);
+
+        let go_dir = make_temp_dir("locode-ver-go-tests");
+        fs::create_dir_all(go_dir.join("tests")).expect("mkdir tests");
+        fs::write(go_dir.join("go.mod"), "module example.com/demo\n").expect("write go.mod");
+        assert_eq!(
+            CodeVerifier::detect_command(&go_dir).as_deref(),
+            Some("go test ./...")
+        );
+        let _ = fs::remove_dir_all(&go_dir);
+    }
+
+    #[test]
+    fn default_verify_timeout_is_at_least_120s() {
+        const { assert!(DEFAULT_VERIFY_TIMEOUT_MS >= 120_000) };
     }
 }

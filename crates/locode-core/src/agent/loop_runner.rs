@@ -1063,6 +1063,7 @@ impl AgentLoop {
         let mut final_message = String::new();
         let mut cancelled = false;
         let mut halted_by_verification = false;
+        let mut halted_by_stagnation = false;
         let mut progress = TurnBatchProgressTracker::default();
         let task_requests_mod =
             !tools_disabled && !is_read_only_mode && TASK_MOD_RE.is_match(user_input);
@@ -1196,12 +1197,18 @@ impl AgentLoop {
             let caps = self.provider.get_capabilities().unwrap_or_else(|| {
                 get_default_capabilities(&self.context.model, self.context.num_ctx)
             });
+            let is_llamacpp = self.context.provider == Some(ProviderType::Llamacpp);
             let mut chat_opts = ChatOptions {
-                timeout_ms: Some(if self.execution_profile.timeout_ms > 0 {
-                    self.execution_profile.timeout_ms.min(120_000)
+                timeout_ms: if is_llamacpp {
+                    (self.execution_profile.timeout_ms > 0)
+                        .then_some(self.execution_profile.timeout_ms)
                 } else {
-                    120_000
-                }),
+                    Some(if self.execution_profile.timeout_ms > 0 {
+                        self.execution_profile.timeout_ms.min(120_000)
+                    } else {
+                        120_000
+                    })
+                },
                 max_tokens: self.context.max_output_tokens,
                 ..Default::default()
             };
@@ -1917,15 +1924,87 @@ impl AgentLoop {
                                 cmd_str,
                                 &self.messages,
                             );
-                            let arch_resp = self
-                                .provider
-                                .chat(
-                                    &self.prepare_messages_for_provider(&arch_msgs),
+                            let arch_opts = ChatOptions {
+                                timeout_ms: if is_llamacpp {
+                                    (self.execution_profile.timeout_ms > 0)
+                                        .then_some(self.execution_profile.timeout_ms)
+                                } else {
+                                    Some(if self.execution_profile.timeout_ms > 0 {
+                                        self.execution_profile.timeout_ms.min(120_000)
+                                    } else {
+                                        120_000
+                                    })
+                                },
+                                max_tokens: Some(
+                                    self.context.max_output_tokens.unwrap_or(512).min(1024),
+                                ),
+                                ..Default::default()
+                            };
+                            let arch_msgs_prepared = self.prepare_messages_for_provider(&arch_msgs);
+                            let arch_resp = tokio::select! {
+                                res = self.provider.chat(
+                                    &arch_msgs_prepared,
                                     &[],
                                     None,
-                                    None,
-                                )
-                                .await;
+                                    Some(&arch_opts),
+                                ) => Some(res),
+                                _ = self.cancel_token.cancelled() => None,
+                            };
+                            self.stats.model_calls += 1;
+                            self.session_runner
+                                .increment_stat(SessionStatKey::ModelCalls, 1);
+                            let Some(arch_resp) = arch_resp else {
+                                cancelled = true;
+                                self.emit(AgentEvent::Warning {
+                                    message: "Execution cancelled during architect escalation."
+                                        .to_string(),
+                                });
+                                break;
+                            };
+                            if let Ok(ref r) = arch_resp {
+                                if let Some(ref usage) = r.usage {
+                                    self.stats.total_tokens += usage.total_tokens;
+                                    self.stats.prompt_tokens += usage.prompt_tokens;
+                                    self.stats.completion_tokens += usage.completion_tokens;
+                                    self.stats.total_duration_ms += usage.duration_ms;
+                                    let usage_for_cost = TokenUsage {
+                                        prompt_tokens: Some(usage.prompt_tokens),
+                                        completion_tokens: Some(usage.completion_tokens),
+                                        total_tokens: Some(usage.total_tokens),
+                                    };
+                                    let arch_preflight = estimate_preflight_cost(
+                                        usage.prompt_tokens,
+                                        usage.completion_tokens,
+                                        turn_cost,
+                                        &self.context.model,
+                                        provider_str,
+                                        self.execution_profile.cost_policy.max_cost_per_turn,
+                                        None,
+                                    );
+                                    let arch_reconciled = reconcile_usage_cost(
+                                        &arch_preflight,
+                                        Some(&usage_for_cost),
+                                        turn_cost,
+                                        &self.context.model,
+                                        provider_str,
+                                    );
+                                    let _ = self.session_runner.record_turn_metrics(
+                                        Some(usage),
+                                        if arch_reconciled.is_known {
+                                            Some(arch_reconciled.reconciled_turn_cost)
+                                        } else {
+                                            None
+                                        },
+                                        Some(&self.execution_profile.cost_policy),
+                                    );
+                                    if arch_reconciled.is_known {
+                                        turn_cost = arch_reconciled.reconciled_turn_cost;
+                                    }
+                                    self.emit(AgentEvent::Usage {
+                                        usage: usage.clone(),
+                                    });
+                                }
+                            }
                             let directive = match arch_resp {
                                 Ok(r) if !r.content.trim().is_empty() => format!(
                                     "[AUTONOMOUS VERIFICATION FAILED - ARCHITECT ESCALATION]\nCommand: `{cmd_str}`\nError:\n```\n{err_out}\n```\n\nSenior Architect Directive:\n{}",
@@ -2032,12 +2111,26 @@ impl AgentLoop {
                 match recovery_action.action_type {
                     RecoveryActionType::Halt => {
                         self.stats.progress_loops_detected += 1;
+                        halted_by_stagnation = true;
                         let report = recovery_action.directive.unwrap_or_else(|| {
                             "[STAGNATION TERMINATION REPORT] Persistent loop detected.".to_string()
                         });
                         self.emit(AgentEvent::Warning {
                             message: recovery_action.message.unwrap_or_else(|| report.clone()),
                         });
+                        // Close out every unanswered tool_call so history remains valid.
+                        for call in &tool_calls {
+                            self.messages.push(ChatMessage {
+                                role: MessageRole::Tool,
+                                content:
+                                    "[CANCELLED] Tool execution halted due to persistent stagnation loop."
+                                        .to_string(),
+                                images: None,
+                                name: Some(call.name.clone()),
+                                tool_call_id: Some(call.id.clone()),
+                                tool_calls: None,
+                            });
+                        }
                         self.messages.push(ChatMessage {
                             role: MessageRole::Assistant,
                             content: report.clone(),
@@ -2294,7 +2387,7 @@ impl AgentLoop {
                 SessionFinalizeStatus::Cancelled,
                 "cancelled",
             )
-        } else if halted_by_verification {
+        } else if halted_by_verification || halted_by_stagnation {
             (
                 ExecutionState::Halted,
                 SessionFinalizeStatus::Failed,
@@ -2554,6 +2647,7 @@ mod tests {
         call_count: AtomicUsize,
         seen_messages: Mutex<Vec<Vec<ChatMessage>>>,
         seen_repeat_penalties: Mutex<Vec<Option<f64>>>,
+        seen_timeouts: Mutex<Vec<Option<u64>>>,
     }
 
     impl ScriptedProvider {
@@ -2564,6 +2658,7 @@ mod tests {
                 call_count: AtomicUsize::new(0),
                 seen_messages: Mutex::new(Vec::new()),
                 seen_repeat_penalties: Mutex::new(Vec::new()),
+                seen_timeouts: Mutex::new(Vec::new()),
             }
         }
 
@@ -2599,6 +2694,9 @@ mod tests {
             }
             if let Ok(mut pens) = self.seen_repeat_penalties.lock() {
                 pens.push(options.and_then(|o| o.repeat_penalty));
+            }
+            if let Ok(mut ts) = self.seen_timeouts.lock() {
+                ts.push(options.and_then(|o| o.timeout_ms));
             }
             let next = self
                 .responses
@@ -3592,5 +3690,119 @@ mod tests {
         let res2 = agent.run("Follow up", None).await.expect("second run");
         assert_eq!(res2.final_state, ExecutionState::Completed);
         assert_eq!(agent.repair_coordinator.repair_attempts(), 0);
+    }
+
+    #[tokio::test]
+    async fn e2e_llamacpp_uncapped_timeout_and_architect_escalation_tracks_usage() {
+        let tmp = TempDir::new("arch_esc_usage");
+        let file = tmp.0.join("note.txt");
+        fs::write(&file, "before\n").expect("seed");
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            tool_call_resp(
+                "write_file",
+                json!({ "path": "note.txt", "content": "after\n" }),
+                "c1",
+            ),
+            text_resp("Done 0"),
+            text_resp("Done 1"),
+            text_resp("Architect says check stderr."),
+            text_resp("Done 2"),
+        ]));
+        let provider_ref = Arc::clone(&provider);
+
+        let mut ctx = base_ctx(&tmp, true, Some(false));
+        ctx.provider = Some(ProviderType::Llamacpp);
+        ctx.stagnation_thresholds = Some(serde_json::json!({
+            "maxUnchangedFailures": 100,
+            "maxRecoveryAttempts": 10
+        }));
+
+        let mut agent = AgentLoop::new(ctx, Some(provider), None, None);
+        agent.execution_profile.timeout_ms = 300_000;
+        let fail_cmd = if cfg!(windows) {
+            "cmd /C \"echo verify boom 1>&2 && exit 1\""
+        } else {
+            "sh -c \"echo verify boom >&2; exit 1\""
+        };
+        agent.set_custom_verify_command(Some(fail_cmd.to_string()));
+
+        let res = agent.run("Update note.txt", None).await.expect("run");
+        assert_eq!(res.final_state, ExecutionState::Halted);
+        // Every call including architect escalation must receive uncapped timeout (300_000ms) for Llamacpp.
+        let timeouts = provider_ref.seen_timeouts.lock().expect("timeouts");
+        assert!(
+            timeouts.len() >= 4,
+            "expected architect escalation call, got {:?}",
+            *timeouts
+        );
+        assert!(
+            timeouts.iter().all(|t| *t == Some(300_000)),
+            "llamacpp must not cap timeout_ms at 120_000: {:?}",
+            *timeouts
+        );
+        assert_eq!(
+            res.stats.model_calls as usize,
+            provider_ref.calls(),
+            "model_calls must count architect escalation call"
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_stagnation_halt_closes_dangling_tool_calls_and_finalizes_failed() {
+        let tmp = TempDir::new("stagnation_halt");
+        let file = tmp.0.join("a.txt");
+        fs::write(&file, "hello\n").expect("seed");
+
+        // Repeat the exact same view_file call until RecoveryActionType::Halt fires.
+        let mut responses = Vec::new();
+        for i in 0..12 {
+            responses.push(tool_call_resp(
+                "view_file",
+                json!({ "path": "a.txt" }),
+                &format!("rep_{i}"),
+            ));
+        }
+        let provider = Arc::new(ScriptedProvider::new(responses));
+        let mut ctx = base_ctx(&tmp, true, Some(false));
+        ctx.stagnation_thresholds = Some(serde_json::json!({
+            "maxRepeatedCalls": 2,
+            "maxRecoveryAttempts": 2
+        }));
+        let mut agent = AgentLoop::new(ctx, Some(provider), None, None);
+        agent.set_skip_auto_verification(true);
+
+        let res = agent.run("Inspect a.txt", None).await.expect("run");
+        assert_eq!(
+            res.final_state,
+            ExecutionState::Halted,
+            "stagnation halt must finalize as Halted, not Completed"
+        );
+        assert_eq!(
+            agent.journal.lock().expect("journal").snapshot().task_state,
+            crate::journal::TaskLifecycleState::Failed
+        );
+
+        // Verify zero dangling unanswered tool_calls anywhere in conversation history.
+        let mut answered = std::collections::HashSet::new();
+        for m in &agent.messages {
+            if m.role == MessageRole::Tool {
+                if let Some(ref id) = m.tool_call_id {
+                    answered.insert(id.clone());
+                }
+            }
+        }
+        for m in &agent.messages {
+            if let Some(ref tcs) = m.tool_calls {
+                for tc in tcs {
+                    if let Some(ref id) = tc.id {
+                        assert!(
+                            answered.contains(id),
+                            "dangling unanswered tool_call id={id} found after stagnation halt"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

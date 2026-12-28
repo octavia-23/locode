@@ -6,6 +6,7 @@
 //! `cachedContentTokenCount` and `thoughtsTokenCount`), and 503 sister-model fallback.
 
 use crate::providers::openai_compatible::{round_one_decimal, SseLineDecoder};
+use crate::providers::tool_arguments::guard_native_tool_calls_finish_reason;
 use crate::providers::types::{
     ChatOptions, ChatProviderResponse, LlmProvider, ModelCapabilities, ModelLimits, ProviderError,
     ProviderFuture, ProviderToolCall, ProviderToolCallFunction, ProviderUsage, ThinkingOption,
@@ -625,18 +626,28 @@ impl LlmProvider for GeminiProvider {
                 let mut cache_read_tokens: Option<u64> = None;
                 let mut reasoning_tokens: Option<u64> = None;
 
-                let mut handle_line = |line: &str| {
+                let mut handle_line = |line: &str| -> Result<(), ProviderError> {
                     let trimmed = line.trim();
                     let Some(rest) = trimmed.strip_prefix("data:") else {
-                        return;
+                        return Ok(());
                     };
                     let json_str = rest.trim();
                     if json_str.is_empty() {
-                        return;
+                        return Ok(());
                     }
                     let Ok(chunk) = serde_json::from_str::<Value>(json_str) else {
-                        return;
+                        return Ok(());
                     };
+                    if let Some(err_val) = chunk.get("error") {
+                        let msg = err_val
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .or_else(|| err_val.as_str())
+                            .unwrap_or("Unknown Gemini stream error");
+                        return Err(ProviderError::Request(format!(
+                            "Gemini API stream error: {msg}"
+                        )));
+                    }
                     if let Some(usage) = chunk.get("usageMetadata") {
                         if let Some(v) = usage.get("promptTokenCount").and_then(Value::as_u64) {
                             prompt_tokens = v;
@@ -680,6 +691,7 @@ impl LlmProvider for GeminiProvider {
                             );
                         }
                     }
+                    Ok(())
                 };
 
                 while let Some(chunk_res) = stream.next().await {
@@ -691,12 +703,18 @@ impl LlmProvider for GeminiProvider {
                         }
                     })?;
                     for line in decoder.push(&bytes) {
-                        handle_line(&line);
+                        handle_line(&line)?;
                     }
                 }
                 if let Some(tail) = decoder.finish() {
-                    handle_line(&tail);
+                    handle_line(&tail)?;
                 }
+
+                guard_native_tool_calls_finish_reason(
+                    stop_reason.as_deref(),
+                    !tool_calls.is_empty(),
+                )
+                .map_err(|e| ProviderError::MalformedResponse(e.message))?;
 
                 let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
                 let final_total = if total_tokens > 0 {
@@ -1258,5 +1276,72 @@ mod tests {
             captured[1]["generationConfig"]["thinkingConfig"],
             json!({ "thinkingBudget": -1 })
         );
+    }
+
+    #[tokio::test]
+    async fn gemini_stream_inline_error_and_max_tokens_tool_guard() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept 1");
+            let _ = read_request(&mut sock).await;
+            let body1 = "data: {\"error\":{\"message\":\"quota blown\"}}\n\n";
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body1}",
+                body1.len()
+            );
+            sock.write_all(resp1.as_bytes()).await.expect("write 1");
+
+            let (mut sock, _) = listener.accept().await.expect("accept 2");
+            let _ = read_request(&mut sock).await;
+            let body2 = format!(
+                "data: {}\n\n",
+                json!({
+                    "candidates": [{
+                        "content": { "parts": [{ "functionCall": { "name": "edit_file", "args": {} } }] },
+                        "finishReason": "MAX_TOKENS"
+                    }]
+                })
+            );
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body2}",
+                body2.len()
+            );
+            sock.write_all(resp2.as_bytes()).await.expect("write 2");
+        });
+
+        let provider = GeminiProvider::new(
+            "gemini-3.8-flash",
+            Some("test-key".to_string()),
+            Some(format!("http://127.0.0.1:{port}")),
+            1_048_576,
+        );
+        let msgs = vec![ChatMessage {
+            role: MessageRole::User,
+            content: "go".to_string(),
+            images: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }];
+        let cb: TokenCallback = Arc::new(|_| {});
+
+        let err1 = provider
+            .chat(&msgs, &[], Some(Arc::clone(&cb)), None)
+            .await
+            .expect_err("inline error must fail");
+        assert!(err1.to_string().contains("quota blown"), "got: {err1}");
+
+        let err2 = provider
+            .chat(&msgs, &[], Some(cb), None)
+            .await
+            .expect_err("MAX_TOKENS tool call must fail");
+        assert!(
+            err2.to_string().contains("finish_reason=length"),
+            "got: {err2}"
+        );
+
+        server.await.expect("server");
     }
 }

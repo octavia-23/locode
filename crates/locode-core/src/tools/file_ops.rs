@@ -841,6 +841,7 @@ pub fn multi_edit_file(
 
 struct PendingWrite {
     resolved: PathBuf,
+    original_bytes: Vec<u8>,
     new_content: String,
     strategies: Vec<String>,
 }
@@ -853,8 +854,14 @@ fn multi_edit_file_inner(
     let mut file_edits: BTreeMap<String, Vec<EditHunk>> = BTreeMap::new();
 
     if let Some(ref files) = args.files {
-        for item in files {
-            if !item.path.is_empty() && !item.edits.is_empty() {
+        for (idx, item) in files.iter().enumerate() {
+            if item.path.trim().is_empty() {
+                return Err(format!(
+                    "Transaction aborted: File entry #{} in multi_edit_file is missing a non-empty \"path\". ATOMIC ROLLBACK: 0 files modified on disk.",
+                    idx + 1
+                ));
+            }
+            if !item.edits.is_empty() {
                 file_edits
                     .entry(item.path.clone())
                     .or_default()
@@ -864,16 +871,23 @@ fn multi_edit_file_inner(
     }
 
     if let Some(ref edits) = args.edits {
-        for e in edits {
-            let target_path = e.path.as_deref().or(args.path.as_deref());
-            if let Some(p) = target_path {
-                if !p.is_empty() {
-                    file_edits.entry(p.to_string()).or_default().push(EditHunk {
-                        target_content: e.target_content.clone(),
-                        replacement_content: e.replacement_content.clone(),
-                    });
-                }
-            }
+        for (idx, e) in edits.iter().enumerate() {
+            let target_path = e
+                .path
+                .as_deref()
+                .or(args.path.as_deref())
+                .map(str::trim)
+                .filter(|p| !p.is_empty());
+            let Some(p) = target_path else {
+                return Err(format!(
+                    "Transaction aborted: Edit hunk #{} in multi_edit_file is missing a target \"path\". ATOMIC ROLLBACK: 0 files modified on disk.",
+                    idx + 1
+                ));
+            };
+            file_edits.entry(p.to_string()).or_default().push(EditHunk {
+                target_content: e.target_content.clone(),
+                replacement_content: e.replacement_content.clone(),
+            });
         }
     }
 
@@ -901,7 +915,7 @@ fn multi_edit_file_inner(
                 "Transaction aborted: Unable to read file \"{file_path}\": {err}. ATOMIC ROLLBACK: 0 files modified on disk."
             )
         })?;
-        let mut current_content = String::from_utf8(bytes).map_err(|err| {
+        let mut current_content = String::from_utf8(bytes.clone()).map_err(|err| {
             format!(
                 "Transaction aborted: File \"{file_path}\" is not valid UTF-8: {err}. ATOMIC ROLLBACK: 0 files modified on disk."
             )
@@ -938,6 +952,7 @@ fn multi_edit_file_inner(
             file_path.clone(),
             PendingWrite {
                 resolved,
+                original_bytes: bytes,
                 new_content: current_content,
                 strategies,
             },
@@ -965,16 +980,37 @@ fn multi_edit_file_inner(
     }
 
     let mut applied_summaries = Vec::with_capacity(pending_writes.len());
+    let mut committed: Vec<(&str, &PendingWrite)> = Vec::with_capacity(pending_writes.len());
     let mut total_hunks = 0usize;
 
     for (file_path, pending) in &pending_writes {
-        write_file_atomic(&pending.resolved, pending.new_content.as_bytes(), false).map_err(
-            |err| {
-                format!(
-                    "Failed to commit \"{file_path}\": {err}. Partial commit may require /undo."
-                )
-            },
-        )?;
+        if let Err(err) =
+            write_file_atomic(&pending.resolved, pending.new_content.as_bytes(), false)
+        {
+            let mut rollback_failures = Vec::new();
+            for (prev_path, prev_pending) in committed.iter().rev() {
+                if let Err(rb_err) =
+                    write_file_atomic(&prev_pending.resolved, &prev_pending.original_bytes, false)
+                {
+                    rollback_failures.push(format!("{prev_path}: {rb_err}"));
+                } else if let Some(guard) = ctx.version_guard.as_mut() {
+                    if let Ok((_, fp)) = read_fingerprint(&prev_pending.resolved) {
+                        guard.record(&prev_pending.resolved, fp);
+                    }
+                }
+            }
+            if rollback_failures.is_empty() {
+                return Err(format!(
+                    "Failed to commit \"{file_path}\": {err}. ATOMIC ROLLBACK: {} previously written file(s) restored cleanly.",
+                    committed.len()
+                ));
+            }
+            return Err(format!(
+                "Failed to commit \"{file_path}\": {err}. Rollback encountered errors on: {}. Manual /undo may be required.",
+                rollback_failures.join("; ")
+            ));
+        }
+        committed.push((file_path.as_str(), pending));
         if let Some(guard) = ctx.version_guard.as_mut() {
             let (_, fp) = read_fingerprint(&pending.resolved).map_err(|err| {
                 format!(
@@ -1025,14 +1061,20 @@ fn verify_syntax_fast(file_path: &str, content: &str) -> Option<(usize, String)>
             .map(|diag| (diag.line, diag.message));
     }
 
-    if lower.ends_with(".rs") || lower.ends_with(".go") {
-        return check_balanced_delimiters(content);
+    let is_rust = lower.ends_with(".rs");
+    let is_go = lower.ends_with(".go");
+    if is_rust || is_go {
+        return check_balanced_delimiters_lang(content, is_rust, is_go);
     }
 
     None
 }
 
-fn check_balanced_delimiters(content: &str) -> Option<(usize, String)> {
+fn check_balanced_delimiters_lang(
+    content: &str,
+    is_rust: bool,
+    is_go: bool,
+) -> Option<(usize, String)> {
     let mut stack: Vec<(char, usize)> = Vec::new();
     let chars: Vec<char> = content.chars().collect();
     let mut i = 0usize;
@@ -1062,6 +1104,87 @@ fn check_balanced_delimiters(content: &str) -> Option<(usize, String)> {
                 i += 1;
             }
             i = (i + 2).min(chars.len());
+            continue;
+        }
+        // Rust raw string literals: r"...", r#"..."#, br#"..."#, cr#"..."#
+        if is_rust && ch == 'r' {
+            let preceded_by_ident = i > 0 && {
+                let prev = chars[i - 1];
+                let is_prefix = (prev == 'b' || prev == 'c')
+                    && (i < 2 || !(chars[i - 2].is_alphanumeric() || chars[i - 2] == '_'));
+                !is_prefix && (prev.is_alphanumeric() || prev == '_')
+            };
+            if !preceded_by_ident {
+                let mut j = i + 1;
+                let mut hashes = 0usize;
+                while j < chars.len() && chars[j] == '#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == '"' {
+                    j += 1;
+                    let mut closed = false;
+                    while j < chars.len() {
+                        if chars[j] == '\n' {
+                            line += 1;
+                        }
+                        if chars[j] == '"' {
+                            let mut h = 0usize;
+                            while h < hashes && j + 1 + h < chars.len() && chars[j + 1 + h] == '#' {
+                                h += 1;
+                            }
+                            if h == hashes {
+                                j += 1 + hashes;
+                                closed = true;
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                    if !closed {
+                        return Some((line, "Unclosed Rust raw string literal".to_string()));
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        // Go raw backtick strings (no backslash escaping)
+        if is_go && ch == '`' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\n' {
+                    line += 1;
+                }
+                if chars[i] == '`' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Rust single quote: distinguish char literals from lifetimes ('a, 'static, '_)
+        if is_rust && ch == '\'' {
+            if i + 1 < chars.len() {
+                if chars[i + 1] == '\\' {
+                    // Escaped char literal: '\n', '\'', '\x41', '\u{...}'
+                    let mut j = i + 3;
+                    while j < chars.len() && chars[j] != '\'' && chars[j] != '\n' {
+                        j += 1;
+                    }
+                    if j < chars.len() && chars[j] == '\'' {
+                        i = j + 1;
+                        continue;
+                    }
+                } else if i + 2 < chars.len() && chars[i + 2] == '\'' {
+                    // Simple char literal like 'a', '(', ')'
+                    i += 3;
+                    continue;
+                }
+            }
+            // Otherwise treat as a Rust lifetime or label start
+            i += 1;
             continue;
         }
         // Skip quoted strings
@@ -1631,5 +1754,61 @@ mod tests {
             orig,
             "calc.js must remain untouched on disk after syntax rejection"
         );
+    }
+
+    #[test]
+    fn multi_edit_file_rejects_pathless_hunk() {
+        let tmp = TempDir::new("pathless-hunk");
+        let a = tmp.path().join("a.txt");
+        fs::write(&a, "hello\n").expect("write");
+        let mut ctx = FileOpsContext::local(tmp.path());
+        let res = multi_edit_file(
+            &MultiEditFileArgs {
+                path: None,
+                edits: Some(vec![
+                    FlatEditHunk {
+                        path: Some("a.txt".to_string()),
+                        target_content: "hello".to_string(),
+                        replacement_content: "world".to_string(),
+                    },
+                    FlatEditHunk {
+                        path: None,
+                        target_content: "x".to_string(),
+                        replacement_content: "y".to_string(),
+                    },
+                ]),
+                ..MultiEditFileArgs::default()
+            },
+            &mut ctx,
+            None,
+        );
+        assert_eq!(res.is_error, Some(true));
+        assert!(res.result.contains("missing a target \"path\""));
+        assert_eq!(fs::read_to_string(&a).expect("read"), "hello\n");
+    }
+
+    #[test]
+    fn check_balanced_delimiters_handles_rust_lifetimes_raw_strings_and_go_backticks() {
+        let rust_code = r##"
+fn foo<'a>(s: &'a str) -> &'static str {
+    let raw = r#"unbalanced { [ ("#;
+    let bytes = br#"also { unbalanced"#;
+    let _ = (s, raw, bytes, 'a');
+    "ok"
+}
+"##;
+        assert_eq!(check_balanced_delimiters_lang(rust_code, true, false), None);
+
+        let go_code = "package main\nvar s = `\\unbalanced { [ (`\nfunc main() {}\n";
+        assert_eq!(check_balanced_delimiters_lang(go_code, false, true), None);
+
+        let escaped_quote_rs =
+            r#"fn f() { let _ = ('\'', '('); let _ = ')'; let _ = ['\'','{']; }"#;
+        assert_eq!(
+            check_balanced_delimiters_lang(escaped_quote_rs, true, false),
+            None
+        );
+
+        assert!(check_balanced_delimiters_lang("fn broken() { ( }", true, false).is_some());
     }
 }

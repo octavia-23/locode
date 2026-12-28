@@ -1398,6 +1398,7 @@ impl JournalRecoveryManager {
             .iter()
             .any(|t| t.requires_user_confirmation);
         let has_divergent_files = !divergences.is_empty();
+        let has_corrupt_lines = read.skipped_corrupt_lines > 0;
         let task_finished = matches!(
             snapshot.task_state,
             TaskLifecycleState::Completed | TaskLifecycleState::Failed
@@ -1417,17 +1418,18 @@ impl JournalRecoveryManager {
                     "Task is already marked as {state_label}. Cannot resume finished task."
                 )),
             )
-        } else if has_uncertain_tools || has_divergent_files {
-            let msg = if has_uncertain_tools {
-                "Interrupted non-idempotent operations or diverged files detected. Explicit user reconciliation required before continuing."
+        } else if has_corrupt_lines || has_uncertain_tools || has_divergent_files {
+            let msg = if has_corrupt_lines {
+                format!(
+                    "Journal contains {} corrupt/unparseable line(s). Explicit user reconciliation required before resuming.",
+                    read.skipped_corrupt_lines
+                )
+            } else if has_uncertain_tools {
+                "Interrupted non-idempotent operations or diverged files detected. Explicit user reconciliation required before continuing.".to_owned()
             } else {
-                "Workspace file contents diverged from recorded journal hashes."
+                "Workspace file contents diverged from recorded journal hashes.".to_owned()
             };
-            (
-                false,
-                RecoveryRecommendation::ReconcileWithUser,
-                Some(msg.to_owned()),
-            )
+            (false, RecoveryRecommendation::ReconcileWithUser, Some(msg))
         } else {
             (true, RecoveryRecommendation::Resume, None)
         };
@@ -1489,72 +1491,91 @@ impl JournalRecoveryManager {
                     };
                 };
 
-                let Some(full_path) = resolve_within_cwd(&self.cwd, target_rel) else {
+                self.reconcile_file_mutation(tool_call_id, tool_name, record, target_rel)
+            }
+            "multi_edit_file" => {
+                let mut targets: Vec<String> = Vec::new();
+                if let Some(args) = record.arguments.as_ref() {
+                    if let Some(p) = args.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        targets.push(p.to_owned());
+                    }
+                    if let Some(files) = args.get("files").and_then(Value::as_array) {
+                        for f in files {
+                            if let Some(p) = f.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                if !targets.iter().any(|existing| normalize_rel_key(existing) == normalize_rel_key(p)) {
+                                    targets.push(p.to_owned());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(edits) = args.get("edits").and_then(Value::as_array) {
+                        for e in edits {
+                            if let Some(p) = e.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                if !targets.iter().any(|existing| normalize_rel_key(existing) == normalize_rel_key(p)) {
+                                    targets.push(p.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+                if targets.is_empty() {
                     return InterruptedToolReconciliation {
                         tool_call_id: tool_call_id.to_owned(),
                         tool_name: record.tool_name.clone(),
                         resolution: InterruptedToolResolution::Diverged,
-                        details: format!(
-                            "File mutation tool \"{tool_name}\" targets path outside workspace: \"{target_rel}\"."
-                        ),
+                        details: "File mutation tool \"multi_edit_file\" missing path argument."
+                            .to_owned(),
                         requires_user_confirmation: true,
                     };
-                };
-
-                match fs::read(&full_path) {
-                    Ok(disk_bytes) => {
-                        let disk_hash = sha256_hex(&disk_bytes);
-                        let file_change = record
-                            .file_changes
-                            .as_deref()
-                            .and_then(|changes| changes.iter().find(|fc| fc.path == target_rel));
-                        let recorded_before = file_change.and_then(|fc| fc.before_hash.as_deref());
-                        let recorded_after = file_change.and_then(|fc| fc.after_hash.as_deref());
-
-                        if recorded_after == Some(disk_hash.as_str()) {
-                            InterruptedToolReconciliation {
-                                tool_call_id: tool_call_id.to_owned(),
-                                tool_name: record.tool_name.clone(),
-                                resolution: InterruptedToolResolution::AppliedVerified,
-                                details: format!(
-                                    "File \"{target_rel}\" mutation completed on disk before process crash (hash verified: {}...). Will not duplicate edit.",
-                                    short_hash(&disk_hash)
-                                ),
-                                requires_user_confirmation: false,
-                            }
-                        } else if recorded_before == Some(disk_hash.as_str()) {
-                            InterruptedToolReconciliation {
-                                tool_call_id: tool_call_id.to_owned(),
-                                tool_name: record.tool_name.clone(),
-                                resolution: InterruptedToolResolution::NotApplied,
-                                details: format!(
-                                    "File \"{target_rel}\" was not modified on disk before interruption (hash matches pre-edit state: {}...).",
-                                    short_hash(&disk_hash)
-                                ),
-                                requires_user_confirmation: false,
-                            }
-                        } else {
-                            InterruptedToolReconciliation {
-                                tool_call_id: tool_call_id.to_owned(),
-                                tool_name: record.tool_name.clone(),
-                                resolution: InterruptedToolResolution::Diverged,
-                                details: format!(
-                                    "File \"{target_rel}\" has uncertain disk state (disk hash: {}...).",
-                                    short_hash(&disk_hash)
-                                ),
-                                requires_user_confirmation: true,
-                            }
-                        }
+                }
+                let mut applied_count = 0usize;
+                let mut not_applied_count = 0usize;
+                for target_rel in &targets {
+                    let sub = self.reconcile_file_mutation(
+                        tool_call_id,
+                        tool_name,
+                        record,
+                        target_rel,
+                    );
+                    match sub.resolution {
+                        InterruptedToolResolution::AppliedVerified => applied_count += 1,
+                        InterruptedToolResolution::NotApplied => not_applied_count += 1,
+                        _ => return sub,
                     }
-                    Err(_) => InterruptedToolReconciliation {
+                }
+                if applied_count == targets.len() {
+                    InterruptedToolReconciliation {
+                        tool_call_id: tool_call_id.to_owned(),
+                        tool_name: record.tool_name.clone(),
+                        resolution: InterruptedToolResolution::AppliedVerified,
+                        details: format!(
+                            "All {} file(s) in multi_edit_file completed on disk before crash.",
+                            targets.len()
+                        ),
+                        requires_user_confirmation: false,
+                    }
+                } else if not_applied_count == targets.len() {
+                    InterruptedToolReconciliation {
                         tool_call_id: tool_call_id.to_owned(),
                         tool_name: record.tool_name.clone(),
                         resolution: InterruptedToolResolution::NotApplied,
                         details: format!(
-                            "File \"{target_rel}\" does not exist on disk. Mutation was not applied."
+                            "None of the {} file(s) in multi_edit_file were modified before interruption.",
+                            targets.len()
                         ),
                         requires_user_confirmation: false,
-                    },
+                    }
+                } else {
+                    InterruptedToolReconciliation {
+                        tool_call_id: tool_call_id.to_owned(),
+                        tool_name: record.tool_name.clone(),
+                        resolution: InterruptedToolResolution::Diverged,
+                        details: format!(
+                            "Partial multi_edit_file detected ({applied_count} applied, {not_applied_count} not applied out of {}).",
+                            targets.len()
+                        ),
+                        requires_user_confirmation: true,
+                    }
                 }
             }
             "run_command" => {
@@ -1582,6 +1603,84 @@ impl JournalRecoveryManager {
                     "Tool \"{tool_name}\" was interrupted mid-flight. Side effects cannot be established safely."
                 ),
                 requires_user_confirmation: true,
+            },
+        }
+    }
+
+    fn reconcile_file_mutation(
+        &self,
+        tool_call_id: &str,
+        tool_name: &str,
+        record: &DurableToolRecord,
+        target_rel: &str,
+    ) -> InterruptedToolReconciliation {
+        let Some(full_path) = resolve_within_cwd(&self.cwd, target_rel) else {
+            return InterruptedToolReconciliation {
+                tool_call_id: tool_call_id.to_owned(),
+                tool_name: record.tool_name.clone(),
+                resolution: InterruptedToolResolution::Diverged,
+                details: format!(
+                    "File mutation tool \"{tool_name}\" targets path outside workspace: \"{target_rel}\"."
+                ),
+                requires_user_confirmation: true,
+            };
+        };
+
+        let target_key = normalize_rel_key(target_rel);
+        match fs::read(&full_path) {
+            Ok(disk_bytes) => {
+                let disk_hash = sha256_hex(&disk_bytes);
+                let file_change = record.file_changes.as_deref().and_then(|changes| {
+                    changes
+                        .iter()
+                        .find(|fc| normalize_rel_key(&fc.path) == target_key)
+                });
+                let recorded_before = file_change.and_then(|fc| fc.before_hash.as_deref());
+                let recorded_after = file_change.and_then(|fc| fc.after_hash.as_deref());
+
+                if recorded_after == Some(disk_hash.as_str()) {
+                    InterruptedToolReconciliation {
+                        tool_call_id: tool_call_id.to_owned(),
+                        tool_name: record.tool_name.clone(),
+                        resolution: InterruptedToolResolution::AppliedVerified,
+                        details: format!(
+                            "File \"{target_rel}\" mutation completed on disk before process crash (hash verified: {}...). Will not duplicate edit.",
+                            short_hash(&disk_hash)
+                        ),
+                        requires_user_confirmation: false,
+                    }
+                } else if recorded_before == Some(disk_hash.as_str()) {
+                    InterruptedToolReconciliation {
+                        tool_call_id: tool_call_id.to_owned(),
+                        tool_name: record.tool_name.clone(),
+                        resolution: InterruptedToolResolution::NotApplied,
+                        details: format!(
+                            "File \"{target_rel}\" was not modified on disk before interruption (hash matches pre-edit state: {}...).",
+                            short_hash(&disk_hash)
+                        ),
+                        requires_user_confirmation: false,
+                    }
+                } else {
+                    InterruptedToolReconciliation {
+                        tool_call_id: tool_call_id.to_owned(),
+                        tool_name: record.tool_name.clone(),
+                        resolution: InterruptedToolResolution::Diverged,
+                        details: format!(
+                            "File \"{target_rel}\" has uncertain disk state (disk hash: {}...).",
+                            short_hash(&disk_hash)
+                        ),
+                        requires_user_confirmation: true,
+                    }
+                }
+            }
+            Err(_) => InterruptedToolReconciliation {
+                tool_call_id: tool_call_id.to_owned(),
+                tool_name: record.tool_name.clone(),
+                resolution: InterruptedToolResolution::NotApplied,
+                details: format!(
+                    "File \"{target_rel}\" does not exist on disk. Mutation was not applied."
+                ),
+                requires_user_confirmation: false,
             },
         }
     }
@@ -1619,13 +1718,28 @@ fn short_hash(hash: &str) -> &str {
     &hash[..hash.len().min(10)]
 }
 
+fn normalize_rel_key(rel_path: &str) -> String {
+    let normalized = rel_path.replace('\\', "/");
+    let stripped = normalized.strip_prefix("./").unwrap_or(&normalized);
+    #[cfg(windows)]
+    {
+        stripped.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        stripped.to_owned()
+    }
+}
+
 /// Resolves `rel_path` strictly inside `cwd`, rejecting parent-directory escapes.
 fn resolve_within_cwd(cwd: &Path, rel_path: &str) -> Option<PathBuf> {
-    let base = fs::canonicalize(cwd).unwrap_or_else(|_| normalize_lexical(cwd));
+    let base = fs::canonicalize(cwd)
+        .map(|p| crate::security::strip_verbatim_prefix(&p))
+        .unwrap_or_else(|_| normalize_lexical(&crate::security::strip_verbatim_prefix(cwd)));
     let normalized_rel = rel_path.replace('\\', "/");
     let candidate = Path::new(&normalized_rel);
     let joined = if candidate.is_absolute() {
-        normalize_lexical(candidate)
+        normalize_lexical(&crate::security::strip_verbatim_prefix(candidate))
     } else {
         normalize_lexical(&base.join(candidate))
     };
@@ -1637,6 +1751,7 @@ fn resolve_within_cwd(cwd: &Path, rel_path: &str) -> Option<PathBuf> {
     let mut ancestor = joined.as_path();
     loop {
         if let Ok(resolved) = fs::canonicalize(ancestor) {
+            let resolved = crate::security::strip_verbatim_prefix(&resolved);
             if !path_starts_with_ci(&resolved, &base) {
                 return None;
             }
@@ -2937,5 +3052,128 @@ mod tests {
             InterruptedToolResolution::UncertainNonIdempotent
         );
         assert!(!report.can_safely_resume);
+    }
+
+    #[test]
+    fn corrupt_journal_line_blocks_safe_resume_even_without_interrupted_tools() {
+        let tmp = TempDir::new("locode-journal-corrupt-block");
+        let journal_dir = tmp.path().join(".locode").join("journal");
+        let opts = ExecutionJournalOptions {
+            cwd: tmp.path().to_path_buf(),
+            journal_dir: Some(journal_dir.clone()),
+            session_id: Some("sess-c".to_owned()),
+            task_id: Some("task-c".to_owned()),
+        };
+        let mut j = ExecutionJournal::new(opts, Arc::new(|v| v.clone()));
+        j.init().expect("init");
+        j.record_event(
+            JournalEventType::TaskStarted,
+            &serde_json::json!({
+                "objective": "demo",
+                "model": "m",
+                "provider": "p",
+                "executionProfile": {},
+                "cwd": tmp.path().to_string_lossy()
+            }),
+            None,
+        )
+        .expect("e1");
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(j.journal_file_path())
+            .expect("open");
+        f.write_all(b"not valid json\n").expect("write corrupt");
+        drop(f);
+
+        let mut mgr = JournalRecoveryManager::new(tmp.path(), Some(journal_dir));
+        let report = mgr.inspect_workspace_and_journal().expect("inspect");
+        assert_eq!(report.skipped_corrupt_lines, 1);
+        assert!(!report.can_safely_resume);
+        assert_eq!(
+            report.recommendation,
+            RecoveryRecommendation::ReconcileWithUser
+        );
+    }
+
+    #[test]
+    fn reconcile_handles_multi_edit_file_and_normalizes_paths() {
+        let tmp = TempDir::new("locode-journal-multi-edit");
+        let sub = tmp.path().join("src");
+        fs::create_dir_all(&sub).expect("mkdir");
+        let f1 = sub.join("a.rs");
+        let f2 = sub.join("b.rs");
+        fs::write(&f1, b"after a").expect("write a");
+        fs::write(&f2, b"after b").expect("write b");
+        let h1 = sha256_hex(b"after a");
+        let h2 = sha256_hex(b"after b");
+
+        let journal_dir = tmp.path().join(".locode").join("journal");
+        let opts = ExecutionJournalOptions {
+            cwd: tmp.path().to_path_buf(),
+            journal_dir: Some(journal_dir.clone()),
+            session_id: Some("sess-m".to_owned()),
+            task_id: Some("task-m".to_owned()),
+        };
+        let mut j = ExecutionJournal::new(opts, Arc::new(|v| v.clone()));
+        j.init().expect("init");
+        j.record_event(
+            JournalEventType::ToolCallProposed,
+            &serde_json::json!({
+                "toolCallId": "tc_me",
+                "toolName": "multi_edit_file",
+                "arguments": {
+                    "files": [
+                        { "path": "src\\a.rs", "edits": [] },
+                        { "path": "./src/b.rs", "edits": [] }
+                    ]
+                }
+            }),
+            Some("tc_me"),
+        )
+        .expect("propose");
+        j.record_event(
+            JournalEventType::ToolExecutionStarted,
+            &serde_json::json!({
+                "toolCallId": "tc_me",
+                "toolName": "multi_edit_file",
+                "startTime": 100
+            }),
+            Some("tc_me"),
+        )
+        .expect("start");
+        j.record_event(
+            JournalEventType::FileChangeRecorded,
+            &serde_json::json!({
+                "toolCallId": "tc_me",
+                "path": "src/a.rs",
+                "beforeHash": sha256_hex(b"before a"),
+                "afterHash": h1,
+                "changed": true
+            }),
+            Some("tc_me"),
+        )
+        .expect("fc1");
+        j.record_event(
+            JournalEventType::FileChangeRecorded,
+            &serde_json::json!({
+                "toolCallId": "tc_me",
+                "path": "src\\b.rs",
+                "beforeHash": sha256_hex(b"before b"),
+                "afterHash": h2,
+                "changed": true
+            }),
+            Some("tc_me"),
+        )
+        .expect("fc2");
+
+        let mut mgr = JournalRecoveryManager::new(tmp.path(), Some(journal_dir));
+        let report = mgr.inspect_workspace_and_journal().expect("inspect");
+        let rec = report
+            .reconciled_tools
+            .iter()
+            .find(|r| r.tool_call_id == "tc_me")
+            .expect("multi_edit reconciliation");
+        assert_eq!(rec.resolution, InterruptedToolResolution::AppliedVerified);
+        assert!(!rec.requires_user_confirmation);
     }
 }

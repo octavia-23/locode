@@ -399,9 +399,16 @@ impl MultiStrategyEditEngine {
                 replacement.to_string()
             };
 
+            let normalized_replacement = if target_lines.len() < target_len_untrimmed {
+                formatted_replacement
+                    .strip_suffix('\n')
+                    .unwrap_or(&formatted_replacement)
+            } else {
+                &formatted_replacement
+            };
             let mut out_lines: Vec<&str> = Vec::with_capacity(file_lines.len() + 4);
             out_lines.extend_from_slice(&file_lines[..idx]);
-            out_lines.push(&formatted_replacement);
+            out_lines.push(normalized_replacement);
             out_lines.extend_from_slice(&file_lines[idx + target_lines.len()..]);
             return StrategyOutcome::Applied(out_lines.join("\n"));
         }
@@ -428,6 +435,7 @@ impl MultiStrategyEditEngine {
 
         let head_anchor = target_lines[0];
         let tail_anchor = target_lines[target_lines.len() - 1];
+        let middle_target = &target_lines[1..target_lines.len() - 1];
 
         let mut candidates = Vec::new();
         for i in 0..file_lines.len() {
@@ -448,6 +456,23 @@ impl MultiStrategyEditEngine {
         }
 
         if let Some(&(start, end)) = candidates.first() {
+            let middle_file: Vec<&str> = file_lines[start + 1..end]
+                .iter()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .collect();
+            if middle_file.len() != middle_target.len() {
+                return StrategyOutcome::NotHandled;
+            }
+            let avg_sim: f64 = middle_target
+                .iter()
+                .zip(middle_file.iter())
+                .map(|(t, f)| line_similarity(f, t))
+                .sum::<f64>()
+                / middle_target.len() as f64;
+            if avg_sim < 0.65 {
+                return StrategyOutcome::NotHandled;
+            }
             let mut out_lines: Vec<&str> = Vec::with_capacity(file_lines.len());
             out_lines.extend_from_slice(&file_lines[..start]);
             out_lines.push(replacement);
@@ -580,24 +605,34 @@ impl MultiStrategyEditEngine {
             .filter(|l| !l.is_empty())
             .collect();
 
-        if target_lines.len() < 2 || file_lines.len() < target_lines.len() {
+        let non_empty_file: Vec<(usize, &str)> = file_lines
+            .iter()
+            .enumerate()
+            .map(|(idx, line)| (idx, line.trim()))
+            .filter(|(_, line)| !line.is_empty())
+            .collect();
+
+        if target_lines.len() < 2 || non_empty_file.len() < target_lines.len() {
             return StrategyOutcome::NotHandled;
         }
 
         let window_size = target_lines.len();
         let mut best_score = 0.0_f64;
         let mut second_best_score = 0.0_f64;
-        let mut best_idx: Option<usize> = None;
+        let mut best_span: Option<(usize, usize)> = None;
 
-        for i in 0..=file_lines.len() - window_size {
+        for w in 0..=non_empty_file.len() - window_size {
             let score_sum: f64 = (0..window_size)
-                .map(|j| line_similarity(file_lines[i + j], target_lines[j]))
+                .map(|j| line_similarity(non_empty_file[w + j].1, target_lines[j]))
                 .sum();
             let avg_score = score_sum / window_size as f64;
             if avg_score > best_score {
                 second_best_score = best_score;
                 best_score = avg_score;
-                best_idx = Some(i);
+                best_span = Some((
+                    non_empty_file[w].0,
+                    non_empty_file[w + window_size - 1].0 + 1,
+                ));
             } else if avg_score > second_best_score {
                 second_best_score = avg_score;
             }
@@ -605,11 +640,11 @@ impl MultiStrategyEditEngine {
 
         if best_score >= 0.65 {
             if best_score - second_best_score >= 0.20 || second_best_score < 0.40 {
-                if let Some(idx) = best_idx {
+                if let Some((start, end)) = best_span {
                     let mut out_lines: Vec<&str> = Vec::with_capacity(file_lines.len());
-                    out_lines.extend_from_slice(&file_lines[..idx]);
+                    out_lines.extend_from_slice(&file_lines[..start]);
                     out_lines.push(replacement);
-                    out_lines.extend_from_slice(&file_lines[idx + window_size..]);
+                    out_lines.extend_from_slice(&file_lines[end..]);
                     return StrategyOutcome::Applied(out_lines.join("\n"));
                 }
             } else if second_best_score >= 0.65 {
@@ -1168,5 +1203,46 @@ mod tests {
         assert!(r4.success);
         assert!(r4.content.contains("export function isValidPort(port)"));
         assert!(r4.content.contains("if (!isValidPort(n))"));
+    }
+
+    #[test]
+    fn whitespace_trimmed_does_not_double_trailing_newline() {
+        let file = "fn demo() {\n  let x = 1;\n  let y = 2;\n}\n";
+        let res = MultiStrategyEditEngine::apply(file, "let x = 1;\n", "let x = 42;\n", "demo.rs");
+        assert!(res.success);
+        assert_eq!(res.content, "fn demo() {\n  let x = 42;\n  let y = 2;\n}\n");
+    }
+
+    #[test]
+    fn anchor_matching_rejects_unrelated_middle_lines() {
+        let file = "fn a() {\n  completely_different_one();\n  completely_different_two();\n  return 0;\n}\n";
+        let res = MultiStrategyEditEngine::apply(
+            file,
+            "fn a() {\n  expected_alpha();\n  expected_beta();\n  return 0;\n}",
+            "fn a() {\n  replaced();\n}",
+            "a.rs",
+        );
+        assert!(
+            !res.success || res.strategy_used != Some(EditStrategy::AnchorContext),
+            "anchor strategy must not match completely different middle lines: {:?}",
+            res
+        );
+    }
+
+    #[test]
+    fn fuzzy_hunk_match_aligns_across_blank_lines_in_file() {
+        let file = "fn calc() {\n  let alpha = compute_value(1);\n\n  let beta = combine_vals(alpha, 2);\n\n  return beta + 1;\n}\n";
+        let res = MultiStrategyEditEngine::apply(
+            file,
+            "let alpha = compute_val(1);\nlet beta = combine_vals(alpha, 2);\nreturn beta + 1;",
+            "let alpha = compute_value(1);\nreturn alpha * 2;",
+            "calc.rs",
+        );
+        assert!(
+            res.success,
+            "expected fuzzy match across blank lines: {:?}",
+            res
+        );
+        assert!(res.content.contains("return alpha * 2;"));
     }
 }

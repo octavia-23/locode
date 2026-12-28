@@ -77,6 +77,12 @@ impl OllamaProvider {
                 "role": m.role,
                 "content": m.content,
             });
+            if let Some(tc_id) = &m.tool_call_id {
+                msg["tool_call_id"] = json!(tc_id);
+            }
+            if let Some(name) = &m.name {
+                msg["tool_name"] = json!(name);
+            }
             if let Some(images) = &m.images {
                 if !images.is_empty() {
                     let stripped: Vec<String> = images
@@ -90,23 +96,20 @@ impl OllamaProvider {
                 let mut formatted = Vec::with_capacity(tool_calls.len());
                 for tc in tool_calls {
                     let args_val = match &tc.function.arguments {
-                        ToolCallArguments::String(raw) => {
-                            let parsed: Value = serde_json::from_str(raw).map_err(|e| {
-                                ProviderError::MalformedResponse(format!(
-                                    "invalid tool_call arguments JSON for '{}': {e}",
-                                    tc.function.name
-                                ))
-                            })?;
-                            parsed
-                        }
+                        ToolCallArguments::String(raw) => serde_json::from_str::<Value>(raw)
+                            .unwrap_or_else(|_| Value::Object(Map::new())),
                         ToolCallArguments::Value(v) => v.clone(),
                     };
-                    formatted.push(json!({
+                    let mut entry = json!({
                         "function": {
                             "name": tc.function.name,
                             "arguments": args_val,
                         }
-                    }));
+                    });
+                    if let Some(id) = &tc.id {
+                        entry["id"] = json!(id);
+                    }
+                    formatted.push(entry);
                 }
                 msg["tool_calls"] = Value::Array(formatted);
             }
@@ -142,25 +145,28 @@ impl OllamaProvider {
             payload["tools"] = Value::Array(formatted_tools);
         }
 
-        if let Some(thinking) = options.and_then(|o| o.thinking.as_ref()) {
-            let flag = match thinking {
-                ThinkingOption::Enabled(b) => Some(*b),
-                ThinkingOption::Config {
-                    kind,
-                    budget_tokens,
-                    ..
-                } => {
-                    if kind.as_deref() == Some("disabled") || *budget_tokens == Some(0) {
-                        Some(false)
-                    } else if kind.as_deref() == Some("enabled") {
-                        Some(true)
-                    } else {
-                        None
+        let supports_thinking = self.get_capabilities().is_some_and(|c| c.supports_thinking);
+        if supports_thinking {
+            if let Some(thinking) = options.and_then(|o| o.thinking.as_ref()) {
+                let flag = match thinking {
+                    ThinkingOption::Enabled(b) => Some(*b),
+                    ThinkingOption::Config {
+                        kind,
+                        budget_tokens,
+                        ..
+                    } => {
+                        if kind.as_deref() == Some("disabled") || *budget_tokens == Some(0) {
+                            Some(false)
+                        } else if kind.as_deref() == Some("enabled") {
+                            Some(true)
+                        } else {
+                            None
+                        }
                     }
+                };
+                if let Some(think) = flag {
+                    payload["think"] = json!(think);
                 }
-            };
-            if let Some(think) = flag {
-                payload["think"] = json!(think);
             }
         }
 
@@ -212,7 +218,7 @@ impl OllamaProvider {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let mut tool_calls = extract_ollama_tool_calls(msg);
+        let mut tool_calls = extract_ollama_tool_calls(msg)?;
         let mut cleaned_content = content;
         if tool_calls.is_empty() {
             let extracted = extract_tool_calls(&cleaned_content);
@@ -282,12 +288,14 @@ fn strip_data_url_prefix(url: &str) -> &str {
     url
 }
 
-fn extract_ollama_tool_calls(message: Option<&Value>) -> Vec<ProviderToolCall> {
+fn extract_ollama_tool_calls(
+    message: Option<&Value>,
+) -> Result<Vec<ProviderToolCall>, ProviderError> {
     let Some(items) = message
         .and_then(|m| m.get("tool_calls"))
         .and_then(Value::as_array)
     else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut out = Vec::with_capacity(items.len());
     for item in items {
@@ -300,9 +308,14 @@ fn extract_ollama_tool_calls(message: Option<&Value>) -> Vec<ProviderToolCall> {
         let args: Map<String, Value> = match func.get("arguments") {
             Some(Value::Object(map)) => map.clone(),
             Some(Value::String(s)) => {
-                serde_json::from_str::<Map<String, Value>>(s).unwrap_or_default()
+                crate::providers::openai_compatible::parse_json_object_args(s, name)?
             }
-            _ => Map::new(),
+            Some(Value::Null) | None => Map::new(),
+            Some(other) => {
+                return Err(ProviderError::MalformedResponse(format!(
+                    "Ollama tool call '{name}' arguments must be a JSON object, got {other}"
+                )));
+            }
         };
         out.push(ProviderToolCall {
             id: item
@@ -318,7 +331,7 @@ fn extract_ollama_tool_calls(message: Option<&Value>) -> Vec<ProviderToolCall> {
             thought_signature_snake: None,
         });
     }
-    out
+    Ok(out)
 }
 
 fn build_ollama_usage(
@@ -490,15 +503,25 @@ impl LlmProvider for OllamaProvider {
                 let mut done_reason: Option<String> = None;
                 let mut saw_any_chunk = false;
 
-                let mut handle_line = |line: &str| {
+                let mut handle_line = |line: &str| -> Result<(), ProviderError> {
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
-                        return;
+                        return Ok(());
                     }
                     let Ok(chunk) = serde_json::from_str::<Value>(trimmed) else {
-                        return;
+                        return Ok(());
                     };
                     saw_any_chunk = true;
+                    if let Some(err_val) = chunk.get("error") {
+                        let msg = err_val
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .or_else(|| err_val.as_str())
+                            .unwrap_or("Unknown Ollama stream error");
+                        return Err(ProviderError::Request(format!(
+                            "Ollama stream error: {msg}"
+                        )));
+                    }
                     if let Some(msg) = chunk.get("message") {
                         if let Some(thinking) = msg.get("thinking").and_then(Value::as_str) {
                             if !thinking.is_empty() {
@@ -514,7 +537,7 @@ impl LlmProvider for OllamaProvider {
                                 callback(text);
                             }
                         }
-                        let calls = extract_ollama_tool_calls(Some(msg));
+                        let calls = extract_ollama_tool_calls(Some(msg))?;
                         if !calls.is_empty() {
                             accumulated_calls.extend(calls);
                         }
@@ -534,6 +557,7 @@ impl LlmProvider for OllamaProvider {
                     if let Some(reason) = chunk.get("done_reason").and_then(Value::as_str) {
                         done_reason = Some(reason.to_string());
                     }
+                    Ok(())
                 };
 
                 while let Some(chunk_res) = stream.next().await {
@@ -556,11 +580,11 @@ impl LlmProvider for OllamaProvider {
                         }
                     };
                     for line in decoder.push(&bytes) {
-                        handle_line(&line);
+                        handle_line(&line)?;
                     }
                 }
                 if let Some(tail) = decoder.finish() {
-                    handle_line(&tail);
+                    handle_line(&tail)?;
                 }
 
                 let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -791,5 +815,100 @@ mod tests {
         assert_eq!(usage.tokens_per_second, 50.0);
         assert_eq!(usage.prompt_ms, Some(500.0));
         assert_eq!(usage.predicted_ms, Some(1000.0));
+    }
+
+    #[test]
+    fn ollama_gates_think_preserves_ids_and_rejects_malformed_response_args() {
+        let provider = OllamaProvider::new(
+            "llama3:8b",
+            Some("http://127.0.0.1:11434".to_string()),
+            8192,
+        );
+        let msgs = vec![ChatMessage {
+            role: MessageRole::Assistant,
+            content: String::new(),
+            images: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: Some(vec![crate::types::ToolCall {
+                id: Some("call_abc".to_string()),
+                call_type: Some("function".to_string()),
+                function: crate::types::ToolCallFunction {
+                    name: "view_file".to_string(),
+                    arguments: ToolCallArguments::String("{not json".to_string()),
+                },
+            }]),
+        }];
+        let opts = ChatOptions {
+            thinking: Some(ThinkingOption::Enabled(true)),
+            ..Default::default()
+        };
+        let payload = provider
+            .build_request_body(&msgs, &[], Some(&opts), false)
+            .expect("historical malformed args must not brick request");
+        assert!(
+            payload.get("think").is_none(),
+            "think must be gated on capability"
+        );
+        assert_eq!(payload["messages"][0]["tool_calls"][0]["id"], "call_abc");
+
+        let bad_msg = json!({
+            "tool_calls": [{
+                "id": "t1",
+                "function": { "name": "view_file", "arguments": "{broken" }
+            }]
+        });
+        assert!(extract_ollama_tool_calls(Some(&bad_msg)).is_err());
+    }
+
+    #[tokio::test]
+    async fn ollama_stream_inline_error_and_malformed_tool_args_fail() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept 1");
+            let _ = read_request(&mut sock).await;
+            let body1 = "{\"error\":\"model crashed\"}\n";
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body1}",
+                body1.len()
+            );
+            sock.write_all(resp1.as_bytes()).await.expect("write 1");
+
+            let (mut sock, _) = listener.accept().await.expect("accept 2");
+            let _ = read_request(&mut sock).await;
+            let body2 = "{\"message\":{\"tool_calls\":[{\"id\":\"t1\",\"function\":{\"name\":\"view_file\",\"arguments\":\"{broken\"}}]},\"done\":true}\n";
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body2}",
+                body2.len()
+            );
+            sock.write_all(resp2.as_bytes()).await.expect("write 2");
+        });
+
+        let provider =
+            OllamaProvider::new("llama3:8b", Some(format!("http://127.0.0.1:{port}")), 8192);
+        let msgs = vec![ChatMessage {
+            role: MessageRole::User,
+            content: "go".to_string(),
+            images: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }];
+        let cb: TokenCallback = Arc::new(|_| {});
+
+        let err1 = provider
+            .chat(&msgs, &[], Some(Arc::clone(&cb)), None)
+            .await
+            .expect_err("inline NDJSON error must fail");
+        assert!(err1.to_string().contains("model crashed"), "got: {err1}");
+
+        let err2 = provider
+            .chat(&msgs, &[], Some(cb), None)
+            .await
+            .expect_err("malformed streaming tool args must fail");
+        assert!(err2.to_string().contains("view_file"), "got: {err2}");
+
+        server.await.expect("server");
     }
 }

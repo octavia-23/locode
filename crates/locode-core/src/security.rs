@@ -146,7 +146,7 @@ static DEFAULT_BLOCKED_COMMANDS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock
         (
             "destructive disk/formatting command",
             Regex::new(
-                r"(?i)\b(mkfs|fdisk|parted|gdisk|sfdisk|format|diskpart|format-volume|clear-disk|initialize-disk)\b",
+                r"(?i)(?:\b(?:mkfs|fdisk|parted|gdisk|sfdisk|diskpart|format-volume|clear-disk|initialize-disk)\b|\bformat\s+[a-zA-Z]:)",
             )
             .expect("static regex"),
         ),
@@ -323,7 +323,9 @@ static READONLY_BLOCKED_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         )
         .expect("static regex"),
         Regex::new(r"(?i)\bpip3?\s+(?:install|uninstall)\b").expect("static regex"),
-        Regex::new(r"(?i)\b(?:mkfs|fdisk|parted|format|diskpart|shutdown|reboot|halt)\b")
+        Regex::new(
+            r"(?i)(?:\b(?:mkfs|fdisk|parted|format-volume|diskpart|shutdown|reboot|halt)\b|\bformat\s+[a-zA-Z]:)",
+        )
             .expect("static regex"),
     ]
 });
@@ -2302,5 +2304,38 @@ mod tests {
         assert!(pinned.safe);
         assert_eq!(pinned.resolved_addresses.len(), 1);
         assert_eq!(pinned.resolved_addresses[0].family, 4);
+    }
+
+    #[test]
+    fn format_flag_and_format_table_not_blocked_while_disk_format_is_blocked() {
+        for safe in [
+            "git log --format=%H -n 5",
+            "docker ps --format \"{{.Names}}\"",
+            "Get-Process | Format-Table -AutoSize",
+        ] {
+            let eval = classify_command_security(safe);
+            assert_ne!(
+                eval.decision,
+                CommandSecurityDecision::Deny,
+                "must not deny safe format usage: {safe}"
+            );
+            assert!(
+                !is_mutating_read_only_command(safe),
+                "must not classify safe format usage as mutating: {safe}"
+            );
+        }
+
+        for bad in ["format C:", "format d: /q", "Format-Volume -DriveLetter E"] {
+            let eval = classify_command_security(bad);
+            assert_eq!(
+                eval.decision,
+                CommandSecurityDecision::Deny,
+                "must still deny destructive disk format command: {bad}"
+            );
+            assert!(
+                is_mutating_read_only_command(bad),
+                "must classify destructive disk format command as mutating: {bad}"
+            );
+        }
     }
 }

@@ -8,6 +8,7 @@ use crate::providers::openai_compatible::{
     compute_retry_delay, is_retryable_status, parse_json_object_args, round_one_decimal,
     SseLineDecoder,
 };
+use crate::providers::tool_arguments::guard_native_tool_calls_finish_reason;
 use crate::providers::types::{
     ChatOptions, ChatProviderResponse, LlmProvider, ModelCapabilities, ModelLimits, ProviderError,
     ProviderFuture, ProviderToolCall, ProviderToolCallFunction, ProviderUsage, ThinkingOption,
@@ -619,6 +620,9 @@ impl LlmProvider for AnthropicProvider {
                 if let Some(tail) = decoder.finish() {
                     process_line(&tail)?;
                 }
+
+                guard_native_tool_calls_finish_reason(stop_reason.as_deref(), !tool_acc.is_empty())
+                    .map_err(|e| ProviderError::MalformedResponse(e.message))?;
 
                 let mut tool_calls = Vec::with_capacity(tool_acc.len());
                 for (_, item) in tool_acc {
@@ -1391,5 +1395,51 @@ mod tests {
             .await
             .expect_err("must fail without key");
         assert!(err.to_string().contains("Anthropic API key is required"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_stream_rejects_max_tokens_truncated_tool_use() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let _ = read_http_request(&mut sock).await;
+            let body = concat!(
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"edit_file\"}}\n\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.rs\\\"\"}}\n\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":10}}\n\n",
+                "data: {\"type\":\"message_stop\"}\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write");
+        });
+
+        let provider = AnthropicProvider::new(
+            "claude-sonnet-5.5",
+            Some("sk-ant-test".to_string()),
+            Some(format!("http://127.0.0.1:{port}")),
+            200_000,
+        );
+        let msgs = vec![ChatMessage {
+            role: MessageRole::User,
+            content: "edit".to_string(),
+            images: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }];
+        let cb: TokenCallback = Arc::new(|_| {});
+        let err = provider
+            .chat(&msgs, &[], Some(cb), None)
+            .await
+            .expect_err("truncated max_tokens tool_use must fail");
+        assert!(
+            err.to_string().contains("finish_reason=length"),
+            "got: {err}"
+        );
+        server.await.expect("server");
     }
 }

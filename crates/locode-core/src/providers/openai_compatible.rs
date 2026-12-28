@@ -5,6 +5,7 @@
 //! `prompt_tokens_details.cached_tokens`, `completion_tokens_details.reasoning_tokens`,
 //! `reasoning_content` streaming, tool-call delta accumulation, and retry/backoff.
 
+use crate::providers::tool_arguments::guard_native_tool_calls_finish_reason;
 use crate::providers::types::{
     ChatOptions, ChatProviderResponse, LlmProvider, ModelCapabilities, ModelLimits, ProviderError,
     ProviderFuture, ProviderToolCall, ProviderToolCallFunction, ProviderUsage, ThinkingOption,
@@ -720,22 +721,34 @@ impl LlmProvider for OpenAICompatibleProvider {
                 let mut first_token_at: Option<Instant> = None;
                 let mut server_timings: Option<ServerTimings> = None;
                 let on_reasoning = options.and_then(|o| o.on_reasoning.as_ref());
+                let mut last_tool_idx: Option<usize> = None;
+                let mut next_auto_idx: usize = 0;
 
-                let mut handle_line = |line: &str| {
+                let mut handle_line = |line: &str| -> Result<(), ProviderError> {
                     let trimmed = line.trim();
                     let Some(rest) = trimmed.strip_prefix("data:") else {
-                        return;
+                        return Ok(());
                     };
                     if trimmed == "data: [DONE]" {
-                        return;
+                        return Ok(());
                     }
                     let json_str = rest.trim();
                     if json_str.is_empty() {
-                        return;
+                        return Ok(());
                     }
                     let Ok(chunk) = serde_json::from_str::<Value>(json_str) else {
-                        return;
+                        return Ok(());
                     };
+                    if let Some(err_val) = chunk.get("error") {
+                        let msg = err_val
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .or_else(|| err_val.as_str())
+                            .unwrap_or("Unknown OpenAI-compatible stream error");
+                        return Err(ProviderError::Request(format!(
+                            "OpenAI-compatible stream error: {msg}"
+                        )));
+                    }
                     if let Some(t) = chunk.get("timings") {
                         server_timings = Some(ServerTimings::from_value(t));
                     }
@@ -770,13 +783,13 @@ impl LlmProvider for OpenAICompatibleProvider {
                         .and_then(Value::as_array)
                         .and_then(|c| c.first())
                     else {
-                        return;
+                        return Ok(());
                     };
                     if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
                         stop_reason = Some(reason.to_string());
                     }
                     let Some(delta) = choice.get("delta") else {
-                        return;
+                        return Ok(());
                     };
                     if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str)
                     {
@@ -798,9 +811,44 @@ impl LlmProvider for OpenAICompatibleProvider {
                     if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
                         first_token_at.get_or_insert_with(Instant::now);
                         for tc in tcs {
-                            let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            let idx = match tc.get("index").and_then(Value::as_u64) {
+                                Some(explicit) => {
+                                    let idx = explicit as usize;
+                                    next_auto_idx = next_auto_idx.max(idx + 1);
+                                    idx
+                                }
+                                None => {
+                                    let tc_id = tc
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty());
+                                    if let Some(id) = tc_id {
+                                        if let Some((&existing_idx, _)) = tool_acc
+                                            .iter()
+                                            .find(|(_, e)| e.id.as_deref() == Some(id))
+                                        {
+                                            existing_idx
+                                        } else {
+                                            let idx = next_auto_idx;
+                                            next_auto_idx += 1;
+                                            idx
+                                        }
+                                    } else if let Some(prev) = last_tool_idx {
+                                        prev
+                                    } else {
+                                        let idx = next_auto_idx;
+                                        next_auto_idx += 1;
+                                        idx
+                                    }
+                                }
+                            };
+                            last_tool_idx = Some(idx);
                             let entry = tool_acc.entry(idx).or_default();
-                            if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                            if let Some(id) = tc
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
                                 entry.id = Some(id.to_string());
                             }
                             if let Some(func) = tc.get("function") {
@@ -813,6 +861,7 @@ impl LlmProvider for OpenAICompatibleProvider {
                             }
                         }
                     }
+                    Ok(())
                 };
 
                 while let Some(chunk_res) = stream.next().await {
@@ -826,12 +875,15 @@ impl LlmProvider for OpenAICompatibleProvider {
                         }
                     })?;
                     for line in decoder.push(&bytes) {
-                        handle_line(&line);
+                        handle_line(&line)?;
                     }
                 }
                 if let Some(tail) = decoder.finish() {
-                    handle_line(&tail);
+                    handle_line(&tail)?;
                 }
+
+                guard_native_tool_calls_finish_reason(stop_reason.as_deref(), !tool_acc.is_empty())
+                    .map_err(|e| ProviderError::MalformedResponse(e.message))?;
 
                 let mut tool_calls = Vec::with_capacity(tool_acc.len());
                 for (_, item) in tool_acc {
@@ -921,7 +973,12 @@ impl LlmProvider for OpenAICompatibleProvider {
                     let args: Map<String, Value> = match func.and_then(|f| f.get("arguments")) {
                         Some(Value::Object(map)) => map.clone(),
                         Some(Value::String(s)) => parse_json_object_args(s, &name)?,
-                        _ => Map::new(),
+                        Some(Value::Null) | None => Map::new(),
+                        Some(other) => {
+                            return Err(ProviderError::MalformedResponse(format!(
+                                "tool call '{name}' arguments must be a JSON object, got {other}"
+                            )));
+                        }
                     };
                     calls.push(ProviderToolCall {
                         id: tc
@@ -1448,5 +1505,133 @@ mod tests {
             serde_json::from_str::<Value>(body_args).expect("valid JSON"),
             json!({ "path": "src/main.rs", "line": 42 })
         );
+    }
+
+    #[tokio::test]
+    async fn openai_stream_inline_error_and_omitted_index_and_truncated_guard() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+
+        let server = tokio::spawn(async move {
+            // 1. Inline SSE error (followed by trailing open pause? close immediately after writing error)
+            let (mut sock, _) = listener.accept().await.expect("accept 1");
+            let _ = read_request(&mut sock).await;
+            let body = "data: {\"error\":{\"message\":\"upstream boom\"}}\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write 1");
+
+            // 2. Omitted index: two distinct IDs + repeated ID continuation chunk + empty id continuation
+            let (mut sock, _) = listener.accept().await.expect("accept 2");
+            let _ = read_request(&mut sock).await;
+            let chunks = [
+                json!({ "choices": [{ "delta": { "tool_calls": [{ "id": "call_a", "function": { "name": "view_file", "arguments": "{\"path\":" } }] } }] }),
+                json!({ "choices": [{ "delta": { "tool_calls": [{ "id": "call_a", "function": { "arguments": "\"a.rs\"}" } }] } }] }),
+                json!({ "choices": [{ "delta": { "tool_calls": [{ "id": "call_b", "function": { "name": "view_file", "arguments": "{\"path\":\"b.rs\"}" } }] } }] }),
+                json!({ "choices": [{ "delta": { "tool_calls": [{ "id": "", "function": { "arguments": "" } }] }, "finish_reason": "tool_calls" }] }),
+            ];
+            let mut body2 = String::new();
+            for c in chunks {
+                body2.push_str(&format!("data: {c}\n\n"));
+            }
+            body2.push_str("data: [DONE]\n\n");
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body2}",
+                body2.len()
+            );
+            sock.write_all(resp2.as_bytes()).await.expect("write 2");
+
+            // 3. Streaming finish_reason=length with native tool call rejected
+            let (mut sock, _) = listener.accept().await.expect("accept 3");
+            let _ = read_request(&mut sock).await;
+            let body3 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_t\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"\"}}]},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
+            let resp3 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body3}",
+                body3.len()
+            );
+            sock.write_all(resp3.as_bytes()).await.expect("write 3");
+
+            // 4. Non-streaming non-object tool arguments rejected instead of coerced to {}
+            let (mut sock, _) = listener.accept().await.expect("accept 4");
+            let _ = read_request(&mut sock).await;
+            let body4 = json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "id": "call_bad",
+                            "function": { "name": "view_file", "arguments": [1, 2, 3] }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            })
+            .to_string();
+            let resp4 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body4}",
+                body4.len()
+            );
+            sock.write_all(resp4.as_bytes()).await.expect("write 4");
+        });
+
+        let provider = OpenAICompatibleProvider::new(
+            "gpt-test",
+            format!("http://127.0.0.1:{port}/v1"),
+            "sk-test",
+            32_000,
+            BTreeMap::new(),
+        );
+        let msgs = vec![ChatMessage {
+            role: MessageRole::User,
+            content: "go".to_string(),
+            images: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }];
+        let cb: TokenCallback = Arc::new(|_| {});
+
+        let err1 = provider
+            .chat(&msgs, &[], Some(Arc::clone(&cb)), None)
+            .await
+            .expect_err("inline stream error must fail");
+        assert!(err1.to_string().contains("upstream boom"), "got: {err1}");
+
+        let ok2 = provider
+            .chat(&msgs, &[], Some(Arc::clone(&cb)), None)
+            .await
+            .expect("omitted index stream ok");
+        let tcs = ok2.tool_calls.expect("two tool calls");
+        assert_eq!(
+            tcs.len(),
+            2,
+            "repeated id must not split tool call: {tcs:?}"
+        );
+        assert_eq!(tcs[0].id.as_deref(), Some("call_a"));
+        assert_eq!(tcs[0].function.arguments["path"], "a.rs");
+        assert_eq!(tcs[1].id.as_deref(), Some("call_b"));
+        assert_eq!(tcs[1].function.arguments["path"], "b.rs");
+
+        let err3 = provider
+            .chat(&msgs, &[], Some(cb), None)
+            .await
+            .expect_err("truncated native tool call must fail");
+        assert!(
+            err3.to_string().contains("finish_reason=length"),
+            "got: {err3}"
+        );
+
+        let err4 = provider
+            .chat(&msgs, &[], None, None)
+            .await
+            .expect_err("non-object args must fail");
+        assert!(
+            err4.to_string().contains("must be a JSON object"),
+            "got: {err4}"
+        );
+
+        server.await.expect("server");
     }
 }

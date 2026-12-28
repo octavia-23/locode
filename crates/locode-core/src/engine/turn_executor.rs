@@ -805,8 +805,26 @@ impl TurnExecutor {
             }
         }
 
-        // Fast path: all read-only batch executes in parallel
-        let all_read_only = allow_parallel
+        // Fast path: all read-only batch executes in parallel (unless completion/action gates apply)
+        let pre_last_verif_passed = opts
+            .context_engine
+            .as_deref()
+            .and_then(|ce| ce.get_task_state().last_verification.as_ref())
+            .is_some_and(|v| v.status == Some(JournalVerificationStatus::Passed));
+        let pre_post_verif_blocked = !is_cloud && has_modified_code && pre_last_verif_passed;
+        let pre_verification_current = has_modified_code && pre_last_verif_passed;
+        let pre_single_obsessed = opts
+            .progress
+            .as_deref()
+            .is_some_and(|p| p.single_file_obsession);
+        let pre_force_action_active = force_mutation_after_reads
+            && task_requests_mod
+            && !pre_verification_current
+            && (pre_single_obsessed || read_step_count >= max_exploration_reads);
+        let can_parallelize_reads =
+            allow_parallel && !pre_post_verif_blocked && !pre_force_action_active;
+
+        let all_read_only = can_parallelize_reads
             && tool_calls.len() > 1
             && tool_calls.iter().all(|c| is_read_only_tool(&c.name));
         if all_read_only {
@@ -825,6 +843,7 @@ impl TurnExecutor {
             )
             .await;
 
+            let mut hit_failure_breaker = false;
             for res in &batch_res.results {
                 tool_calls_count += 1;
                 read_step_count += 1;
@@ -836,8 +855,13 @@ impl TurnExecutor {
                 if let Some(progress) = opts.progress.as_deref_mut() {
                     if res.is_error {
                         progress.failed_tool_count += 1;
+                        progress.consecutive_tool_failures += 1;
+                        if progress.consecutive_tool_failures >= max_consecutive_failures {
+                            hit_failure_breaker = true;
+                        }
                     } else {
                         progress.successful_tool_count += 1;
+                        progress.consecutive_tool_failures = 0;
                     }
                     let args_json =
                         serde_json::to_string(&res.arguments).unwrap_or_else(|_| "{}".to_string());
@@ -852,11 +876,19 @@ impl TurnExecutor {
                 }
                 tool_messages.push(tool_chat_message(&res.tool_name, &res.call_id, &res.output));
             }
+            if hit_failure_breaker {
+                should_terminate_turn = true;
+                if let Some(h) = opts.hooks {
+                    h.on_error(&format!(
+                        "Execution halted: {max_consecutive_failures} consecutive tool execution errors encountered."
+                    ));
+                }
+            }
             self.state = TurnState::Completed;
             return TurnBatchExecutionOutcome {
                 tool_messages,
                 results: batch_res.results,
-                should_terminate_turn: false,
+                should_terminate_turn,
                 has_modified_code,
                 read_step_count,
                 safety_ceiling,
@@ -896,7 +928,26 @@ impl TurnExecutor {
             }
 
             // Chunked parallel read execution for consecutive read-only spans
-            if allow_parallel && is_read_only_tool(tool_name) {
+            let chunk_last_verif_passed = opts
+                .context_engine
+                .as_deref()
+                .and_then(|ce| ce.get_task_state().last_verification.as_ref())
+                .is_some_and(|v| v.status == Some(JournalVerificationStatus::Passed));
+            let chunk_post_verif_blocked =
+                !is_cloud && has_modified_code && chunk_last_verif_passed;
+            let chunk_verification_current = has_modified_code && chunk_last_verif_passed;
+            let chunk_single_obsessed = opts
+                .progress
+                .as_deref()
+                .is_some_and(|p| p.single_file_obsession);
+            let chunk_force_action_active = force_mutation_after_reads
+                && task_requests_mod
+                && !chunk_verification_current
+                && (chunk_single_obsessed || read_step_count >= max_exploration_reads);
+            let chunk_can_parallelize =
+                allow_parallel && !chunk_post_verif_blocked && !chunk_force_action_active;
+
+            if chunk_can_parallelize && is_read_only_tool(tool_name) {
                 let mut end = i;
                 while end + 1 < tool_calls.len() && is_read_only_tool(&tool_calls[end + 1].name) {
                     end += 1;
@@ -917,6 +968,7 @@ impl TurnExecutor {
                         },
                     )
                     .await;
+                    let mut hit_failure_breaker = false;
                     for res in batch_res.results {
                         tool_calls_count += 1;
                         read_step_count += 1;
@@ -924,11 +976,16 @@ impl TurnExecutor {
                             failed_tool_calls += 1;
                             if let Some(p) = opts.progress.as_deref_mut() {
                                 p.failed_tool_count += 1;
+                                p.consecutive_tool_failures += 1;
+                                if p.consecutive_tool_failures >= max_consecutive_failures {
+                                    hit_failure_breaker = true;
+                                }
                             }
                         } else {
                             successful_tool_calls += 1;
                             if let Some(p) = opts.progress.as_deref_mut() {
                                 p.successful_tool_count += 1;
+                                p.consecutive_tool_failures = 0;
                             }
                             if let Some(rc) = opts.recovery_controller.as_deref_mut() {
                                 record_recovery_inspection(rc, &res.tool_name, &res.arguments);
@@ -946,6 +1003,33 @@ impl TurnExecutor {
                             &res.output,
                         ));
                         results.push(res);
+                    }
+                    if hit_failure_breaker {
+                        if let Some(h) = opts.hooks {
+                            h.on_error(&format!(
+                                "Execution halted: {max_consecutive_failures} consecutive tool execution errors encountered."
+                            ));
+                        }
+                        should_terminate_turn = true;
+                        for (j, skipped) in tool_calls.iter().enumerate().skip(end + 1) {
+                            let skip_id = if skipped.id.is_empty() {
+                                next_call_id(j)
+                            } else {
+                                skipped.id.clone()
+                            };
+                            let msg = "[CANCELLED] Tool execution aborted due to preceding consecutive failures."
+                                .to_string();
+                            tool_messages.push(tool_chat_message(&skipped.name, &skip_id, &msg));
+                            results.push(ExecutedToolItem {
+                                call_id: skip_id,
+                                tool_name: skipped.name.clone(),
+                                arguments: skipped.arguments.clone(),
+                                output: msg,
+                                is_error: true,
+                                durable_result: None,
+                            });
+                        }
+                        break;
                     }
                     i = end + 1;
                     continue;
@@ -1218,10 +1302,14 @@ impl TurnExecutor {
                     | DurableToolStatus::Cancelled
             ) {
                 failed_tool_calls += 1;
+                let mut hit_failure_breaker = false;
                 if let Some(p) = opts.progress.as_deref_mut() {
                     p.failed_tool_count += 1;
                     if durable.status == DurableToolStatus::ValidationFailed {
                         p.consecutive_tool_failures += 1;
+                        if p.consecutive_tool_failures >= max_consecutive_failures {
+                            hit_failure_breaker = true;
+                        }
                     }
                 }
                 if let Some(h) = opts.hooks {
@@ -1247,6 +1335,34 @@ impl TurnExecutor {
                 if was_cancelled {
                     should_terminate_turn = true;
                     self.state = TurnState::Cancelled;
+                    break;
+                }
+                if hit_failure_breaker {
+                    if let Some(h) = opts.hooks {
+                        h.on_error(&format!(
+                            "Execution halted: {max_consecutive_failures} consecutive tool execution errors encountered."
+                        ));
+                    }
+                    should_terminate_turn = true;
+                    for (j, skipped) in tool_calls.iter().enumerate().skip(i + 1) {
+                        let skip_id = if skipped.id.is_empty() {
+                            next_call_id(j)
+                        } else {
+                            skipped.id.clone()
+                        };
+                        let msg =
+                            "[CANCELLED] Tool execution aborted due to preceding consecutive failures."
+                                .to_string();
+                        tool_messages.push(tool_chat_message(&skipped.name, &skip_id, &msg));
+                        results.push(ExecutedToolItem {
+                            call_id: skip_id,
+                            tool_name: skipped.name.clone(),
+                            arguments: skipped.arguments.clone(),
+                            output: msg,
+                            is_error: true,
+                            durable_result: None,
+                        });
+                    }
                     break;
                 }
                 i += 1;
@@ -1489,9 +1605,10 @@ impl TurnExecutor {
                                     .map(|p| p.safety_ceiling)
                                     .unwrap_or(30)
                                     .saturating_mul(2);
-                                safety_ceiling = (opts.step_count as u32 + 15)
+                                let next_ceiling = (opts.step_count as u32 + 15)
                                     .min(absolute_max_steps)
                                     .min(base_ceil);
+                                safety_ceiling = safety_ceiling.max(next_ceiling);
                             }
                         }
                     } else if tool_name == "edit_file" || tool_name == "write_file" {
@@ -1513,23 +1630,30 @@ impl TurnExecutor {
                 }
             }
 
+            let cmd_opt = call
+                .arguments
+                .get("command")
+                .or_else(|| call.arguments.get("cmd"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let is_verif_cmd = tool_name == "run_command"
+                && cmd_opt
+                    .as_deref()
+                    .is_some_and(|cmd| VERIF_CMD_RE.is_match(cmd));
+
             if tool_name == "run_command" {
                 if let Some(rc) = opts.recovery_controller.as_deref_mut() {
-                    let sig = StagnationDetector::extract_error_signature(&tool_output);
-                    rc.record_verification_outcome(&sig, !is_error, None);
+                    if is_verif_cmd {
+                        let sig = StagnationDetector::extract_error_signature(&tool_output);
+                        rc.record_verification_outcome(&sig, !is_error, None);
+                    }
                     rc.record_inspection("run_command", None);
                 }
             }
 
             if let Some(sd) = opts.stagnation_detector.as_deref_mut() {
                 let ws_fp = StagnationDetector::compute_workspace_fingerprint(cwd_path);
-                let cmd_opt = call
-                    .arguments
-                    .get("command")
-                    .or_else(|| call.arguments.get("cmd"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let test_outcome = if tool_name == "run_command" {
+                let test_outcome = if is_verif_cmd {
                     Some(TestOutcome {
                         passed: !is_error,
                         error_signature: StagnationDetector::extract_error_signature(&tool_output),
@@ -1854,5 +1978,234 @@ mod tests {
             cancel.outcome_type,
             GenerationOutcomeType::ProviderErrorFatal
         );
+    }
+
+    #[tokio::test]
+    async fn parallel_read_breaker_and_validation_breaker_and_verif_cmd_gate_and_ceiling_monotonic()
+    {
+        let tmp =
+            std::env::temp_dir().join(format!("locode-te-regressions-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let f = tmp.join("a.txt");
+        fs::write(&f, "hello\n").expect("write");
+
+        let ctx = AgentContext {
+            fast_local: None,
+            demo_file: None,
+            session_dir: None,
+            file_checkpoints_only: None,
+            thinking_level: None,
+            cwd: tmp.to_string_lossy().into_owned(),
+            auto_approve: true,
+            allow_test_edits: None,
+            model: "mock".to_string(),
+            ollama_host: "http://127.0.0.1:11434".to_string(),
+            provider: Some(crate::types::ProviderType::Ollama),
+            api_base: None,
+            api_key: None,
+            num_ctx: None,
+            interactive: Some(false),
+            trust_project_mcp: None,
+            hardware_profile: None,
+            architect_model: None,
+            mode: None,
+            llama_config: None,
+            stagnation_thresholds: None,
+            max_output_tokens: None,
+            reasoning_budget: None,
+            command_timeout_ms: None,
+        };
+        let registry = Arc::new(Mutex::new(crate::tools::index::ToolRegistry::new()));
+        let dispatcher = Arc::new(ToolDispatcher::new(&tmp, None, None, None));
+        let mut exec = TurnExecutor::new(dispatcher, registry, None, None);
+
+        // 1. Parallel all_read_only batch trips consecutive_tool_failures breaker
+        let missing_calls: Vec<NormalizedToolCallItem> = (0..6)
+            .map(|i| {
+                let mut args = Map::new();
+                args.insert("path".to_string(), json!(format!("missing_{i}.txt")));
+                NormalizedToolCallItem {
+                    id: format!("r{i}"),
+                    call_type: "function".to_string(),
+                    name: "view_file".to_string(),
+                    arguments: args,
+                    thought_signature: None,
+                    thought_signature_snake: None,
+                }
+            })
+            .collect();
+        let mut progress = TurnBatchProgressTracker::default();
+        let out_parallel = exec
+            .execute_turn_batch(
+                &missing_calls,
+                &ctx,
+                &mut TurnBatchExecutionOptions {
+                    profile: None,
+                    progress: Some(&mut progress),
+                    step_count: 1,
+                    user_input: "read files",
+                    has_modified_code: false,
+                    read_step_count: 0,
+                    safety_ceiling: 30,
+                    cancel: None,
+                    usage: None,
+                    stop_reason: None,
+                    allow_parallel_tools: Some(true),
+                    auto_approve: Some(true),
+                    allow_network: None,
+                    checkpoint_manager: None,
+                    stagnation_detector: None,
+                    recovery_controller: None,
+                    context_engine: None,
+                    hooks: None,
+                },
+            )
+            .await;
+        assert!(out_parallel.executed_in_parallel);
+        assert!(
+            out_parallel.should_terminate_turn,
+            "parallel read failures must trip breaker"
+        );
+        assert!(progress.consecutive_tool_failures >= 5);
+
+        // 2. ValidationFailed trips breaker and cancels remaining calls
+        let invalid_calls: Vec<NormalizedToolCallItem> = (0..6)
+            .map(|i| NormalizedToolCallItem {
+                id: format!("v{i}"),
+                call_type: "function".to_string(),
+                name: "view_file".to_string(),
+                arguments: Map::new(), // missing required `path`
+                thought_signature: None,
+                thought_signature_snake: None,
+            })
+            .collect();
+        let mut progress2 = TurnBatchProgressTracker::default();
+        let out_val = exec
+            .execute_turn_batch(
+                &invalid_calls,
+                &ctx,
+                &mut TurnBatchExecutionOptions {
+                    profile: None,
+                    progress: Some(&mut progress2),
+                    step_count: 1,
+                    user_input: "read files",
+                    has_modified_code: false,
+                    read_step_count: 0,
+                    safety_ceiling: 30,
+                    cancel: None,
+                    usage: None,
+                    stop_reason: None,
+                    allow_parallel_tools: Some(false),
+                    auto_approve: Some(true),
+                    allow_network: None,
+                    checkpoint_manager: None,
+                    stagnation_detector: None,
+                    recovery_controller: None,
+                    context_engine: None,
+                    hooks: None,
+                },
+            )
+            .await;
+        assert!(
+            out_val.should_terminate_turn,
+            "ValidationFailed must trip breaker"
+        );
+        assert_eq!(out_val.results.len(), 6);
+        assert!(out_val.results[5].output.contains("[CANCELLED]"));
+
+        // 3. Non-verification command (ls/echo) does not record verification outcome or test_outcome
+        let mut rc = RecoveryController::new(Default::default(), 5);
+        let mut sd = StagnationDetector::new(Default::default());
+        let mut cmd_args = Map::new();
+        cmd_args.insert(
+            "command".to_string(),
+            json!(if cfg!(windows) { "echo hi" } else { "ls" }),
+        );
+        let cmd_call = vec![NormalizedToolCallItem {
+            id: "c_ls".to_string(),
+            call_type: "function".to_string(),
+            name: "run_command".to_string(),
+            arguments: cmd_args,
+            thought_signature: None,
+            thought_signature_snake: None,
+        }];
+        let _ = exec
+            .execute_turn_batch(
+                &cmd_call,
+                &ctx,
+                &mut TurnBatchExecutionOptions {
+                    profile: None,
+                    progress: None,
+                    step_count: 1,
+                    user_input: "list files",
+                    has_modified_code: false,
+                    read_step_count: 0,
+                    safety_ceiling: 30,
+                    cancel: None,
+                    usage: None,
+                    stop_reason: None,
+                    allow_parallel_tools: Some(false),
+                    auto_approve: Some(true),
+                    allow_network: None,
+                    checkpoint_manager: None,
+                    stagnation_detector: Some(&mut sd),
+                    recovery_controller: Some(&mut rc),
+                    context_engine: None,
+                    hooks: None,
+                },
+            )
+            .await;
+        assert!(
+            sd.history().iter().all(|rec| rec.test_outcome.is_none()),
+            "non-verification command must not populate test_outcome"
+        );
+
+        // 4. safety_ceiling never shrinks on edit
+        let mut edit_args = Map::new();
+        edit_args.insert("path".to_string(), json!("a.txt"));
+        edit_args.insert("target_content".to_string(), json!("hello"));
+        edit_args.insert("replacement_content".to_string(), json!("world"));
+        let edit_call = vec![NormalizedToolCallItem {
+            id: "e1".to_string(),
+            call_type: "function".to_string(),
+            name: "edit_file".to_string(),
+            arguments: edit_args,
+            thought_signature: None,
+            thought_signature_snake: None,
+        }];
+        let out_edit = exec
+            .execute_turn_batch(
+                &edit_call,
+                &ctx,
+                &mut TurnBatchExecutionOptions {
+                    profile: None,
+                    progress: None,
+                    step_count: 1,
+                    user_input: "update a.txt",
+                    has_modified_code: false,
+                    read_step_count: 0,
+                    safety_ceiling: 30,
+                    cancel: None,
+                    usage: None,
+                    stop_reason: None,
+                    allow_parallel_tools: Some(false),
+                    auto_approve: Some(true),
+                    allow_network: None,
+                    checkpoint_manager: None,
+                    stagnation_detector: None,
+                    recovery_controller: None,
+                    context_engine: None,
+                    hooks: None,
+                },
+            )
+            .await;
+        assert!(
+            out_edit.safety_ceiling >= 30,
+            "safety_ceiling must never shrink from 30, got {}",
+            out_edit.safety_ceiling
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

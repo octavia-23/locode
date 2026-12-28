@@ -219,22 +219,24 @@ impl PermissionEngine {
                 let authorized_for_cloud = options
                     .and_then(|o| o.authorized_for_cloud)
                     .unwrap_or(false);
-                if !is_approval_available && !authorized_for_cloud {
+                if !authorized_for_cloud {
+                    if !is_approval_available {
+                        return PermissionEvaluation {
+                            allowed: false,
+                            requires_prompt: Some(false),
+                            reason: Some(format!(
+                                "Permission Denied: File(s) {list} contain unredactable sensitive cryptographic keys/secrets. Transmission to cloud provider is blocked without explicit interactive authorization."
+                            )),
+                        };
+                    }
                     return PermissionEvaluation {
-                        allowed: false,
-                        requires_prompt: Some(false),
+                        allowed: true,
+                        requires_prompt: Some(true),
                         reason: Some(format!(
-                            "Permission Denied: File(s) {list} contain unredactable sensitive cryptographic keys/secrets. Transmission to cloud provider is blocked without explicit interactive authorization."
+                            "File(s) {list} contain sensitive cryptographic credentials that cannot be safely redacted. Explicit authorization is required to transmit content to cloud provider."
                         )),
                     };
                 }
-                return PermissionEvaluation {
-                    allowed: true,
-                    requires_prompt: Some(true),
-                    reason: Some(format!(
-                        "File(s) {list} contain sensitive cryptographic credentials that cannot be safely redacted. Explicit authorization is required to transmit content to cloud provider."
-                    )),
-                };
             }
         }
 
@@ -251,6 +253,37 @@ impl PermissionEngine {
                     reason: Some(format!(
                         "Execution Prohibited: Command is unconditionally denied by security policy: {}",
                         check.reason.as_deref().unwrap_or("prohibited command")
+                    )),
+                };
+            }
+
+            // Policy blocked_commands / allowed_commands enforcement
+            if self
+                .policy
+                .blocked_commands
+                .iter()
+                .any(|re| re.is_match(&cmd))
+            {
+                return PermissionEvaluation {
+                    allowed: false,
+                    requires_prompt: Some(false),
+                    reason: Some(format!(
+                        "Permission Denied: Command \"{cmd}\" matches policy blocked_commands."
+                    )),
+                };
+            }
+            if !self.policy.allowed_commands.is_empty()
+                && !self
+                    .policy
+                    .allowed_commands
+                    .iter()
+                    .any(|re| re.is_match(&cmd))
+            {
+                return PermissionEvaluation {
+                    allowed: false,
+                    requires_prompt: Some(false),
+                    reason: Some(format!(
+                        "Permission Denied: Command \"{cmd}\" is not permitted by policy allowed_commands."
                     )),
                 };
             }
@@ -707,7 +740,7 @@ mod tests {
             Some(&opts),
         );
         assert!(auth.allowed);
-        assert_eq!(auth.requires_prompt, Some(true));
+        assert_eq!(auth.requires_prompt, Some(false));
     }
 
     #[test]
@@ -750,5 +783,77 @@ mod tests {
                 )
                 .allowed
         );
+    }
+
+    #[test]
+    fn enforces_blocked_and_allowed_command_policies() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let ctx = test_ctx(&cwd);
+        let engine = PermissionEngine::new(PermissionPolicy {
+            allowed_commands: vec![Regex::new(r"^cargo\s+test").expect("re")],
+            blocked_commands: vec![Regex::new(r"--ignored").expect("re")],
+            auto_approve: Some(true),
+            ..Default::default()
+        });
+
+        assert!(
+            engine
+                .evaluate(
+                    "run_command",
+                    true,
+                    &obj(json!({ "command": "cargo test --lib" })),
+                    &ctx,
+                    None
+                )
+                .allowed
+        );
+        assert!(
+            !engine
+                .evaluate(
+                    "run_command",
+                    true,
+                    &obj(json!({ "command": "cargo test --ignored" })),
+                    &ctx,
+                    None
+                )
+                .allowed
+        );
+        assert!(
+            !engine
+                .evaluate(
+                    "run_command",
+                    true,
+                    &obj(json!({ "command": "echo hi" })),
+                    &ctx,
+                    None
+                )
+                .allowed
+        );
+    }
+
+    #[test]
+    fn authorized_for_cloud_skips_prompt_and_allows_non_interactive() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let mut ctx = test_ctx(&cwd);
+        ctx.provider = Some(ProviderType::Openai);
+        ctx.interactive = Some(false);
+        let engine = PermissionEngine::default();
+        let args = obj(json!({ "path": "id_rsa" }));
+
+        let denied = engine.evaluate("view_file", false, &args, &ctx, None);
+        assert!(!denied.allowed);
+
+        let allowed = engine.evaluate(
+            "view_file",
+            false,
+            &args,
+            &ctx,
+            Some(&ToolDispatchOptions {
+                authorized_for_cloud: Some(true),
+                ..Default::default()
+            }),
+        );
+        assert!(allowed.allowed);
+        assert_eq!(allowed.requires_prompt, Some(false));
     }
 }

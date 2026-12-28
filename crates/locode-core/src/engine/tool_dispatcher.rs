@@ -120,7 +120,10 @@ pub fn is_read_only_tool_name(tool_name: &str) -> bool {
 }
 
 fn is_file_mutation_tool(tool_name: &str) -> bool {
-    matches!(tool_name, "edit_file" | "write_file" | "multi_edit_file")
+    matches!(
+        tool_name,
+        "edit_file" | "write_file" | "multi_edit_file" | "delete_file"
+    )
 }
 
 /// Extracts all unique target file paths referenced by a mutating tool call.
@@ -154,7 +157,7 @@ pub fn extract_mutation_paths(tool_name: &str, args: &Map<String, Value>) -> Vec
                 }
             }
         }
-        "edit_file" | "write_file" => {
+        "edit_file" | "write_file" | "delete_file" => {
             if let Some(p) = args.get("path").and_then(Value::as_str) {
                 push_unique(p);
             }
@@ -225,6 +228,12 @@ fn check_test_assertion_guard(
             let mut per_file: HashMap<String, Vec<(String, String)>> = HashMap::new();
             if let Some(files) = parsed.files {
                 for f in files {
+                    if f.path.trim().is_empty() {
+                        return Some(
+                            "Invalid multi_edit_file arguments: file entry is missing a non-empty \"path\"."
+                                .to_string(),
+                        );
+                    }
                     let entry = per_file.entry(f.path).or_default();
                     for h in f.edits {
                         entry.push((h.target_content, h.replacement_content));
@@ -233,7 +242,18 @@ fn check_test_assertion_guard(
             }
             if let Some(edits) = parsed.edits {
                 for h in edits {
-                    let p = h.path.or_else(|| parsed.path.clone())?;
+                    let Some(p) = h.path.or_else(|| parsed.path.clone()) else {
+                        return Some(
+                            "Invalid multi_edit_file arguments: edit hunk is missing a target \"path\"."
+                                .to_string(),
+                        );
+                    };
+                    if p.trim().is_empty() {
+                        return Some(
+                            "Invalid multi_edit_file arguments: edit hunk has an empty target \"path\"."
+                                .to_string(),
+                        );
+                    }
                     per_file
                         .entry(p)
                         .or_default()
@@ -988,15 +1008,26 @@ impl ToolDispatcher {
             if changed {
                 recorded_changes.push((p.clone(), before_hash.clone(), after_hash.clone()));
             }
-            if primary_change.is_none() && (tool_name == "edit_file" || tool_name == "write_file") {
-                primary_change = Some(FileChangeRecord {
+            let should_record_primary = matches!(
+                tool_name,
+                "edit_file" | "write_file" | "multi_edit_file" | "delete_file"
+            );
+            if should_record_primary {
+                let candidate = FileChangeRecord {
                     path: p.clone(),
                     changed,
                     content_before: before_content,
                     content_after: after_content,
                     hash_before: before_hash,
                     hash_after: after_hash,
-                });
+                };
+                match &primary_change {
+                    None => primary_change = Some(candidate),
+                    Some(existing) if !existing.changed && changed => {
+                        primary_change = Some(candidate);
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -1439,5 +1470,58 @@ mod tests {
             .await;
         assert_eq!(res.status, DurableToolStatus::Success);
         assert!(!res.output.contains(&secret));
+    }
+
+    #[tokio::test]
+    async fn multi_edit_file_populates_file_changes_and_rejects_pathless_assertion_bypass() {
+        let tmp = TempDir::new("multi-edit-fc");
+        let a = tmp.0.join("a.txt");
+        let b = tmp.0.join("b.txt");
+        fs::write(&a, "hello a\n").expect("write a");
+        fs::write(&b, "hello b\n").expect("write b");
+
+        let dispatcher = ToolDispatcher::new(&tmp.0, None, None, None);
+        let ctx = make_ctx(&tmp.0, true, Some(false));
+        let schema = crate::tools::index::ToolRegistry::new()
+            .get("multi_edit_file")
+            .expect("multi_edit_file schema")
+            .clone();
+
+        let ok = dispatcher
+            .dispatch(
+                &schema,
+                &json!({
+                    "files": [
+                        { "path": "a.txt", "edits": [{ "target_content": "hello a", "replacement_content": "hello a" }] },
+                        { "path": "b.txt", "edits": [{ "target_content": "hello b", "replacement_content": "updated b" }] }
+                    ]
+                }),
+                &ctx,
+                "mc1",
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(ok.status, DurableToolStatus::Success, "{}", ok.output);
+        let fc = ok
+            .file_changes
+            .expect("expected file_changes for multi_edit_file");
+        assert!(fc.changed);
+        assert_eq!(fc.path, "b.txt");
+
+        // Pathless hunk must not silently bypass TestAssertionGuard for test files in the same batch.
+        let blocked = check_test_assertion_guard(
+            "multi_edit_file",
+            json!({
+                "edits": [
+                    { "target_content": "a", "replacement_content": "b" }
+                ]
+            })
+            .as_object()
+            .expect("obj"),
+            &tmp.0,
+            false,
+        );
+        assert!(blocked.is_some());
     }
 }

@@ -740,7 +740,10 @@ pub fn guard_native_tool_calls_finish_reason(
     stop_reason: Option<&str>,
     has_native_tool_calls: bool,
 ) -> Result<(), InvalidToolArguments> {
-    if stop_reason == Some("length") && has_native_tool_calls {
+    if has_native_tool_calls
+        && stop_reason
+            .is_some_and(|r| matches!(r.to_ascii_lowercase().as_str(), "length" | "max_tokens"))
+    {
         return Err(InvalidToolArguments::new(
             TRUNCATED_TOOL_CALL_MESSAGE,
             "truncated_length",
@@ -1168,5 +1171,19 @@ mod tests {
         // Truncated second object rejects entire batch
         let truncated_second = r#"{"name":"view_file","arguments":{"path":"a.ts"}}{"name":"edit_file","arguments":{"path":"b.ts","target_content":"old","replacement_content":"new"#;
         assert!(resolve_fallback_tool_calls(truncated_second, &tools, Some("stop")).is_err());
+    }
+
+    #[test]
+    fn guard_native_tool_calls_finish_reason_rejects_length_and_max_tokens() {
+        for reason in ["length", "max_tokens", "MAX_TOKENS"] {
+            assert!(
+                guard_native_tool_calls_finish_reason(Some(reason), true).is_err(),
+                "must reject truncated native tool call for finish reason {reason}"
+            );
+            assert!(guard_native_tool_calls_finish_reason(Some(reason), false).is_ok());
+        }
+        assert!(guard_native_tool_calls_finish_reason(Some("stop"), true).is_ok());
+        assert!(guard_native_tool_calls_finish_reason(Some("end_turn"), true).is_ok());
+        assert!(guard_native_tool_calls_finish_reason(None, true).is_ok());
     }
 }

@@ -661,23 +661,35 @@ impl LlmProvider for LlamaCppTurboQuantProvider {
                 let mut first_token_at: Option<Instant> = None;
                 let mut server_timings: Option<LlamaTimings> = None;
                 let mut emitted_any_token = false;
+                let mut last_tool_idx: Option<usize> = None;
+                let mut next_auto_idx: usize = 0;
                 let on_reasoning = options.and_then(|o| o.on_reasoning.as_ref());
 
-                let mut handle_line = |line: &str| {
+                let mut handle_line = |line: &str| -> Result<(), ProviderError> {
                     let trimmed = line.trim();
                     if trimmed.is_empty() || !trimmed.starts_with("data:") {
-                        return;
+                        return Ok(());
                     }
                     if trimmed == "data: [DONE]" {
-                        return;
+                        return Ok(());
                     }
                     let json_str = trimmed[5..].trim();
                     if json_str.is_empty() {
-                        return;
+                        return Ok(());
                     }
                     let Ok(chunk) = serde_json::from_str::<Value>(json_str) else {
-                        return;
+                        return Ok(());
                     };
+                    if let Some(err_val) = chunk.get("error") {
+                        let msg = err_val
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .or_else(|| err_val.as_str())
+                            .unwrap_or("Unknown llama-server stream error");
+                        return Err(ProviderError::Request(format!(
+                            "llama-server stream error: {msg}"
+                        )));
+                    }
                     if let Some(t) = chunk.get("timings") {
                         server_timings = Some(LlamaTimings::from_value(t));
                     }
@@ -700,13 +712,13 @@ impl LlmProvider for LlamaCppTurboQuantProvider {
                         .and_then(Value::as_array)
                         .and_then(|c| c.first())
                     else {
-                        return;
+                        return Ok(());
                     };
                     if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
                         stop_reason = Some(reason.to_string());
                     }
                     let Some(delta) = choice.get("delta") else {
-                        return;
+                        return Ok(());
                     };
                     if let Some(r) = delta.get("reasoning_content").and_then(Value::as_str) {
                         if !r.is_empty() {
@@ -730,9 +742,44 @@ impl LlmProvider for LlamaCppTurboQuantProvider {
                         first_token_at.get_or_insert_with(Instant::now);
                         emitted_any_token = true;
                         for tc in tcs {
-                            let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            let idx = match tc.get("index").and_then(Value::as_u64) {
+                                Some(explicit) => {
+                                    let idx = explicit as usize;
+                                    next_auto_idx = next_auto_idx.max(idx + 1);
+                                    idx
+                                }
+                                None => {
+                                    let tc_id = tc
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty());
+                                    if let Some(id) = tc_id {
+                                        if let Some((&existing_idx, _)) = tool_acc
+                                            .iter()
+                                            .find(|(_, e)| e.id.as_deref() == Some(id))
+                                        {
+                                            existing_idx
+                                        } else {
+                                            let idx = next_auto_idx;
+                                            next_auto_idx += 1;
+                                            idx
+                                        }
+                                    } else if let Some(prev) = last_tool_idx {
+                                        prev
+                                    } else {
+                                        let idx = next_auto_idx;
+                                        next_auto_idx += 1;
+                                        idx
+                                    }
+                                }
+                            };
+                            last_tool_idx = Some(idx);
                             let entry = tool_acc.entry(idx).or_default();
-                            if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                            if let Some(id) = tc
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
                                 entry.id = Some(id.to_string());
                             }
                             if let Some(func) = tc.get("function") {
@@ -745,6 +792,7 @@ impl LlmProvider for LlamaCppTurboQuantProvider {
                             }
                         }
                     }
+                    Ok(())
                 };
 
                 while let Some(chunk_res) = stream.next().await {
@@ -774,11 +822,11 @@ impl LlmProvider for LlamaCppTurboQuantProvider {
                         }
                     };
                     for line in decoder.push(&bytes) {
-                        handle_line(&line);
+                        handle_line(&line)?;
                     }
                 }
                 if let Some(tail) = decoder.finish() {
-                    handle_line(&tail);
+                    handle_line(&tail)?;
                 }
 
                 let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -1388,6 +1436,93 @@ mod tests {
                 { "type": "text", "text": "Describe this" },
                 { "type": "image_url", "image_url": { "url": img_url } }
             ])
+        );
+    }
+
+    #[tokio::test]
+    async fn llama_stream_inline_error_aborts_and_omitted_index_preserves_calls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let hits = Arc::new(Mutex::new(0usize));
+        let hits_clone = Arc::clone(&hits);
+
+        let server = tokio::spawn(async move {
+            // 1. Inline SSE error must NOT trigger non-streaming fallback hit.
+            let (mut sock, _) = listener.accept().await.expect("accept 1");
+            let _ = read_request(&mut sock).await;
+            *hits_clone.lock().expect("lock") += 1;
+            let body1 = "data: {\"error\":{\"message\":\"kv cache full\"}}\n\n";
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body1}",
+                body1.len()
+            );
+            sock.write_all(resp1.as_bytes()).await.expect("write 1");
+
+            // 2. Omitted index with repeated id + second distinct id.
+            let (mut sock, _) = listener.accept().await.expect("accept 2");
+            let _ = read_request(&mut sock).await;
+            *hits_clone.lock().expect("lock") += 1;
+            let chunks = [
+                json!({ "choices": [{ "delta": { "tool_calls": [{ "id": "lc_1", "function": { "name": "view_file", "arguments": "{\"path\":" } }] } }] }),
+                json!({ "choices": [{ "delta": { "tool_calls": [{ "id": "lc_1", "function": { "arguments": "\"one.rs\"}" } }] } }] }),
+                json!({ "choices": [{ "delta": { "tool_calls": [{ "id": "lc_2", "function": { "name": "view_file", "arguments": "{\"path\":\"two.rs\"}" } }] }, "finish_reason": "tool_calls" }] }),
+            ];
+            let mut body2 = String::new();
+            for c in chunks {
+                body2.push_str(&format!("data: {c}\n\n"));
+            }
+            body2.push_str("data: [DONE]\n\n");
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body2}",
+                body2.len()
+            );
+            sock.write_all(resp2.as_bytes()).await.expect("write 2");
+        });
+
+        let runtime = Arc::new(LlamaCppRuntime::new(Some(LlamaRuntimeOverrides {
+            port: Some(port),
+            auto_start: Some(false),
+            ..Default::default()
+        })));
+        let provider = LlamaCppTurboQuantProvider::new(runtime, "local-model", 16_384);
+        let msgs = vec![ChatMessage {
+            role: MessageRole::User,
+            content: "go".to_string(),
+            images: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }];
+        let tool = view_file_tool();
+        let cb: TokenCallback = Arc::new(|_| {});
+
+        let err1 = provider
+            .chat(
+                &msgs,
+                std::slice::from_ref(&tool),
+                Some(Arc::clone(&cb)),
+                None,
+            )
+            .await
+            .expect_err("inline stream error must fail");
+        assert!(err1.to_string().contains("kv cache full"), "got: {err1}");
+
+        let ok2 = provider
+            .chat(&msgs, &[tool], Some(cb), None)
+            .await
+            .expect("omitted index stream ok");
+        let tcs = ok2.tool_calls.expect("two tool calls");
+        assert_eq!(tcs.len(), 2, "got: {tcs:?}");
+        assert_eq!(tcs[0].id.as_deref(), Some("lc_1"));
+        assert_eq!(tcs[0].function.arguments["path"], "one.rs");
+        assert_eq!(tcs[1].id.as_deref(), Some("lc_2"));
+        assert_eq!(tcs[1].function.arguments["path"], "two.rs");
+
+        server.await.expect("server");
+        assert_eq!(
+            *hits.lock().expect("lock"),
+            2,
+            "must not fall back to non-streaming"
         );
     }
 }

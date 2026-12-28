@@ -124,6 +124,8 @@ impl CancellationToken {
             return;
         }
         let notified = self.inner.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.is_cancelled() {
             return;
         }
@@ -648,7 +650,7 @@ pub async fn run_command(
                 match resolve_safe_path(target_rel, &working_dir, false) {
                     Ok(full) => match tokio::fs::read_to_string(&full).await {
                         Ok(content) => {
-                            let line_count = content.split('\n').count();
+                            let line_count = content.bytes().filter(|&b| b == b'\n').count();
                             return ToolResult {
                                 result: format!("{line_count} {target_rel}"),
                                 is_error: None,
@@ -734,7 +736,7 @@ pub async fn run_command(
         }
     };
 
-    let exit_code = exit_code_opt.unwrap_or(if timed_out || cancelled { 1 } else { 0 });
+    let exit_code = exit_code_opt.unwrap_or(1);
     let is_cloud = context.provider.is_some_and(|p| p.is_cloud());
     let max_chars = if is_cloud || context.num_ctx.is_some_and(|n| n >= 65_536) {
         CLOUD_MAX_CMD_CHARS
@@ -1148,5 +1150,59 @@ mod tests {
         assert!(schema.parameters.properties.contains_key("cwd"));
         assert!(schema.parameters.properties.contains_key("shell"));
         assert!(schema.parameters.properties.contains_key("timeout"));
+    }
+
+    #[tokio::test]
+    async fn cancellation_token_wakes_without_toctou_race() {
+        let token = CancellationToken::new();
+        let token_clone = token.clone();
+        let waiter = tokio::spawn(async move {
+            token_clone.cancelled().await;
+        });
+        tokio::task::yield_now().await;
+        token.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter must wake")
+            .expect("join ok");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_wc_l_matches_posix_newline_count() {
+        let tmp = std::env::temp_dir().join(format!("locode-wcl-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let f = tmp.join("sample.txt");
+        std::fs::write(&f, "a\nb\nc\n").expect("write");
+        let ctx = test_ctx(&tmp);
+        let res = run_command(
+            &RunCommandArgs {
+                command: "wc -l sample.txt".to_string(),
+                cwd: None,
+                shell: None,
+                timeout: None,
+            },
+            &ctx,
+            &RunCommandRuntime::default(),
+        )
+        .await;
+        assert_eq!(res.is_error, None);
+        assert_eq!(res.result, "3 sample.txt");
+
+        std::fs::write(&f, "").expect("write empty");
+        let empty = run_command(
+            &RunCommandArgs {
+                command: "wc -l sample.txt".to_string(),
+                cwd: None,
+                shell: None,
+                timeout: None,
+            },
+            &ctx,
+            &RunCommandRuntime::default(),
+        )
+        .await;
+        assert_eq!(empty.is_error, None);
+        assert_eq!(empty.result, "0 sample.txt");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

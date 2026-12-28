@@ -328,6 +328,25 @@ fn validate_branch_name(name: &str) -> Result<String, GitError> {
     Ok(trimmed.to_string())
 }
 
+fn validate_revspec(name: &str) -> Result<String, GitError> {
+    let trimmed = name.trim();
+    let bad_char = trimmed.chars().any(|c| {
+        let code = c as u32;
+        code <= 0x20 || code == 0x7f || matches!(c, ':' | '?' | '*' | '[' | '\\')
+    });
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.contains("..")
+        || trimmed.contains("@{")
+        || bad_char
+    {
+        return Err(GitError::InvalidInput(format!(
+            "Invalid git revision: \"{name}\""
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 fn validate_stash_ref(stash_ref: &str) -> Result<String, GitError> {
     let trimmed = stash_ref.trim();
     if !STASH_REF_RE.is_match(trimmed) {
@@ -890,7 +909,7 @@ pub fn checkout(
     };
     if create {
         if let Some(sp) = start_point {
-            args.push(validate_branch_name(sp)?);
+            args.push(validate_revspec(sp)?);
         }
     }
     run_git_raw(&repo_root, &args, None, None, false)?;
@@ -1029,7 +1048,7 @@ pub fn log(root: &Path, options: &LogOptions) -> Result<Vec<GitCommit>, GitError
         "--format=%H%x00%h%x00%an%x00%ae%x00%aI%x00%s%x00%P%x1e".to_string(),
     ];
     if let Some(ref r) = options.git_ref {
-        args.push(validate_branch_name(r)?);
+        args.push(validate_revspec(r)?);
     }
     if let Some(ref p) = options.path {
         args.push("--".to_string());

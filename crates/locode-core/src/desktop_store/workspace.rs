@@ -1435,6 +1435,11 @@ pub fn create_file(
                         "Cannot overwrite a symbolic link.".into(),
                     ));
                 }
+                if is_hard_linked(&existing) {
+                    return Err(WorkspaceError::InvalidInput(
+                        "Refusing to overwrite a hard-linked file.".into(),
+                    ));
+                }
                 created = false;
                 write_atomic_with_mode(&target.full, buf, file_mode(&existing))?;
             }
@@ -2071,22 +2076,33 @@ pub fn replace_in_workspace(
     }
 
     if options.apply {
-        for item in &staged {
-            let _guard = LockGuard::acquire(
+        let mut lock_keys: Vec<String> = staged.iter().map(|s| lock_key(&s.full)).collect();
+        lock_keys.sort();
+        lock_keys.dedup();
+        let mut guards = Vec::with_capacity(lock_keys.len());
+        for key in lock_keys {
+            guards.push(LockGuard::acquire(
                 &FILE_LOCKS,
-                lock_key(&item.full),
+                key,
                 "Another file operation is in progress.",
-            )?;
+            )?);
+        }
+        // Validate every file before writing so concurrent changes never leave partial edits.
+        for item in &staged {
             let current_bytes = fs::read(&item.full)?;
             if hash_bytes(&current_bytes) != item.before_hash {
                 conflicts.push(ReplaceConflict {
                     path: item.rel.clone(),
                     reason: "File changed during replace.".into(),
                 });
-                continue;
             }
-            write_atomic_with_mode(&item.full, &item.after_buf, item.mode)?;
         }
+        if conflicts.is_empty() {
+            for item in &staged {
+                write_atomic_with_mode(&item.full, &item.after_buf, item.mode)?;
+            }
+        }
+        drop(guards);
     }
 
     Ok(ReplaceResult {
@@ -2103,6 +2119,8 @@ pub fn replace_in_workspace(
 // ============================================================================
 
 type PinsStore = BTreeMap<String, Vec<String>>;
+
+static PINS_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 fn pins_store_path(data_dir: &Path) -> PathBuf {
     data_dir.join("workspace-pins.json")
@@ -2137,6 +2155,7 @@ fn write_pins_store(data_dir: &Path, store: &PinsStore) -> Result<(), WorkspaceE
 
 /// Lists pinned file paths for a project workspace.
 pub fn list_pinned_files(data_dir: &Path, root: &Path) -> Vec<String> {
+    let _guard = PINS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let store = read_pins_store(data_dir);
     store
         .get(&project_key(root))
@@ -2147,6 +2166,7 @@ pub fn list_pinned_files(data_dir: &Path, root: &Path) -> Vec<String> {
 /// Pins a workspace-relative file path for a project.
 pub fn pin_file(data_dir: &Path, root: &Path, path: &str) -> Result<Vec<String>, WorkspaceError> {
     let target = resolve_safe_target(root, path, false, true, false)?;
+    let _guard = PINS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = read_pins_store(data_dir);
     let key = project_key(root);
     let entry = store.entry(key).or_default();
@@ -2162,6 +2182,7 @@ pub fn pin_file(data_dir: &Path, root: &Path, path: &str) -> Result<Vec<String>,
 /// Removes a file path from the project's pinned list.
 pub fn unpin_file(data_dir: &Path, root: &Path, path: &str) -> Result<Vec<String>, WorkspaceError> {
     let rel = validate_relative_segments(path, false)?;
+    let _guard = PINS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = read_pins_store(data_dir);
     let key = project_key(root);
     let updated: Vec<String> = store
@@ -2190,6 +2211,7 @@ pub fn set_pinned_files(
             cleaned.push(target.rel);
         }
     }
+    let _guard = PINS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = read_pins_store(data_dir);
     store.insert(project_key(root), cleaned.clone());
     write_pins_store(data_dir, &store)?;

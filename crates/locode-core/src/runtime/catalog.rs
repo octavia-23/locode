@@ -928,21 +928,36 @@ pub fn parse_extra_args(raw: Option<&str>) -> Vec<String> {
     let Some(s) = raw else {
         return Vec::new();
     };
-    if s.trim().is_empty() {
-        return Vec::new();
-    }
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r#""([^"]*)"|'([^']*)'|(\S+)"#).expect("valid extra-args regex")
-    });
     let mut args = Vec::new();
-    for caps in re.captures_iter(s) {
-        if let Some(m) = caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3)) {
-            let tok = m.as_str();
-            if !tok.is_empty() {
-                args.push(tok.to_string());
+    let mut cur = String::new();
+    let mut in_quote: Option<char> = None;
+    let mut has_token = false;
+    for ch in s.chars() {
+        match in_quote {
+            Some(q) if ch == q => {
+                in_quote = None;
+            }
+            Some(_) => {
+                cur.push(ch);
+            }
+            None if ch == '"' || ch == '\'' => {
+                in_quote = Some(ch);
+                has_token = true;
+            }
+            None if ch.is_whitespace() => {
+                if has_token {
+                    args.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            None => {
+                cur.push(ch);
+                has_token = true;
             }
         }
+    }
+    if has_token {
+        args.push(cur);
     }
     args
 }
@@ -1459,7 +1474,30 @@ pub fn find_mmproj_for_model(model_path: &Path) -> Option<PathBuf> {
         return None;
     }
     if candidates.len() == 1 {
-        return candidates.into_iter().next();
+        let candidate = candidates.into_iter().next()?;
+        let target = model_tokens(model_path.file_name()?.to_str()?);
+        let cand_tokens = model_tokens(candidate.file_name()?.to_str()?);
+        let shares_token = cand_tokens.iter().any(|t| target.contains(t));
+        if shares_token {
+            return Some(candidate);
+        }
+        // Only auto-attach an untagged lone mmproj when this model is the sole model GGUF in the directory.
+        let other_models = fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .filter(|entry| {
+                let p = entry.path();
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                    && !is_mmproj_file(&p)
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| !n.eq_ignore_ascii_case(&self_name))
+            })
+            .count();
+        return (other_models == 0).then_some(candidate);
     }
     let target = model_tokens(model_path.file_name()?.to_str()?);
     let mut best: Option<(PathBuf, usize)> = None;
@@ -2100,6 +2138,34 @@ mod tests {
         fs::write(&bad_model, gguf).expect("write bad model");
         fs::write(bad_dir.path().join("mmproj-broken.gguf"), b"not gguf").expect("write broken");
         assert!(find_mmproj_for_model(&bad_model).is_none());
+
+        // A lone mmproj must not attach to an unrelated model when another model exists in the folder.
+        let shared_dir = TempDir::new("locode-mmproj-shared");
+        let vl_model = shared_dir.path().join("LFM3-VL-2B-Q4_K_M.gguf");
+        let vl_proj = shared_dir.path().join("mmproj-LFM3-VL-2B-BF16.gguf");
+        let text_model = shared_dir.path().join("Spark-4B-Q4_K_M.gguf");
+        fs::write(&vl_model, gguf).expect("write vl model");
+        fs::write(&vl_proj, gguf).expect("write vl proj");
+        fs::write(&text_model, gguf).expect("write text model");
+        assert_eq!(find_mmproj_for_model(&vl_model), Some(vl_proj));
+        assert!(find_mmproj_for_model(&text_model).is_none());
+    }
+
+    #[test]
+    fn parse_extra_args_preserves_quoted_spaces() {
+        let args = parse_extra_args(Some(
+            r#"--override-tensor "blk.0.ffn=CPU" --alias="my model" -t 4"#,
+        ));
+        assert_eq!(
+            args,
+            vec![
+                "--override-tensor",
+                "blk.0.ffn=CPU",
+                "--alias=my model",
+                "-t",
+                "4",
+            ]
+        );
     }
 
     #[test]

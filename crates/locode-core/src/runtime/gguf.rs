@@ -586,7 +586,7 @@ fn extract_architecture(
     let is_mmproj =
         architecture.as_deref() == Some("clip") || has_clip_keys || is_mmproj_file(file_path);
     let expert_count = get_num("expert_count");
-    let is_moe = expert_count.is_some_and(|c| c > 1);
+    let is_moe = expert_count.map(|c| c > 1);
 
     GgufArchitectureInfo {
         architecture: architecture.clone(),
@@ -596,7 +596,7 @@ fn extract_architecture(
             .map(str::to_string),
         file_type: metadata
             .get("general.file_type")
-            .and_then(GgufMetadataValue::as_positive_u64),
+            .and_then(GgufMetadataValue::as_non_negative_u64),
         block_count: get_num("block_count"),
         context_length: get_num("context_length"),
         embedding_length: get_num("embedding_length"),
@@ -626,7 +626,7 @@ fn extract_architecture(
         leading_dense_block_count: get_num("leading_dense_block_count"),
         layout: None,
         eager_table: None,
-        is_moe: Some(is_moe),
+        is_moe,
         is_mmproj,
     }
 }
@@ -936,7 +936,9 @@ pub fn inspect_gguf(file_path: &Path, options: GgufInspectOptions) -> Result<Ggu
                                 check_shards: false,
                                 ..options
                             };
-                            let part = inspect_gguf(&other, shard_opts)?;
+                            let Ok(part) = inspect_gguf(&other, shard_opts) else {
+                                break;
+                            };
                             let Some(part_layout) = part.arch.layout else {
                                 break;
                             };

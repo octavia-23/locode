@@ -587,7 +587,7 @@ pub fn format_diagnostic_markdown(report: &DiagnosticReport) -> String {
             let fmt = |v: Option<f64>| v.map(|n| format!("{n}")).unwrap_or_else(|| "-".to_string());
             lines.push(format!(
                 "| {} | {} | {} | {} | {} |",
-                s.model_name,
+                s.model_name.replace('|', "\\|"),
                 s.runs,
                 fmt(s.gen_tps.map(|x| x.median)),
                 fmt(s.prompt_tps.map(|x| x.median)),

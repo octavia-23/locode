@@ -1248,10 +1248,15 @@ where
             use_tensor_spill: false,
         });
     } else if let Some(explicit_ngl) = engine.n_gpu_layers {
+        let cpu_moe = engine.cpu_moe_layers.unwrap_or(0);
         offload_choices.push(OffloadChoice {
             n_gpu_layers: explicit_ngl,
-            cpu_moe_layers: 0,
-            strategy: base_plan.strategy,
+            cpu_moe_layers: cpu_moe,
+            strategy: if cpu_moe > 0 && base_plan.estimate.is_moe {
+                OffloadStrategy::MoeHybrid
+            } else {
+                base_plan.strategy
+            },
             use_tensor_spill: false,
         });
     } else {
@@ -1654,9 +1659,21 @@ fn attempt_signature(a: &RecoveryAttempt) -> String {
         .as_deref()
         .map(|v| v.join(";"))
         .unwrap_or_default();
+    let lazy_sig = match a.lazy_mode {
+        Some(LazyMode::On) => "lazy1",
+        Some(LazyMode::Off) => "lazy0",
+        None => "lazy-",
+    };
+    let load_sig = match a.load_mode {
+        Some(LoadMode::Mmap) => "mmap",
+        Some(LoadMode::Auto) => "auto",
+        None => "load-",
+    };
+    let spec_sig = a.spec_type.map(|s| format!("{s:?}")).unwrap_or_default();
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         a.backend,
+        a.server_path.as_deref().unwrap_or(""),
         a.n_gpu_layers,
         a.cpu_moe_layers.unwrap_or(0),
         a.context_size,
@@ -1665,6 +1682,14 @@ fn attempt_signature(a: &RecoveryAttempt) -> String {
         a.batch_size,
         a.ubatch_size,
         if a.flash_attn { "fa1" } else { "fa0" },
+        lazy_sig,
+        load_sig,
+        a.no_repack.map_or("-", |v| if v { "nr1" } else { "nr0" }),
+        a.cache_ram.map_or(-1, |v| v as isize),
+        a.fit_off.map_or("-", |v| if v { "fo1" } else { "fo0" }),
+        spec_sig,
+        a.spec_draft_max.unwrap_or(0),
+        a.cache_reuse.unwrap_or(0),
         ot_sig
     )
 }
@@ -1971,14 +1996,14 @@ pub fn build_recovery_ladder(input: &BuildRecoveryLadderInput<'_>) -> Vec<Recove
     for backend in &input.backends {
         let is_cpu = backend == "cpu";
         let selected_dev = input.detected_devices.iter().find(|d| &d.id == backend);
-        let free_dedicated_mb = if is_cpu {
-            0.0
+        let (free_dedicated_mb, total_dedicated_mb) = if is_cpu {
+            (0.0, 0.0)
         } else if Some(backend.as_str()) == input.detected_device.as_deref() {
-            input.detected_free_vram
+            (input.detected_free_vram, input.detected_total_vram)
         } else {
             selected_dev
                 .filter(|d| is_dedicated_name(&d.name))
-                .map_or(0.0, |d| d.free_mb)
+                .map_or((0.0, 0.0), |d| (d.free_mb, d.total_mb))
         };
         let context_size = if input.requested_context.is_none() && is_cpu {
             input.target_context.min(preset.cpu_context_cap)
@@ -2108,7 +2133,12 @@ pub fn build_recovery_ladder(input: &BuildRecoveryLadderInput<'_>) -> Vec<Recove
             let probe_kv_v = if has_explicit_kv {
                 engine.cache_type_v
             } else if preset.prefer_quantized_kv {
-                preset.default_kv.and_then(KvType::parse)
+                let dk = preset.default_kv.and_then(KvType::parse);
+                if strict && dk == Some(KvType::Q4_0) {
+                    Some(KvType::Q8_0)
+                } else {
+                    dk
+                }
             } else {
                 Some(KvType::Q8_0)
             };
@@ -2134,7 +2164,7 @@ pub fn build_recovery_ladder(input: &BuildRecoveryLadderInput<'_>) -> Vec<Recove
                     total_ram_mb: input.total_ram_mb,
                     available_ram_mb: input.available_ram_mb,
                     commit_free_mb: input.commit_free_mb,
-                    total_vram_mb: Some(input.detected_total_vram),
+                    total_vram_mb: Some(total_dedicated_mb),
                     free_vram_mb: Some(free_dedicated_mb),
                     is_unified_memory: Some(input.is_unified_memory),
                 },
@@ -2247,14 +2277,24 @@ pub fn build_recovery_ladder(input: &BuildRecoveryLadderInput<'_>) -> Vec<Recove
             let probe_kv_k = if has_explicit_kv {
                 engine.cache_type_k
             } else if preset.prefer_quantized_kv {
-                preset.default_kv.and_then(KvType::parse)
+                let dk = preset.default_kv.and_then(KvType::parse);
+                if strict && dk == Some(KvType::Q4_0) {
+                    Some(KvType::Q8_0)
+                } else {
+                    dk
+                }
             } else {
                 Some(KvType::Q8_0)
             };
             let probe_kv_v = if has_explicit_kv {
                 engine.cache_type_v
             } else if preset.prefer_quantized_kv {
-                preset.default_kv.and_then(KvType::parse)
+                let dk = preset.default_kv.and_then(KvType::parse);
+                if strict && dk == Some(KvType::Q4_0) {
+                    Some(KvType::Q8_0)
+                } else {
+                    dk
+                }
             } else {
                 Some(KvType::Q8_0)
             };
@@ -2280,7 +2320,7 @@ pub fn build_recovery_ladder(input: &BuildRecoveryLadderInput<'_>) -> Vec<Recove
                     total_ram_mb: input.total_ram_mb,
                     available_ram_mb: input.available_ram_mb,
                     commit_free_mb: input.commit_free_mb,
-                    total_vram_mb: Some(input.detected_total_vram),
+                    total_vram_mb: Some(total_dedicated_mb),
                     free_vram_mb: Some(free_dedicated_mb),
                     is_unified_memory: Some(input.is_unified_memory),
                 },
@@ -2492,15 +2532,16 @@ pub fn build_recovery_ladder(input: &BuildRecoveryLadderInput<'_>) -> Vec<Recove
                 } else {
                     4096
                 };
+                let reduced_kv = if strict { KvType::Q8_0 } else { KvType::Q4_0 };
                 let kv_k = if has_explicit_kv {
                     engine.cache_type_k
                 } else {
-                    Some(KvType::Q4_0)
+                    Some(reduced_kv)
                 };
                 let kv_v = if has_explicit_kv {
                     engine.cache_type_v
                 } else {
-                    Some(KvType::Q4_0)
+                    Some(reduced_kv)
                 };
                 let fa = resolve_flash_attn_compatibility(
                     backend,
@@ -3292,5 +3333,46 @@ mod tests {
         assert!(partial_fallbacks
             .iter()
             .all(|a| a.n_gpu_layers < 36 && a.n_gpu_layers > 0));
+    }
+
+    #[test]
+    fn strict_accuracy_avoids_q4_kv_in_reduced_context_recovery() {
+        let engine = normalize_engine_config(Some(&EngineConfig {
+            optimization_mode: Some(OptimizationMode::LowMemory),
+            strict_accuracy: Some(true),
+            ..Default::default()
+        }));
+        let caps = full_caps();
+        let ladder = build_recovery_ladder(&BuildRecoveryLadderInput {
+            backends: vec!["CUDA0".to_string(), "cpu".to_string()],
+            detected_device: Some("CUDA0".to_string()),
+            detected_devices: vec![HardwareDeviceInfo {
+                id: "CUDA0".to_string(),
+                name: "NVIDIA GeForce RTX 4060".to_string(),
+                total_mb: 8192.0,
+                free_mb: 7200.0,
+                server_path: None,
+            }],
+            detected_free_vram: 7200.0,
+            detected_total_vram: 8192.0,
+            total_ram_mb: 32768.0,
+            available_ram_mb: 24000.0,
+            commit_free_mb: None,
+            is_unified_memory: false,
+            logical_cores: 12,
+            target_context: 32768,
+            requested_context: None,
+            model_size_bytes: 9 * 1024 * 1024 * 1024,
+            mmproj_size_bytes: None,
+            arch: Some(dense_4b_arch()),
+            engine: &engine,
+            last_known_good: None,
+            capabilities: Some(&caps),
+        });
+        let gpu_attempts: Vec<_> = ladder.iter().filter(|a| a.backend == "CUDA0").collect();
+        assert!(!gpu_attempts.is_empty());
+        assert!(gpu_attempts.iter().all(|a| {
+            a.cache_type_k != Some(KvType::Q4_0) && a.cache_type_v != Some(KvType::Q4_0)
+        }));
     }
 }

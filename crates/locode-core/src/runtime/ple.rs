@@ -118,12 +118,7 @@ fn is_same_path(a: &Path, b: &Path) -> bool {
 }
 
 fn strip_verbatim_prefix(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-        PathBuf::from(stripped)
-    } else {
-        path.to_path_buf()
-    }
+    crate::security::strip_verbatim_prefix(path)
 }
 
 fn scan_directory(

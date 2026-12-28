@@ -281,7 +281,7 @@ pub fn discover_strata_runtime_with_env(
         .map(|c| c.join("serve").join("server.py"))
         .filter(|p| is_file(Some(p.as_path())));
 
-    let can_prepare_pack = split_script.is_some() && pack_script.is_some();
+    let can_prepare_pack = split_script.is_some() && pack_script.is_some() && python_path.is_some();
     let can_serve_open_ai = serve_script.is_some() && python_path.is_some();
 
     StrataRuntimeInfo {
@@ -486,9 +486,10 @@ pub fn select_inference_engine(input: &StrataSelectionInput<'_>) -> StrataSelect
     let total_layout_mb = input
         .arch
         .and_then(|a| a.layout.as_ref())
-        .map(|l| l.bytes as f64 / 1_048_576.0)
-        .unwrap_or(0.0);
-    if input.total_vram_mb >= 20480.0 && total_layout_mb < input.free_vram_mb {
+        .map(|l| l.bytes as f64 / 1_048_576.0);
+    if input.total_vram_mb >= 20480.0
+        && total_layout_mb.is_some_and(|mb| mb > 0.0 && mb < input.free_vram_mb)
+    {
         return StrataSelectionResult {
             engine: InferenceEngineId::Llamacpp,
             reason: "Model fits fully in VRAM; llama.cpp gives lowest overhead.".to_string(),

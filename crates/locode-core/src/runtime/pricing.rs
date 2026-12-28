@@ -195,7 +195,10 @@ fn round_6(value: f64) -> f64 {
 
 /// Resolves trustworthy pricing for a model/provider pair without guessing unknown rates.
 pub fn get_model_pricing(model_name: &str, provider_type: Option<&str>) -> Option<ModelPricing> {
-    if matches!(provider_type, Some("ollama") | Some("llama-cpp")) {
+    if matches!(
+        provider_type,
+        Some("ollama") | Some("llamacpp") | Some("llama-cpp")
+    ) {
         return Some(ModelPricing {
             input_per_million: 0.0,
             output_per_million: 0.0,
@@ -291,11 +294,9 @@ pub fn reconcile_usage_cost(
 
     let prompt_tokens_actual = actual_usage
         .and_then(|u| u.prompt_tokens)
-        .filter(|&v| v > 0)
         .unwrap_or(estimated_preflight.estimated_prompt_tokens);
     let completion_tokens_actual = actual_usage
         .and_then(|u| u.completion_tokens)
-        .filter(|&v| v > 0)
         .unwrap_or(estimated_preflight.projected_output_tokens);
 
     CostReconciliation {
@@ -501,5 +502,27 @@ mod tests {
         assert!(rec.is_known);
         assert_eq!(rec.actual_cost, 0.105);
         assert_eq!(rec.reconciled_turn_cost, 0.205);
+    }
+
+    #[test]
+    fn llamacpp_is_free_and_zero_tokens_are_preserved() {
+        let p = get_model_pricing("custom-local", Some("llamacpp")).expect("free pricing");
+        assert_eq!(p.input_per_million, 0.0);
+        assert_eq!(p.output_per_million, 0.0);
+        let pre =
+            estimate_preflight_cost(100, 100, 0.0, "custom-local", Some("llamacpp"), None, None);
+        let rec = reconcile_usage_cost(
+            &pre,
+            Some(&TokenUsage {
+                prompt_tokens: Some(0),
+                completion_tokens: Some(0),
+                total_tokens: Some(0),
+            }),
+            0.0,
+            "custom-local",
+            Some("llamacpp"),
+        );
+        assert!(rec.is_known);
+        assert_eq!(rec.actual_cost, 0.0);
     }
 }

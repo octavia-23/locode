@@ -28,7 +28,7 @@ const DEFAULT_MAX_FILES: usize = 200;
 const DEFAULT_MAX_OLLAMA_HINTS: usize = 50;
 
 static NGRAM_NAME_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)[-_.]ngram[-_.]").expect("static regex"));
+    LazyLock::new(|| Regex::new(r"(?i)[-_.]e?ngram[-_.]").expect("static regex"));
 
 /// Origin directory class for a discovered local model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -787,5 +787,12 @@ mod tests {
             h.finish_hex(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn engram_ple_table_filename_is_skipped() {
+        assert!(NGRAM_NAME_RE.is_match("Qwen4-35B-A3B-engram-Q8_0.gguf"));
+        assert!(NGRAM_NAME_RE.is_match("model-ngram-q8_0.gguf"));
+        assert!(!NGRAM_NAME_RE.is_match("Qwen4-35B-A3B-IQ3_XXS.gguf"));
     }
 }

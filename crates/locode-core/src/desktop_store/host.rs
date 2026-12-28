@@ -3478,9 +3478,14 @@ fn is_valid_data_image_url(url: &str) -> bool {
 }
 
 fn is_uuid_like(s: &str) -> bool {
-    s.len() == 36
-        && s.bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase() || b == b'-')
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(i, &b)| match i {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
 }
 
 fn strip_think_tags(raw: &str) -> String {
@@ -4631,5 +4636,14 @@ mod tests {
         host.shutdown().await;
         let _ = fs::remove_dir_all(data_dir);
         let _ = fs::remove_dir_all(work_dir);
+    }
+
+    #[test]
+    fn is_uuid_like_accepts_uppercase_hex_and_checks_hyphens() {
+        assert!(is_uuid_like("550E8400-E29B-41D4-A716-446655440000"));
+        assert!(is_uuid_like("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(!is_uuid_like("550e8400e29b-41d4-a716-4466554400000"));
+        assert!(!is_uuid_like("550e8400_e29b-41d4-a716-446655440000"));
+        assert!(!is_uuid_like("550e8400-e29b-41d4-a716-44665544000g"));
     }
 }

@@ -1153,6 +1153,7 @@ impl LocalModelController {
             if let Some(s) = guard.as_ref().filter(|s| s.is_running()) {
                 return s.get_api_base();
             }
+            return String::new();
         }
         self.runtime.get_api_base()
     }
@@ -1539,6 +1540,7 @@ impl LocalModelController {
             &DiscoveryHardware {
                 total_ram_mb: hw.ram,
                 available_ram_mb: live_avail_ram,
+                commit_free_mb: live_commit_free,
                 total_vram_mb: if engine.device.as_deref() == Some("cpu") {
                     0.0
                 } else {
@@ -1550,7 +1552,6 @@ impl LocalModelController {
                     hw.free_vram
                 },
                 is_unified_memory: hw.is_unified_memory,
-                ..Default::default()
             },
             Some(&arch_hint),
             engine
@@ -2122,12 +2123,18 @@ impl LocalModelController {
                         return Err(LocalModelError::Aborted);
                     }
                     let kind = classify_load_error(&msg, false);
+                    let has_alternate_server = kind == LoadFailureKind::InvalidBinary
+                        && engine.server_path.is_none()
+                        && ladder.iter().skip(i + 1).any(|next| {
+                            next.server_path
+                                .as_deref()
+                                .is_some_and(|p| p != step_server.as_str())
+                        });
                     if matches!(
                         kind,
-                        LoadFailureKind::MissingFile
-                            | LoadFailureKind::InvalidBinary
-                            | LoadFailureKind::Aborted
-                    ) {
+                        LoadFailureKind::MissingFile | LoadFailureKind::Aborted
+                    ) || (kind == LoadFailureKind::InvalidBinary && !has_alternate_server)
+                    {
                         return Err(LocalModelError::ActivationFailed(msg));
                     }
                     if kind == LoadFailureKind::FlashAttn && !has_extra_fa {
@@ -2238,10 +2245,10 @@ impl LocalModelController {
             &DiscoveryHardware {
                 total_ram_mb: hardware.ram,
                 available_ram_mb: hardware.available,
+                commit_free_mb: hardware.commit_free_mb,
                 total_vram_mb: hardware.vram,
                 free_vram_mb: hardware.free_vram,
                 is_unified_memory: hardware.is_unified_memory,
-                ..Default::default()
             },
             Some(&arch_hint),
             mode,
@@ -2257,16 +2264,24 @@ impl LocalModelController {
             .as_ref()
             .and_then(|mp| fs::metadata(mp).ok())
             .map(|m| m.len() as f64);
-        let kv_k = engine.cache_type_k.or_else(|| {
-            preset
-                .prefer_quantized_kv
-                .then_some(crate::runtime::catalog::KvType::Q8_0)
-        });
-        let kv_v = engine.cache_type_v.or_else(|| {
-            preset
-                .prefer_quantized_kv
-                .then_some(crate::runtime::catalog::KvType::Q8_0)
-        });
+        let strict_accuracy = engine.strict_accuracy == Some(true);
+        let default_kv = preset
+            .default_kv
+            .and_then(crate::runtime::catalog::KvType::parse)
+            .map(|kv| {
+                if strict_accuracy && kv == crate::runtime::catalog::KvType::Q4_0 {
+                    crate::runtime::catalog::KvType::Q8_0
+                } else {
+                    kv
+                }
+            })
+            .unwrap_or(crate::runtime::catalog::KvType::Q8_0);
+        let kv_k = engine
+            .cache_type_k
+            .or_else(|| preset.prefer_quantized_kv.then_some(default_kv));
+        let kv_v = engine
+            .cache_type_v
+            .or_else(|| preset.prefer_quantized_kv.then_some(default_kv));
         let fa = resolve_flash_attn_compatibility(
             engine
                 .device

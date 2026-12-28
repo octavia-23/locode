@@ -438,18 +438,18 @@ export const Patch = memo(function Patch({
               </div>
             )}
             <div className={view === 'split' ? 'patchSplit' : 'patchCode'}>
-              {hunks.map((hunk) => {
+              {hunks.map((hunk, idx) => {
                 const hunkState = hunkStatuses?.[hunk.index]
-                const isActive = hunks.length > 1 && currentHunk === hunk.index
+                const isActive = hunks.length > 1 && currentHunk === idx
                 return (
                   <div
-                    key={hunk.index}
+                    key={`${idx}-${hunk.index}`}
                     className={'patchHunk' + (isActive ? ' active' : '') + (hunkState ? ' ' + hunkState : '')}
                     aria-current={isActive || undefined}
-                    onFocusCapture={() => setActiveHunk(hunk.index)}
+                    onFocusCapture={() => setActiveHunk(idx)}
                     ref={(el) => {
-                      if (el) hunkRefs.current.set(hunk.index, el)
-                      else hunkRefs.current.delete(hunk.index)
+                      if (el) hunkRefs.current.set(idx, el)
+                      else hunkRefs.current.delete(idx)
                     }}
                   >
                     {showHunkHeaders && renderHunkHeader(hunk, hunkState)}

@@ -511,7 +511,10 @@ export function Library({
                     : /metal/i.test(state.backend || '')
                       ? 'Metal'
                       : 'Vulkan'}{' '}
-              · {Number(state.context) / 1024}K context
+              ·{' '}
+              {Number.isFinite(Number(state.context)) && Number(state.context) > 0
+                ? `${Number(state.context) / 1024}K context`
+                : '— context'}
               {state.kvCache && state.kvCache !== 'custom' ? ` · ${state.kvCache} KV` : ''}
               {state.vision ? ' · Vision' : ''}
             </span>

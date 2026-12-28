@@ -40,6 +40,7 @@ export type HardwareProps = {
 }
 
 const formatBytes = (bytes: number) => {
+  if (bytes <= 0) return '0 MB'
   const gb = bytes / 1073741824
   if (gb >= 1) return gb.toFixed(1) + ' GB'
   return Math.max(1, Math.round(bytes / 1048576)) + ' MB'
@@ -151,7 +152,7 @@ export function Hardware({ optimizationMode, onOptimizationModeChange }: Hardwar
       document.body.appendChild(a)
       a.click()
       a.remove()
-      URL.revokeObjectURL(url)
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
       setPerfNotice('Redacted diagnostic report exported.')
     } catch (err) {
       setPerfNotice(err instanceof Error ? err.message : String(err))
@@ -283,11 +284,11 @@ export function Hardware({ optimizationMode, onOptimizationModeChange }: Hardwar
                 </div>
               </div>
 
-              {snap.gpus.map((gpu) => {
+              {snap.gpus.map((gpu, idx) => {
                 const denom = gpu.budget_bytes || gpu.dedicated_bytes
                 const gpuPct = pct(gpu.used_bytes, denom)
                 return (
-                  <div className="hwCard" key={gpu.name}>
+                  <div className="hwCard" key={`${gpu.name}-${idx}`}>
                     <div className="hwRow">
                       <Monitor aria-hidden="true" />
                       <span title={gpu.name}>{gpu.name}</span>

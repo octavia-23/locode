@@ -1262,7 +1262,13 @@ function App() {
       setNotice('Agent is running — stop it before switching projects.')
       return
     }
-    const path = await open({ directory: true, title: 'Open project folder' })
+    let path: string | null = null
+    try {
+      path = await open({ directory: true, title: 'Open project folder' })
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err))
+      return
+    }
     if (!path) return
     setProjects((prev) => [path, ...prev.filter((p) => p !== path)])
     leaveStart()
@@ -1279,7 +1285,13 @@ function App() {
   async function attach() {
     const folder = cwd || (await chooseProject())
     if (!folder) return
-    const file = await open({ defaultPath: folder, title: 'Attach a project file' })
+    let file: string | null = null
+    try {
+      file = await open({ defaultPath: folder, title: 'Attach a project file' })
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err))
+      return
+    }
     if (file) {
       setPrompt((p) => p + '@"' + file + '" ')
       setMentionTrigger(null)
@@ -1288,11 +1300,17 @@ function App() {
   }
 
   async function attachImage() {
-    const file = await open({
-      defaultPath: cwd || undefined,
-      title: 'Attach an image',
-      filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }],
-    })
+    let file: string | null = null
+    try {
+      file = await open({
+        defaultPath: cwd || undefined,
+        title: 'Attach an image',
+        filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }],
+      })
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err))
+      return
+    }
     if (file) {
       void send({ type: 'allowImage', path: file })
         .then(() => send({ type: 'readImage', path: file, requireAllowlist: true }))
@@ -1443,6 +1461,7 @@ function App() {
     setEngineDraft(engineRef.current)
     setSecret(credential)
     setStrataNote('')
+    setStrataBusy(false)
     setModal('Model settings')
     void inferenceApi
       .engines()
@@ -1453,10 +1472,16 @@ function App() {
   const returnsToSettings = Boolean(settingsFocus && (modal === 'Models' || modal === 'Model settings'))
 
   async function browseEngine() {
-    const path = await open({
-      title: 'Choose inference engine binary (e.g. llama-server.exe)',
-      filters: [{ name: 'Executable', extensions: ['exe', 'bin'] }],
-    })
+    let path: string | null = null
+    try {
+      path = await open({
+        title: 'Choose inference engine binary (e.g. llama-server.exe)',
+        filters: [{ name: 'Executable', extensions: ['exe', 'bin'] }],
+      })
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err))
+      return
+    }
     if (path) setEngineDraft((prev) => ({ ...prev, serverPath: path }))
   }
 
@@ -1500,6 +1525,13 @@ function App() {
       return
     }
     setChats((prev) => prev.filter((c) => c.id !== chatId))
+    setBackendBudgets((prev) => {
+      if (!(chatId in prev)) return prev
+      const next = { ...prev }
+      delete next[chatId]
+      return next
+    })
+    setEditingMessage((prev) => (prev?.chatId === chatId ? null : prev))
     if (selected === chatId) setSelected('')
   }
   function exportChat(chat: Chat, format: 'md' | 'json') {
@@ -1554,6 +1586,13 @@ function App() {
     }
     const userMsg = chat.messages[userIndex]
     const baseMessages = chat.messages.slice(0, userIndex)
+    setBackendBudgets((prev) => {
+      if (!(chat.id in prev)) return prev
+      const next = { ...prev }
+      delete next[chat.id]
+      return next
+    })
+    setEditingMessage((prev) => (prev?.chatId === chat.id ? null : prev))
     void startRun({
       promptText: userMsg.text,
       targetChat: { ...chat, messages: baseMessages },
@@ -3468,7 +3507,9 @@ function App() {
                       className="discover"
                       onClick={() => {
                         setDiscovery(undefined)
-                        void send({ type: 'models', endpoint: draft.endpoint })
+                        void send({ type: 'models', endpoint: draft.endpoint }).catch((err) =>
+                          setNotice(err instanceof Error ? err.message : String(err)),
+                        )
                       }}
                     >
                       <Search />

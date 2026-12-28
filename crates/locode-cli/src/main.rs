@@ -465,9 +465,16 @@ impl CliRuntime {
 
         let explicit_provider = match &cli.provider {
             Some(raw) => Some(raw.parse::<ProviderType>().map_err(|e| e.to_string())?),
-            None => std::env::var("LOCODE_PROVIDER")
-                .ok()
-                .and_then(|v| v.parse::<ProviderType>().ok()),
+            None => match std::env::var("LOCODE_PROVIDER") {
+                Ok(v) if !v.trim().is_empty() => match v.parse::<ProviderType>() {
+                    Ok(p) => Some(p),
+                    Err(err) => {
+                        eprintln!("warning: ignoring invalid LOCODE_PROVIDER \"{v}\": {err}");
+                        None
+                    }
+                },
+                _ => None,
+            },
         };
 
         let mut chosen_provider = resolve_provider_with_env(
@@ -496,19 +503,11 @@ impl CliRuntime {
             cli.api_key.clone()
         };
 
-        let profile_name = if let Some(raw) = cli.profile.as_deref().or_else(|| {
-            std::env::var("LOCODE_INFERENCE_PROFILE")
-                .ok()
-                .as_deref()
-                .map(|_| "")
-        }) {
-            let source = cli
-                .profile
-                .as_deref()
-                .map(str::to_string)
-                .or_else(|| std::env::var("LOCODE_INFERENCE_PROFILE").ok())
-                .unwrap_or_else(|| raw.to_string());
-            parse_profile_name(&source)?
+        let env_profile = std::env::var("LOCODE_INFERENCE_PROFILE")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let profile_name = if let Some(source) = cli.profile.as_deref().or(env_profile.as_deref()) {
+            parse_profile_name(source)?
         } else {
             resolve_profile_for_hardware(&hardware, None).profile_name
         };
@@ -1179,7 +1178,7 @@ impl CommandExecutor for CliRuntime {
         } else {
             100.0
         };
-        let active_ctx = u64::from(self.context.num_ctx.unwrap_or(32_768));
+        let active_ctx = u64::from(self.context.num_ctx.unwrap_or(262_144));
 
         let output = format!(
             "\n  {} {}\n\n    {:<16} {} [{}]\n    {:<16} {}\n    {:<16} {}\n    {:<16} {}\n    {:<16} {} ({} ok, {} fail) {} {}%\n    {:<16} {}\n    {:<16} {}\n    {:<16} {}\n    {:<16} {} tokens\n    {:<16} {sec:.1}s\n    {:<16} {avg_tps:.1} tok/s\n",
@@ -1458,7 +1457,13 @@ impl CommandExecutor for CliRuntime {
     }
 
     fn cmd_memory(&self) -> CommandOutcome {
-        let mut mem = SessionMemory::new(&self.cwd_path(), None);
+        let mut mem = SessionMemory::new(
+            &self.cwd_path(),
+            self.context
+                .session_dir
+                .as_deref()
+                .map(std::path::Path::new),
+        );
         if !mem.has_previous_session() {
             return CommandOutcome::Handled {
                 output: format!(
@@ -1684,8 +1689,12 @@ fn main() {
     if !prompt_text.is_empty() {
         if prompt_text.starts_with('/') {
             if let Some(outcome) = dispatch_slash_line(&prompt_text, &mut runtime) {
+                let is_error = matches!(outcome, CommandOutcome::Error { .. });
                 runtime.print_outcome(outcome);
                 runtime.shutdown();
+                if is_error {
+                    std::process::exit(1);
+                }
                 return;
             }
         }

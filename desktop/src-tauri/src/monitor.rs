@@ -130,6 +130,10 @@ fn read_pdh_gpu_dedicated() -> (HashMap<String, u64>, HashMap<u32, u64>) {
                 if item.szName.is_null() {
                     continue;
                 }
+                // PDH_CSTATUS_VALID_DATA (0) or PDH_CSTATUS_NEW_DATA (1)
+                if item.FmtValue.CStatus > 1 {
+                    continue;
+                }
                 let name = PCWSTR(item.szName.0).to_string().unwrap_or_default();
                 let val = item.FmtValue.Anonymous.largeValue;
                 if val > 0 {
@@ -275,10 +279,6 @@ fn query_gpus(_adapter_usage: &HashMap<String, u64>) -> Vec<GpuInfo> {
 fn friendly_name(raw: &str, pid: u32, root_pid: u32) -> String {
     if pid == root_pid {
         return "Locode".to_string();
-    }
-    let lower = raw.to_ascii_lowercase();
-    if lower == "node.exe" || lower == "node" {
-        return "Agent".to_string();
     }
     raw.strip_suffix(".exe").unwrap_or(raw).to_string()
 }

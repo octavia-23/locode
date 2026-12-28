@@ -188,7 +188,7 @@ pub fn parse_context_option(raw: &str) -> Option<u32> {
         _ => {
             if let Some(num) = lower.strip_suffix("kb").or_else(|| lower.strip_suffix('k')) {
                 let parsed = num.parse::<u32>().ok()?;
-                parsed.checked_mul(1_000)
+                parsed.checked_mul(1_024)
             } else {
                 lower.parse::<u32>().ok()
             }
@@ -263,6 +263,7 @@ pub fn parse_slash_command(input: &str) -> ParseCommandResult {
         "/clear" => ParseCommandResult::Command(SlashCommand::Clear),
         "/help" => ParseCommandResult::Command(SlashCommand::Help),
         "/exit" | "/quit" => ParseCommandResult::Command(SlashCommand::Exit),
+        _ if cmd.len() > 1 && cmd[1..].contains('/') => ParseCommandResult::NotACommand,
         _ => ParseCommandResult::Unknown { raw: cmd },
     }
 }
@@ -536,6 +537,7 @@ mod tests {
         assert_eq!(parse_context_option("192k"), Some(196_608));
         assert_eq!(parse_context_option("256k"), Some(262_144));
         assert_eq!(parse_context_option("262k"), Some(262_144));
+        assert_eq!(parse_context_option("48k"), Some(49_152));
         assert_eq!(parse_context_option("49152"), Some(49_152));
         assert_eq!(parse_context_option(""), None);
         assert_eq!(parse_context_option("huge"), None);
@@ -548,6 +550,10 @@ mod tests {
             parse_slash_command("/nonexistent"),
             ParseCommandResult::Unknown { .. }
         ));
+        assert_eq!(
+            parse_slash_command("/etc/hosts explain this file"),
+            ParseCommandResult::NotACommand
+        );
         assert!(matches!(
             parse_slash_command("/context 100"),
             ParseCommandResult::InvalidArg {

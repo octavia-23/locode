@@ -443,7 +443,7 @@ export default function ContextInspector({
 
   const effectiveRaw = rawPreview ?? loadedRaw
   const rawText = useMemo(() => {
-    if (effectiveRaw === undefined) return ''
+    if (effectiveRaw === undefined || effectiveRaw === null) return ''
     if (typeof effectiveRaw === 'string') return effectiveRaw
     try {
       return JSON.stringify(effectiveRaw, null, 2)
@@ -460,6 +460,8 @@ export default function ContextInspector({
       try {
         const res = await onLoadRaw()
         setLoadedRaw(res)
+      } catch (err) {
+        setLoadedRaw(`Failed to load raw snapshot: ${err instanceof Error ? err.message : String(err)}`)
       } finally {
         setRawLoading(false)
       }
@@ -490,7 +492,7 @@ export default function ContextInspector({
     document.body.appendChild(a)
     a.click()
     a.remove()
-    URL.revokeObjectURL(url)
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
   const segWidth = (tokens: number) => `${Math.max(0, (tokens / totalBudget) * 100)}%`

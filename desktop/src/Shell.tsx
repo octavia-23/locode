@@ -184,7 +184,7 @@ const TerminalPane = forwardRef<PaneHandle, PaneProps>(function TerminalPane(
     })
     term.attachCustomKeyEventHandler((e) => {
       if (e.type === 'keydown' && e.ctrlKey && e.key.toLowerCase() === 'c' && term.hasSelection()) {
-        void navigator.clipboard.writeText(term.getSelection())
+        void navigator.clipboard.writeText(term.getSelection()).catch(() => {})
         return false
       }
       return true

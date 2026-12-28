@@ -1673,7 +1673,7 @@ impl JournalRecoveryManager {
                     }
                 }
             }
-            Err(_) => InterruptedToolReconciliation {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => InterruptedToolReconciliation {
                 tool_call_id: tool_call_id.to_owned(),
                 tool_name: record.tool_name.clone(),
                 resolution: InterruptedToolResolution::NotApplied,
@@ -1681,6 +1681,15 @@ impl JournalRecoveryManager {
                     "File \"{target_rel}\" does not exist on disk. Mutation was not applied."
                 ),
                 requires_user_confirmation: false,
+            },
+            Err(err) => InterruptedToolReconciliation {
+                tool_call_id: tool_call_id.to_owned(),
+                tool_name: record.tool_name.clone(),
+                resolution: InterruptedToolResolution::Diverged,
+                details: format!(
+                    "Could not read \"{target_rel}\" on disk during recovery ({err})."
+                ),
+                requires_user_confirmation: true,
             },
         }
     }

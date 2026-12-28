@@ -519,7 +519,12 @@ impl LlmProvider for LlamaCppTurboQuantProvider {
     }
 
     fn set_model(&mut self, model: String) {
-        self.model = model;
+        if self.model != model {
+            self.model = model;
+            if let Ok(mut guard) = self.props_cache.lock() {
+                *guard = None;
+            }
+        }
     }
 
     fn is_healthy(&self) -> ProviderFuture<'_, bool> {

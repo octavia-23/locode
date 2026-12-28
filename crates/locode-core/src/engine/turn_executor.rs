@@ -57,7 +57,7 @@ static TASK_MOD_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static VERIF_CMD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)^(?:python\s+-m\s+py_compile|pytest|npm\s+test|npx\s+tsc|tsc|cargo\s+test|go\s+test)",
+        r"(?i)^(?:python\s+-m\s+py_compile|pytest|npm\s+test|npm\s+run\s+(?:typecheck|lint|build|check)\b|npx\s+tsc|tsc\b|cargo\s+(?:test|check|clippy)\b|go\s+test\b)",
     )
     .expect("static regex")
 });

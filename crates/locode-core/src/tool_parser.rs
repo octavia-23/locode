@@ -22,6 +22,7 @@ pub const DEFAULT_KNOWN_TOOLS: &[&str] = &[
     "run_command",
     "list_dir",
     "search_code",
+    "semantic_search",
     "batch_read_files",
     "fetch_web",
     "search_web",

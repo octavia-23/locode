@@ -1566,6 +1566,7 @@ impl AgentLoop {
                 final_message = err_msg;
                 break;
             }
+            retried_arguments = false;
 
             // Outcome A2: Provider error
             if matches!(

@@ -658,11 +658,16 @@ where
                 .api_base
                 .as_deref()
                 .unwrap_or("http://localhost:1234/v1");
+            let api_key = context
+                .api_key
+                .as_deref()
+                .filter(|k| !k.trim().is_empty())
+                .unwrap_or("not-needed");
             let num_ctx = context.num_ctx.unwrap_or(32_768);
             BuiltProvider::OpenAICompatible(OpenAICompatibleProvider::new(
                 model,
                 api_base,
-                "not-needed",
+                api_key,
                 num_ctx,
                 BTreeMap::new(),
             ))

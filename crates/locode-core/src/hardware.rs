@@ -209,8 +209,8 @@ impl HardwareDetector {
             let mut notes = Vec::new();
             let model_lower = model_to_evaluate.to_ascii_lowercase();
             let is_qwen_35b = model_lower.contains("35b") || model_lower.contains("a3b");
-            let mut recommended_ctx: u64 = 8192;
-            let mut recommended_kv_cache = KvCacheHint::F16;
+            let recommended_ctx: u64;
+            let recommended_kv_cache;
             let estimated_full_offload_7b = true;
 
             if nvidia.total_vram_mb <= 6500 {
@@ -236,15 +236,39 @@ impl HardwareDetector {
                     );
                 }
             } else if nvidia.total_vram_mb <= 8500 {
-                recommended_ctx = 16_384;
-                notes.push(
+                recommended_ctx = if is_qwen_35b { 262_144 } else { 16_384 };
+                recommended_kv_cache = if is_qwen_35b {
+                    KvCacheHint::Turbo4
+                } else {
+                    KvCacheHint::F16
+                };
+                notes.push(if is_qwen_35b {
+                    "Heuristic: 8GB VRAM detected. TurboQuant + MoE offload enables 262K context."
+                        .to_string()
+                } else {
                     "Heuristic: 8GB VRAM detected: 16k context recommended for GPU headroom."
-                        .to_string(),
-                );
+                        .to_string()
+                });
             } else if nvidia.total_vram_mb >= 12_000 {
-                recommended_ctx = 32_768;
+                recommended_ctx = if is_qwen_35b { 262_144 } else { 32_768 };
+                recommended_kv_cache = if is_qwen_35b {
+                    KvCacheHint::Turbo4
+                } else {
+                    KvCacheHint::F16
+                };
                 notes.push(
                     "Heuristic: High-capacity VRAM detected: extended context recommended."
+                        .to_string(),
+                );
+            } else {
+                recommended_ctx = if is_qwen_35b { 262_144 } else { 16_384 };
+                recommended_kv_cache = if is_qwen_35b {
+                    KvCacheHint::Turbo4
+                } else {
+                    KvCacheHint::F16
+                };
+                notes.push(
+                    "Heuristic: Mid-capacity VRAM detected: balanced context recommended."
                         .to_string(),
                 );
             }
@@ -576,11 +600,26 @@ mod tests {
 
         snap.nvidia_smi_stdout = Some("RTX 3080, 10240, 9000".to_string());
         let p10 = HardwareDetector::build_profile(&snap, Some("test"), None);
-        assert_eq!(p10.recommended_ctx, 8192);
+        assert_eq!(p10.recommended_ctx, 16_384);
 
         snap.nvidia_smi_stdout = Some("RTX 4080, 16384, 15000".to_string());
         let p16 = HardwareDetector::build_profile(&snap, Some("test"), None);
         assert_eq!(p16.recommended_ctx, 32_768);
+
+        for vram in [
+            "RTX 4060, 8192, 7200",
+            "RTX 3080, 10240, 9000",
+            "RTX 4080, 16384, 15000",
+        ] {
+            snap.nvidia_smi_stdout = Some(vram.to_string());
+            let qwen = HardwareDetector::build_profile(&snap, Some("qwen3.6:35b-a3b"), None);
+            assert_eq!(qwen.recommended_ctx, 262_144, "unexpected ctx for {vram}");
+            assert_eq!(
+                qwen.recommended_kv_cache,
+                KvCacheHint::Turbo4,
+                "unexpected kv for {vram}"
+            );
+        }
     }
 
     #[test]

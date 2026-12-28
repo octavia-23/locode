@@ -402,16 +402,21 @@ fn normalize_lexical(path: &Path) -> PathBuf {
             Component::Prefix(p) => out.push(p.as_os_str()),
             Component::RootDir => out.push(component.as_os_str()),
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(component.as_os_str());
-                } else {
-                    // Never pop past root/prefix (push back if we removed root)
-                    if out.as_os_str().is_empty() {
-                        // Already empty, nothing to preserve for relative paths
-                    }
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
                 }
-            }
+                Some(Component::RootDir | Component::Prefix(_)) => {
+                    // Never pop past root/prefix on rooted paths like `/..` or `C:\..`
+                }
+                Some(Component::ParentDir) | None => {
+                    out.push(component.as_os_str());
+                }
+                Some(Component::CurDir) => {
+                    out.pop();
+                    out.push(component.as_os_str());
+                }
+            },
             Component::Normal(name) => out.push(name),
         }
     }
@@ -2337,5 +2342,13 @@ mod tests {
                 "must classify destructive disk format command as mutating: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn normalize_lexical_preserves_leading_parent_dir_on_relative_paths() {
+        assert_eq!(
+            normalize_lexical(Path::new("../../foo/bar/../baz")),
+            PathBuf::from("../../foo/baz")
+        );
     }
 }

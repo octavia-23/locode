@@ -9,6 +9,7 @@
 //! - Race-safe pending-start cancellation and clean shutdown on `Drop`.
 //! - Listening dev-server port detection via explicit-argv OS calls (zero shell interpolation).
 
+use crate::runtime::job::JobObject;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -501,12 +502,54 @@ pub fn resolve_shell_profile(
         .ok_or(TerminalError::NoSupportedShell)
 }
 
+#[cfg(windows)]
+fn assign_pid_kill_on_close(pid: u32) -> Option<JobObject> {
+    use std::ffi::c_void;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    let job = JobObject::new_kill_on_close().ok()?;
+    let handle = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let assigned = unsafe { job.assign_raw_handle(handle) };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    assigned.ok().map(|()| job)
+}
+
+#[cfg(not(windows))]
+fn assign_pid_kill_on_close(_pid: u32) -> Option<JobObject> {
+    None
+}
+
 struct SessionEntry {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn Child + Send + Sync>,
+    _job: Option<JobObject>,
     info: TerminalSessionInfo,
     output: Arc<Mutex<BoundedOutputBuffer>>,
+}
+
+impl Drop for SessionEntry {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // `_job` drops right after, terminating any descendants on Windows.
+    }
 }
 
 struct PendingStart {
@@ -645,14 +688,25 @@ impl TerminalManager {
         drop(pair.slave);
 
         let pid = child.process_id();
-        let reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|err| TerminalError::Pty(err.to_string()))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|err| TerminalError::Pty(err.to_string()))?;
+        let job = pid.and_then(assign_pid_kill_on_close);
+        let reader = match pair.master.try_clone_reader() {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(job);
+                return Err(TerminalError::Pty(err.to_string()));
+            }
+        };
+        let writer = match pair.master.take_writer() {
+            Ok(w) => w,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(job);
+                return Err(TerminalError::Pty(err.to_string()));
+            }
+        };
 
         let now = now_millis();
         let label = req
@@ -668,10 +722,15 @@ impl TerminalManager {
         )));
 
         {
-            let mut st = self
-                .state
-                .lock()
-                .map_err(|_| TerminalError::Pty("state lock poisoned".to_string()))?;
+            let mut st = match self.state.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(job);
+                    return Err(TerminalError::Pty("state lock poisoned".to_string()));
+                }
+            };
             let cancelled = st
                 .pending_starts
                 .get(&req.session)
@@ -679,6 +738,8 @@ impl TerminalManager {
                 || st.shutdown_epoch != my_epoch;
             if cancelled {
                 let _ = child.kill();
+                let _ = child.wait();
+                drop(job);
                 return Ok(None);
             }
             st.sessions.insert(
@@ -687,6 +748,7 @@ impl TerminalManager {
                     master: pair.master,
                     writer,
                     child,
+                    _job: job,
                     info: TerminalSessionInfo {
                         session: req.session.clone(),
                         cwd: req.cwd.to_string_lossy().into_owned(),
@@ -755,7 +817,16 @@ impl TerminalManager {
                     });
                 }
             })
-            .map_err(|err| TerminalError::Pty(format!("failed to spawn PTY reader: {err}")))?;
+            .map_err(|err| {
+                // Remove under the lock and drop outside it so `child.wait()` never runs locked.
+                let removed = self
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|mut st| st.sessions.remove(&req.session));
+                drop(removed);
+                TerminalError::Pty(format!("failed to spawn PTY reader: {err}"))
+            })?;
 
         Ok(pid)
     }

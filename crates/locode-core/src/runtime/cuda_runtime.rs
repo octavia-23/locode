@@ -20,7 +20,8 @@ use crate::runtime::catalog::{evaluate_disk_space, verify_file_sha256};
 use crate::runtime::job::assign_tokio_kill_on_close;
 use crate::runtime::manager::CancelSignal;
 
-const DOWNLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(180);
 const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_DOWNLOAD_RETRIES: u32 = 2;
@@ -354,13 +355,18 @@ where
                 return Err(CudaRuntimeError::Aborted);
             }
             let result = async {
-                let mut req = client.get(&archive.url).timeout(DOWNLOAD_REQUEST_TIMEOUT);
+                let mut req = client.get(&archive.url);
                 if start > 0 {
                     req = req.header(reqwest::header::RANGE, format!("bytes={start}-"));
                 }
                 let res = tokio::select! {
                     _ = cancel.cancelled() => return Err(CudaRuntimeError::Aborted),
-                    r = req.send() => r?,
+                    r = tokio::time::timeout(DOWNLOAD_CONNECT_TIMEOUT, req.send()) => {
+                        r.map_err(|_| CudaRuntimeError::Catalog(format!(
+                            "Connection timed out downloading {}",
+                            archive.name
+                        )))??
+                    }
                 };
                 let status = res.status().as_u16();
                 let append = if status == 200 && start > 0 {
@@ -393,7 +399,12 @@ where
                 let mut stream = res.bytes_stream();
                 while let Some(chunk_res) = tokio::select! {
                     _ = cancel.cancelled() => return Err(CudaRuntimeError::Aborted),
-                    item = stream.next() => item,
+                    item = tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, stream.next()) => {
+                        item.map_err(|_| CudaRuntimeError::Catalog(format!(
+                            "Download stalled while receiving {}",
+                            archive.name
+                        )))?
+                    }
                 } {
                     let chunk = chunk_res?;
                     if chunk.is_empty() {
@@ -581,6 +592,7 @@ pub async fn install_cuda_runtime(
     let mut archive_paths = Vec::with_capacity(manifest.archives.len());
     let mut completed_before = 0u64;
 
+    let mut moved_to_backup = false;
     let result: Result<CudaRuntimeStatus, CudaRuntimeError> = async {
         for (i, archive) in manifest.archives.iter().enumerate() {
             if cancel.is_cancelled() {
@@ -690,7 +702,11 @@ pub async fn install_cuda_runtime(
         fs::create_dir_all(&runtimes_dir)?;
         let had_previous = install_dir.exists();
         if had_previous {
+            if backup_dir.exists() {
+                fs::remove_dir_all(&backup_dir)?;
+            }
             fs::rename(&install_dir, &backup_dir)?;
+            moved_to_backup = true;
         }
         if fs::rename(&staging_dir, &install_dir).is_err() {
             copy_dir_recursive(&staging_dir, &install_dir)?;
@@ -698,6 +714,7 @@ pub async fn install_cuda_runtime(
         }
         if had_previous {
             let _ = fs::remove_dir_all(&backup_dir);
+            moved_to_backup = false;
         }
         let _ = fs::remove_dir_all(&cache_dir);
 
@@ -729,7 +746,10 @@ pub async fn install_cuda_runtime(
 
     if result.is_err() {
         let _ = fs::remove_dir_all(&staging_dir);
-        if backup_dir.exists() && !install_dir.exists() {
+        if moved_to_backup && backup_dir.exists() {
+            if install_dir.exists() {
+                let _ = fs::remove_dir_all(&install_dir);
+            }
             let _ = fs::rename(&backup_dir, &install_dir);
         }
     }
@@ -1022,6 +1042,117 @@ mod tests {
             disk_err,
             CudaRuntimeError::InsufficientDiskSpace { .. }
         ));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn upgrade_preserves_healthy_install_on_pre_swap_failure_and_cleans_backup_on_success() {
+        let dir = TempDir::new("locode-cuda-stale-backup");
+        let install_dir = get_cuda_runtime_dir(&dir.0);
+        let runtimes_dir = dir.0.join("runtimes");
+        fs::create_dir_all(&install_dir).expect("mkdir install");
+        fs::write(install_dir.join("llama-server.exe"), b"healthy-v1").expect("write healthy");
+
+        let payload = b"zip-v2".to_vec();
+        let good_sha = sha256_hex(&payload);
+        let payload_srv = payload.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&payload_srv).await;
+            }
+        });
+
+        // Pre-swap failure (bad sha256) MUST keep healthy install intact.
+        let bad_manifest = CudaRuntimeManifest {
+            version: "test-v2".to_string(),
+            cuda_version: "12.4".to_string(),
+            platform: "win32".to_string(),
+            arch: "x64".to_string(),
+            required_files: vec!["llama-server.exe".to_string()],
+            archives: vec![CudaRuntimeArchive {
+                name: "v2.zip".to_string(),
+                url: format!("http://127.0.0.1:{port}/v2.zip"),
+                size: payload.len() as u64,
+                sha256: "f".repeat(64),
+            }],
+        };
+        assert!(install_cuda_runtime(
+            &dir.0,
+            Some(InstallCudaOptions {
+                cancel: None,
+                manifest: Some(bad_manifest),
+                on_progress: None,
+                extract_zip: None,
+                reserve_bytes: Some(0),
+                available_disk_bytes: Some(100_000),
+            }),
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            fs::read(install_dir.join("llama-server.exe")).expect("healthy still intact"),
+            b"healthy-v1"
+        );
+
+        // Successful upgrade replaces install_dir and leaves no .backup-cuda-* directory behind.
+        let good_manifest = CudaRuntimeManifest {
+            version: "test-v2".to_string(),
+            cuda_version: "12.4".to_string(),
+            platform: "win32".to_string(),
+            arch: "x64".to_string(),
+            required_files: vec!["llama-server.exe".to_string()],
+            archives: vec![CudaRuntimeArchive {
+                name: "v2.zip".to_string(),
+                url: format!("http://127.0.0.1:{port}/v2.zip"),
+                size: payload.len() as u64,
+                sha256: good_sha,
+            }],
+        };
+        let extractor: ZipExtractor = Arc::new(|_zip, dest| {
+            fs::create_dir_all(dest)?;
+            fs::write(dest.join("llama-server.exe"), b"healthy-v2")?;
+            Ok(())
+        });
+        let status = install_cuda_runtime(
+            &dir.0,
+            Some(InstallCudaOptions {
+                cancel: None,
+                manifest: Some(good_manifest),
+                on_progress: None,
+                extract_zip: Some(extractor),
+                reserve_bytes: Some(0),
+                available_disk_bytes: Some(100_000),
+            }),
+        )
+        .await
+        .expect("upgrade ok");
+        assert!(status.installed);
+        assert_eq!(
+            fs::read(install_dir.join("llama-server.exe")).expect("v2 installed"),
+            b"healthy-v2"
+        );
+        let leftover_backups: Vec<_> = fs::read_dir(&runtimes_dir)
+            .expect("read runtimes")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".backup-cuda-"))
+            .collect();
+        assert!(
+            leftover_backups.is_empty(),
+            "leftover backups: {leftover_backups:?}"
+        );
 
         srv.abort();
     }

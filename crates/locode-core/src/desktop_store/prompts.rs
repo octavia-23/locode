@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use thiserror::Error;
 
 pub const PROMPT_CATEGORIES: [&str; 7] = [
@@ -27,6 +28,8 @@ const MAX_DESCRIPTION_LEN: usize = 300;
 const MAX_CONTENT_LEN: usize = 32_000;
 const MAX_STORE_BYTES: usize = 4 * 1024 * 1024;
 
+static PROMPTS_LOCK: Mutex<()> = Mutex::new(());
+
 #[derive(Debug, Error)]
 pub enum PromptError {
     #[error("{label} is required.")]
@@ -43,6 +46,8 @@ pub enum PromptError {
     MaxTemplatesReached,
     #[error("Prompt templates storage limit exceeded.")]
     StorageLimitExceeded,
+    #[error("Prompt templates store is corrupt or unreadable: {0}")]
+    Corrupt(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
@@ -281,21 +286,38 @@ fn sanitize_stored_template(raw: &serde_json::Value) -> Option<PromptTemplate> {
     })
 }
 
-fn read_store(data_dir: &Path) -> PersistedStore {
-    let Ok(raw) = fs::read_to_string(store_file(data_dir)) else {
-        return PersistedStore::default();
+fn read_store(data_dir: &Path) -> Result<PersistedStore, PromptError> {
+    let path = store_file(data_dir);
+    let meta = match fs::metadata(&path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PersistedStore::default());
+        }
+        Err(err) => return Err(PromptError::Io(err)),
+    };
+    if meta.len() > MAX_STORE_BYTES as u64 {
+        return Err(PromptError::StorageLimitExceeded);
+    }
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PersistedStore::default());
+        }
+        Err(err) => return Err(PromptError::Io(err)),
     };
     if raw.len() > MAX_STORE_BYTES {
-        return PersistedStore::default();
+        return Err(PromptError::StorageLimitExceeded);
     }
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return PersistedStore::default();
-    };
+    let parsed = serde_json::from_str::<serde_json::Value>(&raw)?;
     let Some(obj) = parsed.as_object() else {
-        return PersistedStore::default();
+        return Err(PromptError::Corrupt(
+            "expected top-level JSON object".to_string(),
+        ));
     };
     let Some(arr) = obj.get("templates").and_then(|v| v.as_array()) else {
-        return PersistedStore::default();
+        return Err(PromptError::Corrupt(
+            "missing templates array in prompt store".to_string(),
+        ));
     };
 
     let mut templates = Vec::new();
@@ -323,11 +345,11 @@ fn read_store(data_dir: &Path) -> PersistedStore {
                 .collect()
         });
 
-    PersistedStore {
+    Ok(PersistedStore {
         version: 1,
         templates,
         pinned_built_ins,
-    }
+    })
 }
 
 fn write_store(data_dir: &Path, store: &PersistedStore) -> Result<(), PromptError> {
@@ -381,11 +403,12 @@ fn is_valid_custom_id(id: &str) -> bool {
 }
 
 pub fn list_prompt_templates(data_dir: &Path) -> Vec<PromptTemplate> {
-    let store = read_store(data_dir);
+    let _guard = PROMPTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let store = read_store(data_dir).unwrap_or_default();
     build_effective_list(&store)
 }
 
-pub fn save_prompt_template(
+fn save_prompt_template_locked(
     data_dir: &Path,
     input: SavePromptTemplateInput,
 ) -> Result<PromptTemplate, PromptError> {
@@ -398,7 +421,6 @@ pub fn save_prompt_template(
         }
         None => None,
     };
-    let category = input.category.unwrap_or_default();
 
     if input
         .id
@@ -408,7 +430,7 @@ pub fn save_prompt_template(
         return Err(PromptError::BuiltInReadOnly);
     }
 
-    let mut store = read_store(data_dir);
+    let mut store = read_store(data_dir)?;
     let now = now_millis();
 
     if let Some(ref raw_id) = input.id {
@@ -416,7 +438,9 @@ pub fn save_prompt_template(
         if !trimmed_id.is_empty() {
             if let Some(current) = store.templates.iter_mut().find(|t| t.id == trimmed_id) {
                 current.title = title;
-                current.category = category;
+                if let Some(cat) = input.category {
+                    current.category = cat;
+                }
                 if input.description.is_some() {
                     current.description = description;
                 }
@@ -445,7 +469,7 @@ pub fn save_prompt_template(
     let created = PromptTemplate {
         id,
         title,
-        category,
+        category: input.category.unwrap_or_default(),
         description,
         content,
         pinned: input.pinned.unwrap_or(false),
@@ -458,7 +482,16 @@ pub fn save_prompt_template(
     Ok(created)
 }
 
+pub fn save_prompt_template(
+    data_dir: &Path,
+    input: SavePromptTemplateInput,
+) -> Result<PromptTemplate, PromptError> {
+    let _guard = PROMPTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    save_prompt_template_locked(data_dir, input)
+}
+
 pub fn delete_prompt_template(data_dir: &Path, id: &str) -> Result<bool, PromptError> {
+    let _guard = PROMPTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let trimmed = id.trim();
     if trimmed.is_empty() {
         return Err(PromptError::Required {
@@ -468,7 +501,7 @@ pub fn delete_prompt_template(data_dir: &Path, id: &str) -> Result<bool, PromptE
     if trimmed.starts_with("builtin-") {
         return Err(PromptError::BuiltInCannotDelete);
     }
-    let mut store = read_store(data_dir);
+    let mut store = read_store(data_dir)?;
     let before = store.templates.len();
     store.templates.retain(|t| t.id != trimmed);
     if store.templates.len() == before {
@@ -479,19 +512,20 @@ pub fn delete_prompt_template(data_dir: &Path, id: &str) -> Result<bool, PromptE
 }
 
 pub fn duplicate_prompt_template(data_dir: &Path, id: &str) -> Result<PromptTemplate, PromptError> {
+    let _guard = PROMPTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let trimmed = id.trim();
     if trimmed.is_empty() {
         return Err(PromptError::Required {
             label: "Template ID",
         });
     }
-    let store = read_store(data_dir);
+    let store = read_store(data_dir)?;
     let source = build_effective_list(&store)
         .into_iter()
         .find(|t| t.id == trimmed)
         .ok_or(PromptError::NotFound)?;
 
-    save_prompt_template(
+    save_prompt_template_locked(
         data_dir,
         SavePromptTemplateInput {
             id: None,
@@ -509,13 +543,14 @@ pub fn toggle_pin_prompt_template(
     id: &str,
     pinned: Option<bool>,
 ) -> Result<PromptTemplate, PromptError> {
+    let _guard = PROMPTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let target_id = id.trim();
     if target_id.is_empty() {
         return Err(PromptError::Required {
             label: "Template ID",
         });
     }
-    let mut store = read_store(data_dir);
+    let mut store = read_store(data_dir)?;
     let built_ins = built_in_templates();
 
     if let Some(mut bi) = built_ins.into_iter().find(|t| t.id == target_id) {
@@ -667,6 +702,20 @@ mod tests {
 
         let recovered = list_prompt_templates(data.path());
         assert!(recovered.len() >= 6);
+        assert!(save_prompt_template(
+            data.path(),
+            SavePromptTemplateInput {
+                title: "Blocked".to_string(),
+                content: "Body".to_string(),
+                ..Default::default()
+            }
+        )
+        .is_err());
+        assert_eq!(
+            fs::read_to_string(prompts_dir.join("templates.json")).expect("read corrupt"),
+            "{broken json"
+        );
+        fs::remove_file(prompts_dir.join("templates.json")).expect("explicit remove");
 
         assert!(matches!(
             save_prompt_template(
@@ -770,5 +819,47 @@ mod tests {
             rendered,
             "File: src/app.ts | CWD: C:\\repo\nSel:\n{{diff}} literal\nDiff:\n+const x = 1\nUnknown: {{env}}"
         );
+    }
+
+    #[test]
+    fn corrupt_store_is_not_wiped_and_edit_with_none_category_preserves_existing() {
+        let corrupt = TempDir::new("locode-prompts-preserve-corrupt");
+        let path = store_file(corrupt.path());
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(&path, "{corrupt json").expect("write corrupt");
+        assert!(save_prompt_template(
+            corrupt.path(),
+            SavePromptTemplateInput {
+                title: "Test".to_string(),
+                content: "Body".to_string(),
+                ..Default::default()
+            }
+        )
+        .is_err());
+        assert_eq!(fs::read_to_string(&path).expect("read"), "{corrupt json");
+
+        let valid = TempDir::new("locode-prompts-keep-category");
+        let created = save_prompt_template(
+            valid.path(),
+            SavePromptTemplateInput {
+                title: "Arch".to_string(),
+                category: Some(PromptCategory::Architecture),
+                content: "Review design".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("create");
+        let edited = save_prompt_template(
+            valid.path(),
+            SavePromptTemplateInput {
+                id: Some(created.id.clone()),
+                title: "Arch v2".to_string(),
+                category: None,
+                content: "Review design v2".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("edit");
+        assert_eq!(edited.category, PromptCategory::Architecture);
     }
 }

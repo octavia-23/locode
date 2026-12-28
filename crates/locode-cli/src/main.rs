@@ -1056,26 +1056,40 @@ impl CommandExecutor for CliRuntime {
             };
         }
 
+        let already_staged = Command::new("git")
+            .args(["diff", "--cached", "--quiet"])
+            .current_dir(&cwd)
+            .stdin(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.code() == Some(1));
+        let has_tracked_unstaged = !already_staged
+            && Command::new("git")
+                .args(["diff", "--quiet"])
+                .current_dir(&cwd)
+                .stdin(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.code() == Some(1));
+        if !already_staged && !has_tracked_unstaged {
+            return CommandOutcome::Error {
+                message: "no staged or modified tracked changes to commit. Stage untracked files explicitly with `git add <file>` first.".to_string(),
+            };
+        }
+
         let commit_msg = match message.map(str::trim).filter(|s| !s.is_empty()) {
             Some(msg) => msg.to_string(),
             None => {
-                let diff_out = Command::new("git")
-                    .args(["diff", "HEAD"])
+                let diff_args: &[&str] = if already_staged {
+                    &["diff", "--cached"]
+                } else {
+                    &["diff"]
+                };
+                let diff_text = Command::new("git")
+                    .args(diff_args)
                     .current_dir(&cwd)
                     .stdin(Stdio::null())
-                    .output();
-                let diff_text = match diff_out {
-                    Ok(o) if o.status.success() && !o.stdout.is_empty() => {
-                        String::from_utf8_lossy(&o.stdout).to_string()
-                    }
-                    _ => Command::new("git")
-                        .args(["diff"])
-                        .current_dir(&cwd)
-                        .stdin(Stdio::null())
-                        .output()
-                        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-                        .unwrap_or_default(),
-                };
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                    .unwrap_or_default();
                 if let Err(err) = self.ensure_agent_loop() {
                     return CommandOutcome::Error {
                         message: format!("failed to generate commit message: {err}"),
@@ -1102,23 +1116,25 @@ impl CommandExecutor for CliRuntime {
             };
         }
 
-        let add = Command::new("git")
-            .args(["add", "."])
-            .current_dir(&cwd)
-            .output();
-        match add {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => {
-                return CommandOutcome::Error {
-                    message: format!(
-                        "git add failed: {}",
-                        String::from_utf8_lossy(&o.stderr).trim()
-                    ),
+        if !already_staged {
+            let add = Command::new("git")
+                .args(["add", "-u"])
+                .current_dir(&cwd)
+                .output();
+            match add {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
+                    return CommandOutcome::Error {
+                        message: format!(
+                            "git add -u failed: {}",
+                            String::from_utf8_lossy(&o.stderr).trim()
+                        ),
+                    }
                 }
-            }
-            Err(e) => {
-                return CommandOutcome::Error {
-                    message: format!("failed to run git add: {e}"),
+                Err(e) => {
+                    return CommandOutcome::Error {
+                        message: format!("failed to run git add -u: {e}"),
+                    }
                 }
             }
         }
@@ -1238,7 +1254,7 @@ impl CommandExecutor for CliRuntime {
     fn cmd_profile(&mut self, name: Option<&str>) -> CommandOutcome {
         let Some(raw) = name.map(str::trim).filter(|s| !s.is_empty()) else {
             let output = format!(
-                "\n  {}\n  {} {}\n  {} ultra-context (262K context, MoE 34)\n  {} performance   (32K context, MoE 24)\n  {} large-context (64K context, MoE 24)\n  {} balanced      (16K context, MoE 28)\n",
+                "\n  {}\n  {} {}\n  {} ultra-context (262K context, MoE 34)\n  {} performance   (32K context, MoE 24)\n  {} large-context (128K context, MoE 24)\n  {} balanced      (64K context, MoE 28)\n",
                 self.theme().strong("inference profiles"),
                 self.theme().muted("active:"),
                 self.theme().accent(format_profile_name(self.profile_name)),
@@ -1257,11 +1273,20 @@ impl CommandExecutor for CliRuntime {
         let cfg = resolve_profile_config(profile, None);
         self.profile_name = profile;
         self.context.num_ctx = Some(cfg.context_size as u32);
-        self.context.llama_config = Some(serde_json::json!({
-            "profileName": format_profile_name(profile),
-            "contextSize": cfg.context_size,
-            "nCpuMoe": cfg.n_cpu_moe,
-        }));
+        let mut merged = match self.context.llama_config.take() {
+            Some(serde_json::Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
+        merged.insert(
+            "profileName".to_string(),
+            serde_json::Value::String(format_profile_name(profile).to_string()),
+        );
+        merged.insert(
+            "contextSize".to_string(),
+            serde_json::json!(cfg.context_size),
+        );
+        merged.insert("nCpuMoe".to_string(), serde_json::json!(cfg.n_cpu_moe));
+        self.context.llama_config = Some(serde_json::Value::Object(merged));
         self.reset_agent_loop();
         CommandOutcome::Handled {
             output: self.renderer.format_success(&format!(
@@ -1513,8 +1538,8 @@ fn parse_profile_name(raw: &str) -> Result<InferenceProfileName, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "ultra-context" | "262k" => Ok(InferenceProfileName::UltraContext),
         "performance" => Ok(InferenceProfileName::Performance),
-        "large-context" | "64k" => Ok(InferenceProfileName::LargeContext),
-        "balanced" => Ok(InferenceProfileName::Balanced),
+        "large-context" | "128k" => Ok(InferenceProfileName::LargeContext),
+        "balanced" | "64k" => Ok(InferenceProfileName::Balanced),
         other => Err(format!(
             "unknown profile \"{other}\". Choose: ultra-context, performance, large-context, balanced."
         )),
@@ -2010,6 +2035,180 @@ mod tests {
         assert_eq!(captured.len(), 1);
         assert!(captured[0].contains("/v1/chat/completions"));
         assert!(captured[0].contains("Reply with a short greeting"));
+
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn profile_aliases_and_merge_preserve_existing_llama_config() {
+        assert_eq!(
+            parse_profile_name("128k").expect("128k"),
+            InferenceProfileName::LargeContext
+        );
+        assert_eq!(
+            parse_profile_name("64k").expect("64k"),
+            InferenceProfileName::Balanced
+        );
+        assert_eq!(
+            parse_profile_name("262k").expect("262k"),
+            InferenceProfileName::UltraContext
+        );
+        assert_eq!(
+            resolve_profile_config(InferenceProfileName::LargeContext, None).context_size,
+            131_072
+        );
+        assert_eq!(
+            resolve_profile_config(InferenceProfileName::Balanced, None).context_size,
+            65_536
+        );
+
+        // Exercise actual `cmd_profile` merge and display output.
+        let tmp = std::env::temp_dir().join(format!(
+            "locode-cli-profile-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let model_path = tmp.join("custom.gguf");
+        let server_path = tmp.join("llama-server.exe");
+        let cli = Cli::try_parse_from([
+            "locode",
+            "-p",
+            "llamacpp",
+            "-m",
+            "my-alias",
+            "--model-path",
+            model_path.to_str().expect("utf8 model"),
+            "--llama-server",
+            server_path.to_str().expect("utf8 server"),
+            "--port",
+            "19123",
+            "--no-auto-start",
+            "--profile",
+            "balanced",
+            "-d",
+            tmp.to_str().expect("utf8 tmp"),
+        ])
+        .expect("parse cli");
+        let mut rt = CliRuntime::from_cli(&cli).expect("runtime init");
+        match rt.cmd_profile(None) {
+            CommandOutcome::Handled { output } => {
+                assert!(output.contains("128K context"), "output: {output}");
+                assert!(output.contains("64K context"), "output: {output}");
+            }
+            other => panic!("unexpected listing outcome: {other:?}"),
+        }
+        assert!(matches!(
+            rt.cmd_profile(Some("128k")),
+            CommandOutcome::Handled { .. }
+        ));
+        let cfg = rt.context.llama_config.as_ref().expect("llama_config");
+        assert_eq!(
+            cfg.get("profileName").and_then(|v| v.as_str()),
+            Some("large-context")
+        );
+        assert_eq!(
+            cfg.get("contextSize").and_then(|v| v.as_u64()),
+            Some(131_072)
+        );
+        assert_eq!(cfg.get("nCpuMoe").and_then(|v| v.as_u64()), Some(24));
+        // Existing fields MUST be preserved across profile switches.
+        assert_eq!(
+            cfg.get("modelPath").and_then(|v| v.as_str()),
+            Some(tmp.join("custom.gguf").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            cfg.get("modelAlias").and_then(|v| v.as_str()),
+            Some("my-alias")
+        );
+        assert_eq!(
+            cfg.get("serverPath").and_then(|v| v.as_str()),
+            Some(tmp.join("llama-server.exe").to_string_lossy().as_ref())
+        );
+        assert_eq!(cfg.get("port").and_then(|v| v.as_u64()), Some(19123));
+        assert_eq!(cfg.get("autoStart").and_then(|v| v.as_bool()), Some(false));
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cmd_commit_respects_staged_changes_and_never_adds_untracked_secrets() {
+        let tmp = std::env::temp_dir().join(format!(
+            "locode-cli-commit-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&tmp)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(tmp.join("a.txt"), "v1\n").expect("write a");
+        std::fs::write(tmp.join("b.txt"), "v1\n").expect("write b");
+        git(&["add", "a.txt", "b.txt"]);
+        git(&["commit", "-m", "initial"]);
+
+        let cli = Cli::try_parse_from([
+            "locode",
+            "-p",
+            "llamacpp",
+            "-m",
+            "test-local",
+            "--port",
+            "19124",
+            "--no-auto-start",
+            "-d",
+            tmp.to_str().expect("utf8 tmp"),
+        ])
+        .expect("parse cli");
+        let mut rt = CliRuntime::from_cli(&cli).expect("runtime init");
+
+        // 1. Untracked-only file must error and NOT be committed.
+        std::fs::write(tmp.join(".env"), "SECRET=123\n").expect("write .env");
+        assert!(matches!(
+            rt.cmd_commit(Some("should fail")),
+            CommandOutcome::Error { .. }
+        ));
+
+        // 2. Staged a.txt + unstaged b.txt + untracked .env -> commits ONLY a.txt.
+        std::fs::write(tmp.join("a.txt"), "v2\n").expect("update a");
+        std::fs::write(tmp.join("b.txt"), "v2\n").expect("update b");
+        git(&["add", "a.txt"]);
+        assert!(matches!(
+            rt.cmd_commit(Some("commit only staged")),
+            CommandOutcome::Handled { .. }
+        ));
+        let files_in_commit = git(&["show", "--name-only", "--pretty=format:"]);
+        assert_eq!(files_in_commit.trim(), "a.txt");
+        assert!(git(&["status", "--porcelain"]).contains(".env"));
+        assert!(git(&["status", "--porcelain"]).contains("b.txt"));
+
+        // 3. Tracked unstaged b.txt + untracked .env -> commits b.txt via `git add -u`, NOT .env.
+        assert!(matches!(
+            rt.cmd_commit(Some("commit tracked only")),
+            CommandOutcome::Handled { .. }
+        ));
+        let files_in_commit2 = git(&["show", "--name-only", "--pretty=format:"]);
+        assert_eq!(files_in_commit2.trim(), "b.txt");
+        assert!(git(&["status", "--porcelain"]).contains(".env"));
 
         rt.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);

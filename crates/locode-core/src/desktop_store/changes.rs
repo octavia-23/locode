@@ -1420,9 +1420,7 @@ pub fn accept_or_reject_hunk(
                 mtime_ms: None,
             },
         )?;
-        if current_check.status != ExternalStatusKind::Unchanged
-            && context.expected_current_hash.is_some()
-        {
+        if current_check.status != ExternalStatusKind::Unchanged {
             return Err(ChangesError::Conflict(
                 "File changed externally. Newer work has been kept.".into(),
             ));
@@ -2351,5 +2349,45 @@ mod tests {
             },
         )
         .is_err());
+
+        // Pure create must reject when target file already exists externally,
+        // even if expected_current_hash is None.
+        fs::write(root.join("extern.txt"), "user work\n").expect("write extern");
+        assert!(matches!(
+            accept_or_reject_hunk(
+                root,
+                "extern.txt",
+                "h0-create-conflict",
+                HunkDecision::Accept,
+                &HunkApplyContext {
+                    before: None,
+                    after: Some("agent content\n".into()),
+                    expected_current_hash: None,
+                },
+            ),
+            Err(ChangesError::Conflict(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(root.join("extern.txt")).expect("read extern"),
+            "user work\n"
+        );
+
+        // Pure delete must reject when file was modified externally,
+        // even if expected_current_hash is None.
+        assert!(matches!(
+            accept_or_reject_hunk(
+                root,
+                "extern.txt",
+                "h0-delete-conflict",
+                HunkDecision::Accept,
+                &HunkApplyContext {
+                    before: Some("stale content\n".into()),
+                    after: None,
+                    expected_current_hash: None,
+                },
+            ),
+            Err(ChangesError::Conflict(_))
+        ));
+        assert!(root.join("extern.txt").exists());
     }
 }

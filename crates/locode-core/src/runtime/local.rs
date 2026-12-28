@@ -63,7 +63,8 @@ use crate::runtime::sysmem::get_system_memory;
 const LIST_DEVICES_TIMEOUT: Duration = Duration::from_secs(15);
 const HELP_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const PROPS_TIMEOUT: Duration = Duration::from_secs(2);
-const DOWNLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_DOWNLOAD_RETRIES: u32 = 2;
 
 static DEVICE_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -621,13 +622,34 @@ pub fn account_for_table(
     if !has_ngram {
         return;
     }
-    let explicit_eager = extra_args.iter().any(|a| {
-        EAGER_LZM_RE.is_match(a)
+    let explicit_eager = extra_args.iter().enumerate().any(|(i, a)| {
+        let lower = a.to_ascii_lowercase();
+        if EAGER_LZM_RE.is_match(a)
             || EAGER_MMAP_RE.is_match(a)
-            || (a.starts_with("-lm=") || a.starts_with("--load-mode=")) && !EAGER_LM_RE.is_match(a)
+            || (lower.starts_with("-lm=") || lower.starts_with("--load-mode="))
+                && !EAGER_LM_RE.is_match(a)
+        {
+            return true;
+        }
+        if (lower == "-lzm" || lower == "--lazy-mode")
+            && extra_args
+                .get(i + 1)
+                .is_some_and(|v| v.eq_ignore_ascii_case("off"))
+        {
+            return true;
+        }
+        if (lower == "-lm" || lower == "--load-mode")
+            && extra_args.get(i + 1).is_some_and(|v| {
+                let vl = v.to_ascii_lowercase();
+                !vl.starts_with("mmap") && !vl.starts_with("auto")
+            })
+        {
+            return true;
+        }
+        false
     });
-    let unsupported_custom =
-        server_path.is_some() && !caps.and_then(|c| c.lazy_mode).unwrap_or(false);
+    let unsupported_custom = caps.and_then(|c| c.lazy_mode) == Some(false)
+        || (server_path.is_some() && !caps.and_then(|c| c.lazy_mode).unwrap_or(false));
     arch.eager_table = Some(explicit_eager || unsupported_custom);
 }
 
@@ -776,13 +798,18 @@ pub async fn download_model_parts(
                         return Err(LocalModelError::Aborted);
                     }
                     let attempt_res = async {
-                        let mut req = client.get(&url).timeout(DOWNLOAD_REQUEST_TIMEOUT);
+                        let mut req = client.get(&url);
                         if start > 0 {
                             req = req.header(reqwest::header::RANGE, format!("bytes={start}-"));
                         }
                         let res = tokio::select! {
                             _ = cancel.cancelled() => return Err(LocalModelError::Aborted),
-                            r = req.send() => r?,
+                            r = tokio::time::timeout(DOWNLOAD_CONNECT_TIMEOUT, req.send()) => {
+                                r.map_err(|_| LocalModelError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    format!("Connection timed out downloading {canonical_name}"),
+                                )))??
+                            }
                         };
                         let status = res.status().as_u16();
                         let append = if status == 200 && start > 0 {
@@ -814,7 +841,12 @@ pub async fn download_model_parts(
                         let mut stream = res.bytes_stream();
                         while let Some(chunk_res) = tokio::select! {
                             _ = cancel.cancelled() => return Err(LocalModelError::Aborted),
-                            next = stream.next() => next,
+                            next = tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, stream.next()) => {
+                                next.map_err(|_| LocalModelError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    format!("Download stalled while receiving {canonical_name}"),
+                                )))?
+                            }
                         } {
                             let chunk = chunk_res?;
                             if chunk.is_empty() {
@@ -1042,6 +1074,9 @@ pub struct LocalModelController {
     data_dir: PathBuf,
     bundled_server: PathBuf,
     runtime: Arc<LlamaCppRuntime>,
+    /// Serializes concurrent `activate()` calls so loads never race each other.
+    activate_lock: tokio::sync::Mutex<()>,
+    /// Lock order invariant: ALWAYS acquire `active` before `active_strata`.
     active: Mutex<Option<ActiveModelInfo>>,
     active_strata: Mutex<Option<Arc<StrataServerProcess>>>,
     model_architectures: Mutex<BTreeMap<String, GgufArchitectureHint>>,
@@ -1069,6 +1104,7 @@ impl LocalModelController {
             data_dir,
             bundled_server,
             runtime,
+            activate_lock: tokio::sync::Mutex::new(()),
             active: Mutex::new(None),
             active_strata: Mutex::new(None),
             model_architectures: Mutex::new(BTreeMap::new()),
@@ -1138,9 +1174,22 @@ impl LocalModelController {
     }
 
     pub fn server_exited(&self) -> bool {
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_some() && !self.runtime.get_status().is_running {
-            *guard = None;
+        let mut a_guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref info) = *a_guard else {
+            return false;
+        };
+        let is_running = if info.engine == Some(InferenceEngineId::Strata) {
+            let s_guard = self.active_strata.lock().unwrap_or_else(|e| e.into_inner());
+            s_guard
+                .as_deref()
+                .is_some_and(StrataServerProcess::is_running)
+        } else {
+            self.runtime.get_status().is_running
+        };
+        if !is_running {
+            *a_guard = None;
+            let mut s_guard = self.active_strata.lock().unwrap_or_else(|e| e.into_inner());
+            *s_guard = None;
             return true;
         }
         false
@@ -1331,6 +1380,7 @@ impl LocalModelController {
         requested_mmproj: Option<Option<&str>>,
         requested_engine: Option<&EngineConfig>,
     ) -> Result<usize, LocalModelError> {
+        let _activate_guard = self.activate_lock.lock().await;
         let p = Path::new(model_path);
         if !p.is_absolute() {
             return Err(LocalModelError::InvalidPath);
@@ -1648,9 +1698,10 @@ impl LocalModelController {
                     recovery_attempts: Some(1),
                 };
                 {
+                    // Enforce `active` -> `active_strata` lock order matching `active_model()`.
+                    let mut a_guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
                     let mut s_guard = self.active_strata.lock().unwrap_or_else(|e| e.into_inner());
                     *s_guard = Some(Arc::new(proc));
-                    let mut a_guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
                     *a_guard = Some(info);
                 }
                 let _ = record_metric(
@@ -1810,7 +1861,7 @@ impl LocalModelController {
                     fit_off: step.fit_off,
                     spec_type: step.spec_type,
                     spec_draft_max: step.spec_draft_max,
-                    tensor_overrides: None,
+                    tensor_overrides: step.tensor_overrides.clone(),
                 },
                 &crate::runtime::autotune::RuntimeExtraArgFlags {
                     has_extra_batch: crate::runtime::autotune::has_flag(
@@ -1893,6 +1944,7 @@ impl LocalModelController {
                     cache_type_v: Some(map_catalog_kv_to_profile(step.cache_type_v)),
                     extra_args: Some(merged_extra),
                     context_size: Some(step.context_size as u64),
+                    flash_attention: Some(use_fa),
                     mmproj_path: mmproj_str.clone(),
                     reasoning: Some(if engine.reasoning_budget == 0 {
                         ReasoningMode::Off
@@ -2689,5 +2741,91 @@ mod tests {
         };
         ctrl.shared_runtime().update_config(|c| c.port = 18082);
         assert_eq!(from_factory.get_api_base(), "http://127.0.0.1:18082/v1");
+    }
+
+    #[test]
+    fn account_for_table_handles_two_token_flags_and_lazy_mode_false_on_default_binary() {
+        let mut arch = GgufArchitectureInfo {
+            layout: Some(crate::runtime::tensors::TensorLayout {
+                groups: BTreeMap::from([("ngram".to_string(), 5_000_000_000u64)]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // Explicit lazy_mode == Some(false) must mark eager even when server_path is None.
+        let caps = ServerCapabilities {
+            lazy_mode: Some(false),
+            ..Default::default()
+        };
+        account_for_table(&mut arch, &[], None, Some(&caps));
+        assert_eq!(arch.eager_table, Some(true));
+
+        // Two-token forms: -lzm off and --load-mode read.
+        account_for_table(
+            &mut arch,
+            &["-lzm".to_string(), "off".to_string()],
+            None,
+            None,
+        );
+        assert_eq!(arch.eager_table, Some(true));
+
+        account_for_table(
+            &mut arch,
+            &["--load-mode".to_string(), "read".to_string()],
+            None,
+            None,
+        );
+        assert_eq!(arch.eager_table, Some(true));
+
+        account_for_table(
+            &mut arch,
+            &["--load-mode".to_string(), "mmap".to_string()],
+            None,
+            None,
+        );
+        assert_eq!(arch.eager_table, Some(false));
+
+        // Uppercase equals forms must also mark eager.
+        account_for_table(&mut arch, &["-LM=read".to_string()], None, None);
+        assert_eq!(arch.eager_table, Some(true));
+        account_for_table(&mut arch, &["--LOAD-MODE=read".to_string()], None, None);
+        assert_eq!(arch.eager_table, Some(true));
+    }
+
+    #[test]
+    fn server_exited_does_not_falsely_clear_strata_without_running_llamacpp() {
+        let dir = TempDir::new("strata-exited");
+        let ctrl = LocalModelController::new(dir.0.clone(), dir.0.join("missing.exe"));
+        // Seed an active Strata entry with no live StrataServerProcess -> must clear and return true.
+        *ctrl.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveModelInfo {
+            engine: Some(InferenceEngineId::Strata),
+            path: "C:\\model.gguf".to_string(),
+            name: "test".to_string(),
+            backend: "cuda".to_string(),
+            context: 8192,
+            requested_context: None,
+            mmproj: None,
+            vision: false,
+            thinking_caps: ThinkingCaps::default(),
+            engine_key: String::new(),
+            kv_cache: "f16".to_string(),
+            auto_kv: true,
+            n_gpu_layers: None,
+            cpu_moe_layers: None,
+            batch_size: None,
+            ubatch_size: None,
+            threads: None,
+            flash_attn: None,
+            server_path: None,
+            strategy: None,
+            optimization_mode: None,
+            memory_estimate: None,
+            hardware_fingerprint: None,
+            restored_from_last_good: None,
+            recovery_attempts: None,
+        });
+        assert!(ctrl.server_exited());
+        assert!(ctrl.active_model().is_none());
     }
 }

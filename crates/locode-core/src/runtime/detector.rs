@@ -16,24 +16,36 @@ use tokio::process::Command;
 use crate::config::home_dir;
 use crate::runtime::job::assign_tokio_kill_on_close;
 
-static TURBO4_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)turbo4|turboquant").expect("static regex"));
-static CPU_MOE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)--n-cpu-moe|-ncmoe").expect("static regex"));
-static FLASH_ATTN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)--flash-attn|-fa").expect("static regex"));
+static TURBO4_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)(?:^|[\s,=\[])(?:turbo4|turboquant)(?:$|[\s,\]\|])").expect("static regex")
+});
+static CPU_MOE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)(?:^|[\s,])(?:--n-cpu-moe|-ncmoe)(?:$|[\s,=])").expect("static regex")
+});
+static FLASH_ATTN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)(?:^|[\s,])(?:--flash-attn|-fa)(?:$|[\s,=])").expect("static regex")
+});
 static NO_MMAP_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)--no-mmap").expect("static regex"));
+    LazyLock::new(|| Regex::new(r"(?im)(?:^|[\s,])--no-mmap(?:$|[\s,=])").expect("static regex"));
 static MLOCK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)--mlock").expect("static regex"));
+    LazyLock::new(|| Regex::new(r"(?im)(?:^|[\s,])--mlock(?:$|[\s,=])").expect("static regex"));
 static JINJA_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)--jinja").expect("static regex"));
-static CACHE_REUSE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)--cache-reuse").expect("static regex"));
-static FIT_OFF_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)--fit\b|-fit\b").expect("static regex"));
-static REASONING_FORMAT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)--reasoning-format").expect("static regex"));
+    LazyLock::new(|| Regex::new(r"(?im)(?:^|[\s,])--jinja(?:$|[\s,=])").expect("static regex"));
+static CACHE_REUSE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)(?:^|[\s,])--cache-reuse(?:$|[\s,=])").expect("static regex")
+});
+static CACHE_TYPE_K_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)(?:^|[\s,])(?:--cache-type-k|-ctk)(?:$|[\s,=])").expect("static regex")
+});
+static CACHE_TYPE_V_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)(?:^|[\s,])(?:--cache-type-v|-ctv)(?:$|[\s,=])").expect("static regex")
+});
+static FIT_OFF_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)(?:^|[\s,])(?:--fit|-fit)(?:$|[\s,=])").expect("static regex")
+});
+static REASONING_FORMAT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)(?:^|[\s,])--reasoning-format(?:$|[\s,=])").expect("static regex")
+});
 
 const HELP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -42,6 +54,10 @@ const HELP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 #[serde(rename_all = "camelCase")]
 pub struct BinaryFlagSupport {
     pub supports_turbo4: bool,
+    #[serde(default)]
+    pub supports_cache_type_k: bool,
+    #[serde(default)]
+    pub supports_cache_type_v: bool,
     pub supports_cpu_moe: bool,
     pub supports_flash_attn: bool,
     pub supports_no_mmap: bool,
@@ -53,18 +69,21 @@ pub struct BinaryFlagSupport {
 }
 
 impl Default for BinaryFlagSupport {
-    /// Conservative all-true defaults matching TS `checkFlagSupport` catch fallback.
+    /// Conservative all-false defaults on probe failure so optional/custom flags
+    /// are never blindly passed to incompatible binaries.
     fn default() -> Self {
         Self {
-            supports_turbo4: true,
-            supports_cpu_moe: true,
-            supports_flash_attn: true,
-            supports_no_mmap: true,
-            supports_mlock: true,
-            supports_jinja: true,
-            supports_cache_reuse: true,
-            supports_fit_off: true,
-            supports_reasoning_format: true,
+            supports_turbo4: false,
+            supports_cache_type_k: false,
+            supports_cache_type_v: false,
+            supports_cpu_moe: false,
+            supports_flash_attn: false,
+            supports_no_mmap: false,
+            supports_mlock: false,
+            supports_jinja: false,
+            supports_cache_reuse: false,
+            supports_fit_off: false,
+            supports_reasoning_format: false,
         }
     }
 }
@@ -184,6 +203,8 @@ impl RuntimeDetector {
     pub fn parse_flag_support(help_text: &str) -> BinaryFlagSupport {
         BinaryFlagSupport {
             supports_turbo4: TURBO4_RE.is_match(help_text),
+            supports_cache_type_k: CACHE_TYPE_K_RE.is_match(help_text),
+            supports_cache_type_v: CACHE_TYPE_V_RE.is_match(help_text),
             supports_cpu_moe: CPU_MOE_RE.is_match(help_text),
             supports_flash_attn: FLASH_ATTN_RE.is_match(help_text),
             supports_no_mmap: NO_MMAP_RE.is_match(help_text),
@@ -333,6 +354,7 @@ mod tests {
     fn parse_flag_support_detects_present_and_absent_flags() {
         let full = "\
 --cache-type-k turbo4
+--cache-type-v q8_0
 --n-cpu-moe N
 --flash-attn [on|off]
 --no-mmap
@@ -344,6 +366,8 @@ mod tests {
 ";
         let flags = RuntimeDetector::parse_flag_support(full);
         assert!(flags.supports_turbo4);
+        assert!(flags.supports_cache_type_k);
+        assert!(flags.supports_cache_type_v);
         assert!(flags.supports_cpu_moe);
         assert!(flags.supports_flash_attn);
         assert!(flags.supports_no_mmap);
@@ -353,9 +377,17 @@ mod tests {
         assert!(flags.supports_fit_off);
         assert!(flags.supports_reasoning_format);
 
+        let stock_kv = "-ctk, --cache-type-k TYPE\n-ctv, --cache-type-v TYPE\n";
+        let stock = RuntimeDetector::parse_flag_support(stock_kv);
+        assert!(!stock.supports_turbo4);
+        assert!(stock.supports_cache_type_k);
+        assert!(stock.supports_cache_type_v);
+
         let minimal = "--jinja\n--port N\n";
         let limited = RuntimeDetector::parse_flag_support(minimal);
         assert!(!limited.supports_turbo4);
+        assert!(!limited.supports_cache_type_k);
+        assert!(!limited.supports_cache_type_v);
         assert!(!limited.supports_cpu_moe);
         assert!(!limited.supports_flash_attn);
         assert!(!limited.supports_no_mmap);
@@ -364,6 +396,13 @@ mod tests {
         assert!(!limited.supports_cache_reuse);
         assert!(!limited.supports_fit_off);
         assert!(!limited.supports_reasoning_format);
+
+        // False-positive boundary checks:
+        let decoys = "-fallback\ndefault\n--fast\n--family\n-ncmoeX\n--fit-foo\n--jinja-ext\n--cache-type-k-mode\n--reasoning-format-extra\n";
+        assert_eq!(
+            RuntimeDetector::parse_flag_support(decoys),
+            BinaryFlagSupport::default()
+        );
     }
 
     #[tokio::test]
@@ -371,5 +410,9 @@ mod tests {
         let missing = Path::new("C:\\nonexistent-locode-dir\\llama-server.exe");
         let flags = RuntimeDetector::check_flag_support(missing).await;
         assert_eq!(flags, BinaryFlagSupport::default());
+        assert!(!flags.supports_turbo4);
+        assert!(!flags.supports_cache_type_k);
+        assert!(!flags.supports_flash_attn);
+        assert!(!flags.supports_jinja);
     }
 }

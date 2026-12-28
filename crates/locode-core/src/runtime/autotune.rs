@@ -382,6 +382,8 @@ pub struct RecoveryAttempt {
     pub spec_type: Option<SpeculativeMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spec_draft_max: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tensor_overrides: Option<Vec<String>>,
     pub strategy: OffloadStrategy,
     pub auto_kv: bool,
     pub label: String,
@@ -1647,8 +1649,13 @@ fn is_dedicated_name(name: &str) -> bool {
 }
 
 fn attempt_signature(a: &RecoveryAttempt) -> String {
+    let ot_sig = a
+        .tensor_overrides
+        .as_deref()
+        .map(|v| v.join(";"))
+        .unwrap_or_default();
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         a.backend,
         a.n_gpu_layers,
         a.cpu_moe_layers.unwrap_or(0),
@@ -1657,7 +1664,8 @@ fn attempt_signature(a: &RecoveryAttempt) -> String {
         a.cache_type_v.map_or("f16", KvType::as_str),
         a.batch_size,
         a.ubatch_size,
-        if a.flash_attn { "fa1" } else { "fa0" }
+        if a.flash_attn { "fa1" } else { "fa0" },
+        ot_sig
     )
 }
 
@@ -1773,7 +1781,7 @@ pub fn build_recovery_ladder(input: &BuildRecoveryLadderInput<'_>) -> Vec<Recove
         } else {
             None
         };
-        let estimate = estimate_load_memory(&MemoryEstimateInput {
+        let mut estimate = estimate_load_memory(&MemoryEstimateInput {
             model_size_bytes: input.model_size_bytes as f64,
             context_size: candidate.context_size,
             cache_type_k: candidate.cache_type_k.map(|k| k.as_str().to_string()),
@@ -1835,6 +1843,13 @@ pub fn build_recovery_ladder(input: &BuildRecoveryLadderInput<'_>) -> Vec<Recove
             if candidate.spec_draft_max.is_none() {
                 candidate.spec_draft_max = dm;
             }
+        }
+        if candidate.tensor_overrides.is_some()
+            && candidate.estimate.strategy == OffloadStrategy::PartialGpu
+            && candidate.estimate.total_layers > 0
+        {
+            // Keep precomputed tensor-spill estimate provided by the caller.
+            estimate = candidate.estimate.clone();
         }
         candidate.estimate = estimate;
 
@@ -1935,6 +1950,7 @@ pub fn build_recovery_ladder(input: &BuildRecoveryLadderInput<'_>) -> Vec<Recove
             fit_off: lkg.fit_off,
             spec_type: None,
             spec_draft_max: None,
+            tensor_overrides: None,
             strategy: lkg.strategy.unwrap_or(OffloadStrategy::FullGpu),
             auto_kv: lkg.auto_kv.unwrap_or(false),
             label: format!(
@@ -2009,6 +2025,7 @@ pub fn build_recovery_ladder(input: &BuildRecoveryLadderInput<'_>) -> Vec<Recove
                 fit_off: None,
                 spec_type: None,
                 spec_draft_max: None,
+                tensor_overrides: None,
                 strategy: OffloadStrategy::CpuOnly,
                 auto_kv: !has_explicit_kv && kv_k.is_some(),
                 label: format!("CPU ({}K)", (context_size as f64 / 1024.0).round() as usize),
@@ -2167,6 +2184,7 @@ pub fn build_recovery_ladder(input: &BuildRecoveryLadderInput<'_>) -> Vec<Recove
                         fit_off: None,
                         spec_type: None,
                         spec_draft_max: None,
+                        tensor_overrides: None,
                         strategy: OffloadStrategy::MoeHybrid,
                         auto_kv: !has_explicit_kv,
                         label: format!(
@@ -2207,6 +2225,7 @@ pub fn build_recovery_ladder(input: &BuildRecoveryLadderInput<'_>) -> Vec<Recove
                 fit_off: None,
                 spec_type: None,
                 spec_draft_max: None,
+                tensor_overrides: None,
                 strategy: OffloadStrategy::FullGpu,
                 auto_kv: kv.auto,
                 label: format!(
@@ -2314,6 +2333,7 @@ pub fn build_recovery_ladder(input: &BuildRecoveryLadderInput<'_>) -> Vec<Recove
                         fit_off: None,
                         spec_type: None,
                         spec_draft_max: None,
+                        tensor_overrides: None,
                         strategy: OffloadStrategy::MoeHybrid,
                         auto_kv: !has_explicit_kv,
                         label: format!(
@@ -2339,6 +2359,66 @@ pub fn build_recovery_ladder(input: &BuildRecoveryLadderInput<'_>) -> Vec<Recove
                 } else {
                     probe_kv_v
                 };
+                if !probe_est.is_moe {
+                    let is_dedicated = if Some(backend.as_str()) == input.detected_device.as_deref()
+                    {
+                        input.detected_total_vram > 0.0
+                    } else {
+                        input
+                            .detected_devices
+                            .iter()
+                            .find(|d| d.id == *backend)
+                            .is_some_and(|d| is_dedicated_name(&d.name))
+                    };
+                    if let Some(spill) = resolve_dense_tensor_spill(
+                        &probe_est,
+                        input.arch.as_ref(),
+                        preset.gpu_offload_bias,
+                        is_dedicated,
+                        caps,
+                        has_explicit_layers,
+                        flags.has_extra_override_tensor,
+                    ) {
+                        let spill_est = apply_tensor_override_estimate(
+                            &probe_est,
+                            &spill,
+                            input.available_ram_mb,
+                            free_dedicated_mb,
+                        );
+                        push_attempt(RecoveryAttempt {
+                            backend: backend.clone(),
+                            server_path: None,
+                            n_gpu_layers: layers_total,
+                            cpu_moe_layers: None,
+                            context_size,
+                            cache_type_k: kv_k,
+                            cache_type_v: kv_v,
+                            batch_size: base_batch.min(512),
+                            ubatch_size: base_ubatch.min(128),
+                            threads,
+                            flash_attn: probe_fa.enabled,
+                            cache_reuse: None,
+                            lazy_mode: None,
+                            load_mode: None,
+                            no_repack: None,
+                            cache_ram: None,
+                            fit_off: None,
+                            spec_type: None,
+                            spec_draft_max: None,
+                            tensor_overrides: Some(to_override_rules(&spill.args)),
+                            strategy: OffloadStrategy::PartialGpu,
+                            auto_kv: !has_explicit_kv,
+                            label: format!(
+                                "{backend} tensor-spill ({}/{} FFN→CPU, {}K)",
+                                spill.spilled_layers.len(),
+                                layers_total,
+                                (context_size as f64 / 1024.0).round() as usize
+                            ),
+                            source: RecoverySource::PartialOffload,
+                            estimate: spill_est,
+                        });
+                    }
+                }
                 push_attempt(RecoveryAttempt {
                     backend: backend.clone(),
                     server_path: None,
@@ -2359,6 +2439,7 @@ pub fn build_recovery_ladder(input: &BuildRecoveryLadderInput<'_>) -> Vec<Recove
                     fit_off: None,
                     spec_type: None,
                     spec_draft_max: None,
+                    tensor_overrides: None,
                     strategy: OffloadStrategy::PartialGpu,
                     auto_kv: !has_explicit_kv,
                     label: format!(
@@ -2390,6 +2471,7 @@ pub fn build_recovery_ladder(input: &BuildRecoveryLadderInput<'_>) -> Vec<Recove
                         fit_off: None,
                         spec_type: None,
                         spec_draft_max: None,
+                        tensor_overrides: None,
                         strategy: OffloadStrategy::PartialGpu,
                         auto_kv: !has_explicit_kv,
                         label: format!(
@@ -2450,6 +2532,7 @@ pub fn build_recovery_ladder(input: &BuildRecoveryLadderInput<'_>) -> Vec<Recove
                     fit_off: None,
                     spec_type: None,
                     spec_draft_max: None,
+                    tensor_overrides: None,
                     strategy: OffloadStrategy::PartialGpu,
                     auto_kv: !has_explicit_kv,
                     label: format!(
@@ -3144,5 +3227,70 @@ mod tests {
             ..base
         };
         assert!(!is_lkg_degraded(&healthy, 36, false, false, None, 131_072));
+    }
+
+    #[test]
+    fn recovery_ladder_dense_partial_keeps_both_tensor_spill_and_layer_split_fallbacks() {
+        let caps = ServerCapabilities {
+            flash_attn: true,
+            n_cpu_moe: true,
+            override_tensor: true,
+            ..Default::default()
+        };
+        let engine = normalize_engine_config(Some(&EngineConfig {
+            optimization_mode: Some(OptimizationMode::Balanced),
+            ..Default::default()
+        }));
+        let ladder = build_recovery_ladder(&BuildRecoveryLadderInput {
+            backends: vec!["CUDA0".to_string(), "cpu".to_string()],
+            detected_device: Some("CUDA0".to_string()),
+            detected_devices: vec![HardwareDeviceInfo {
+                id: "CUDA0".to_string(),
+                name: "NVIDIA RTX 4060".to_string(),
+                total_mb: 8192.0,
+                free_mb: 7200.0,
+                server_path: None,
+            }],
+            detected_free_vram: 7200.0,
+            detected_total_vram: 8192.0,
+            total_ram_mb: 32768.0,
+            available_ram_mb: 24000.0,
+            commit_free_mb: Some(24000.0),
+            is_unified_memory: false,
+            logical_cores: 16,
+            target_context: 16384,
+            requested_context: Some(16384),
+            model_size_bytes: 9 * 1024 * 1024 * 1024,
+            mmproj_size_bytes: None,
+            arch: Some(dense_4b_arch()),
+            engine: &engine,
+            last_known_good: None,
+            capabilities: Some(&caps),
+        });
+        let spill_steps: Vec<_> = ladder
+            .iter()
+            .filter(|a| a.backend == "CUDA0" && a.tensor_overrides.is_some())
+            .collect();
+        let partial_fallbacks: Vec<_> = ladder
+            .iter()
+            .filter(|a| {
+                a.backend == "CUDA0"
+                    && a.strategy == OffloadStrategy::PartialGpu
+                    && a.tensor_overrides.is_none()
+            })
+            .collect();
+        assert!(
+            !spill_steps.is_empty(),
+            "expected dense tensor-spill attempt: {ladder:?}"
+        );
+        assert!(spill_steps[0].label.contains("tensor-spill"));
+        assert!(spill_steps[0].estimate.gpu_required_mb < 8192.0);
+        assert!(
+            partial_fallbacks.len() >= 2,
+            "expected both safe_layers and half layer-split fallbacks preserved: {ladder:?}"
+        );
+        assert!(partial_fallbacks
+            .iter()
+            .all(|a| a.n_gpu_layers < 36 && a.n_gpu_layers > 0));
     }
 }

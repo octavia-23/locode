@@ -846,8 +846,15 @@ pub fn estimate_load_memory(input: &MemoryEstimateInput) -> MemoryEstimate {
         }
     }
 
-    let fits_gpu = !is_dedicated_gpu || effective_layers == 0 || gpu_required_mb <= usable_vram_mb;
-    let fits_ram = cpu_required_mb <= usable_ram_mb;
+    let (mut gpu_required_mb, mut cpu_required_mb, mut gpu_weights_mb, mut cpu_weights_mb) = (
+        gpu_required_mb,
+        cpu_required_mb,
+        gpu_weights_mb,
+        cpu_weights_mb,
+    );
+    let mut fits_gpu =
+        !is_dedicated_gpu || effective_layers == 0 || gpu_required_mb <= usable_vram_mb;
+    let mut fits_ram = cpu_required_mb <= usable_ram_mb;
 
     let strategy = if !is_dedicated_gpu || effective_layers == 0 {
         OffloadStrategy::CpuOnly
@@ -868,6 +875,16 @@ pub fn estimate_load_memory(input: &MemoryEstimateInput) -> MemoryEstimate {
     let explanation: String;
 
     if strategy == OffloadStrategy::MoeHybrid && explicit_cpu_moe == 0 && moe_hybrid_viable {
+        let cpu_expert_mb = spill(recommended_cpu_moe_layers);
+        let gpu_expert_mb = (estimated_expert_mb - cpu_expert_mb).max(0.0);
+        gpu_weights_mb =
+            round1((estimated_attention_mb - host_embedding_mb + gpu_expert_mb).max(0.0));
+        cpu_weights_mb = round1((cpu_expert_mb + host_embedding_mb).max(0.0));
+        gpu_required_mb = moe_hybrid_gpu_mb;
+        cpu_required_mb = moe_hybrid_cpu_mb;
+        fits_gpu = moe_hybrid_gpu_mb <= usable_vram_mb;
+        fits_ram = moe_hybrid_cpu_mb <= usable_ram_mb;
+
         let gpu_util = if usable_vram_mb > 0.0 {
             moe_hybrid_gpu_mb / usable_vram_mb
         } else {
@@ -878,10 +895,16 @@ pub fn estimate_load_memory(input: &MemoryEstimateInput) -> MemoryEstimate {
         } else {
             0.0
         };
-        let within_headroom =
-            moe_hybrid_gpu_mb <= usable_vram_mb && moe_hybrid_cpu_mb <= usable_ram_mb;
+        let within_headroom = fits_gpu && fits_ram;
         if !within_headroom {
-            risk = MemoryRisk::High;
+            if available_ram_mb < ram_headroom_mb
+                || moe_hybrid_gpu_mb > free_vram_mb
+                || (!is_mmap_file_backed && moe_hybrid_cpu_mb > available_ram_mb)
+            {
+                risk = MemoryRisk::Oom;
+            } else {
+                risk = MemoryRisk::High;
+            }
         } else if gpu_util.max(ram_util) >= 0.85 {
             risk = MemoryRisk::Tight;
         } else {
@@ -919,6 +942,7 @@ pub fn estimate_load_memory(input: &MemoryEstimateInput) -> MemoryEstimate {
         if strategy == OffloadStrategy::MoeHybrid
             && is_mmap_file_backed
             && cpu_required_mb <= total_ram_mb * 1.15
+            && available_ram_mb >= ram_headroom_mb
             && fits_gpu
         {
             risk = MemoryRisk::Tight;
@@ -1498,5 +1522,60 @@ mod tests {
         // All-SWA (full_attention_layer_count == Some(0)) discounts all 36 layers.
         let all_swa = base_input(Some(36), Some(0), None, None);
         assert!(all_swa.kv_cache_mb < 100.0);
+    }
+
+    #[test]
+    fn auto_moe_hybrid_returns_hybrid_estimates_and_flags_exhausted_ram_oom() {
+        let est = estimate_load_memory(&MemoryEstimateInput {
+            model_size_bytes: 17.3 * 1024.0 * 1024.0 * 1024.0,
+            context_size: 16384,
+            cache_type_k: Some("q8_0".to_string()),
+            cache_type_v: Some("q8_0".to_string()),
+            batch_size: None,
+            ubatch_size: None,
+            flash_attn: Some(true),
+            mmproj_size_bytes: None,
+            n_gpu_layers: None,
+            cpu_moe_layers: None,
+            arch: Some(moe_30b_arch()),
+            hardware: HardwareBudget {
+                total_ram_mb: 32768.0,
+                available_ram_mb: 24000.0,
+                total_vram_mb: Some(6144.0),
+                free_vram_mb: Some(5600.0),
+                ..Default::default()
+            },
+            optimization_mode: None,
+        });
+        assert_eq!(est.strategy, OffloadStrategy::MoeHybrid);
+        // Must reflect hybrid GPU/CPU split, NOT stale full-GPU (>17 GB) requirement.
+        assert!(est.gpu_required_mb < 6144.0);
+        assert!(est.cpu_required_mb > 10000.0);
+        assert!(est.fits_gpu);
+
+        // When available RAM is genuinely exhausted below OS headroom, must report Oom
+        // even though total_ram_mb * 1.15 is larger than the model.
+        let exhausted = estimate_load_memory(&MemoryEstimateInput {
+            model_size_bytes: 17.3 * 1024.0 * 1024.0 * 1024.0,
+            context_size: 16384,
+            cache_type_k: Some("q8_0".to_string()),
+            cache_type_v: Some("q8_0".to_string()),
+            batch_size: None,
+            ubatch_size: None,
+            flash_attn: Some(true),
+            mmproj_size_bytes: None,
+            n_gpu_layers: None,
+            cpu_moe_layers: None,
+            arch: Some(moe_30b_arch()),
+            hardware: HardwareBudget {
+                total_ram_mb: 32768.0,
+                available_ram_mb: 512.0,
+                total_vram_mb: Some(6144.0),
+                free_vram_mb: Some(5600.0),
+                ..Default::default()
+            },
+            optimization_mode: None,
+        });
+        assert_eq!(exhausted.risk, MemoryRisk::Oom);
     }
 }

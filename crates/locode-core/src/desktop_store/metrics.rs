@@ -9,11 +9,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use thiserror::Error;
 
 pub const DEFAULT_MAX_METRICS: usize = 500;
 const METRICS_SCHEMA_VERSION: u32 = 1;
 const MAX_SAFE_INT: f64 = 9_007_199_254_740_991.0;
+const MAX_METRICS_BYTES: u64 = 16 * 1024 * 1024;
+
+static METRICS_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Error)]
 pub enum MetricsError {
@@ -21,6 +25,8 @@ pub enum MetricsError {
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("Metrics store is corrupt or unreadable: {0}")]
+    Corrupt(String),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -273,23 +279,41 @@ fn normalize_entry(input: InferenceMetricInput) -> InferenceMetric {
     }
 }
 
-fn read_stored(data_dir: &Path) -> Vec<InferenceMetric> {
-    let Ok(raw) = fs::read_to_string(metrics_file_path(data_dir)) else {
-        return Vec::new();
+fn read_stored(data_dir: &Path) -> Result<Vec<InferenceMetric>, MetricsError> {
+    let path = metrics_file_path(data_dir);
+    let meta = match fs::metadata(&path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(MetricsError::Io(err)),
     };
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return Vec::new();
+    if meta.len() > MAX_METRICS_BYTES {
+        return Err(MetricsError::Corrupt(format!(
+            "metrics file exceeds maximum size ({} bytes > {MAX_METRICS_BYTES})",
+            meta.len()
+        )));
+    }
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(MetricsError::Io(err)),
     };
+    let parsed = serde_json::from_str::<serde_json::Value>(&raw)?;
     let Some(obj) = parsed.as_object() else {
-        return Vec::new();
+        return Err(MetricsError::Corrupt(
+            "expected top-level JSON object".to_string(),
+        ));
     };
     if obj.get("schema").and_then(|v| v.as_u64()) != Some(METRICS_SCHEMA_VERSION as u64) {
-        return Vec::new();
+        return Err(MetricsError::Corrupt(
+            "unsupported or missing metrics schema version".to_string(),
+        ));
     }
     let Some(entries) = obj.get("entries").and_then(|v| v.as_array()) else {
-        return Vec::new();
+        return Err(MetricsError::Corrupt(
+            "missing entries array in metrics store".to_string(),
+        ));
     };
-    entries
+    Ok(entries
         .iter()
         .filter_map(|item| {
             let m = item.as_object()?;
@@ -298,7 +322,7 @@ fn read_stored(data_dir: &Path) -> Vec<InferenceMetric> {
             m.get("modelId")?.as_str()?;
             serde_json::from_value::<InferenceMetric>(item.clone()).ok()
         })
-        .collect()
+        .collect())
 }
 
 fn write_stored_atomic(data_dir: &Path, entries: &[InferenceMetric]) -> Result<(), MetricsError> {
@@ -316,9 +340,10 @@ pub fn record_metric(
     input: InferenceMetricInput,
     max_entries: usize,
 ) -> Result<InferenceMetric, MetricsError> {
+    let _guard = METRICS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cap = max_entries.max(1);
     let entry = normalize_entry(input);
-    let mut existing = read_stored(data_dir);
+    let mut existing = read_stored(data_dir)?;
     existing.push(entry.clone());
     if existing.len() > cap {
         let drop_count = existing.len() - cap;
@@ -374,11 +399,13 @@ pub fn filter_metrics(entries: &[InferenceMetric], filter: &MetricFilter) -> Vec
 }
 
 pub fn query_metrics(data_dir: &Path, filter: &MetricFilter) -> Vec<InferenceMetric> {
-    let entries = read_stored(data_dir);
+    let _guard = METRICS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let entries = read_stored(data_dir).unwrap_or_default();
     filter_metrics(&entries, filter)
 }
 
 pub fn clear_metrics(data_dir: &Path) -> Result<(), MetricsError> {
+    let _guard = METRICS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match fs::remove_file(metrics_file_path(data_dir)) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -655,6 +682,22 @@ mod tests {
         fs::create_dir_all(&metrics_dir).expect("mkdir");
         fs::write(metrics_dir.join("history.json"), "{broken json").expect("write corrupt");
         assert!(query_metrics(dir.path(), &MetricFilter::default()).is_empty());
+        assert!(record_metric(
+            dir.path(),
+            InferenceMetricInput {
+                model_id: "spark".to_string(),
+                model_name: "Spark".to_string(),
+                context_size: 4096,
+                ..Default::default()
+            },
+            4,
+        )
+        .is_err());
+        assert_eq!(
+            fs::read_to_string(metrics_dir.join("history.json")).expect("read corrupt"),
+            "{broken json"
+        );
+        clear_metrics(dir.path()).expect("explicit clear");
 
         let base_ts = 1_700_000_000_000u64;
         for i in 0..5u64 {
@@ -759,5 +802,26 @@ mod tests {
 
         clear_metrics(dir.path()).expect("clear");
         assert!(query_metrics(dir.path(), &MetricFilter::default()).is_empty());
+    }
+
+    #[test]
+    fn record_metric_refuses_to_overwrite_corrupt_store() {
+        let dir = TempDir::new("locode-metrics-corrupt");
+        let path = metrics_file_path(dir.path());
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(&path, "{not valid json").expect("write corrupt");
+
+        let res = record_metric(
+            dir.path(),
+            InferenceMetricInput {
+                model_id: "m".to_string(),
+                model_name: "M".to_string(),
+                context_size: 4096,
+                ..Default::default()
+            },
+            DEFAULT_MAX_METRICS,
+        );
+        assert!(res.is_err());
+        assert_eq!(fs::read_to_string(&path).expect("read"), "{not valid json");
     }
 }

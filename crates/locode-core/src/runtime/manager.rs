@@ -267,6 +267,63 @@ fn reasoning_format_str(fmt: ReasoningFormat) -> &'static str {
     }
 }
 
+fn is_turbo_kv(kv: KvType) -> bool {
+    matches!(kv, KvType::Turbo4 | KvType::Turbo3 | KvType::Turbo2)
+}
+
+fn has_flash_attn_flag(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        let lower = a.to_ascii_lowercase();
+        let flag = lower
+            .split_once('=')
+            .map(|(f, _)| f)
+            .unwrap_or(lower.as_str());
+        flag == "-fa" || flag == "--flash-attn"
+    })
+}
+
+fn absolutize_arg_path(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        return raw.to_string();
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(p).to_string_lossy().into_owned())
+        .unwrap_or_else(|_| raw.to_string())
+}
+
+fn absolutize_path_args(args: &[String]) -> Vec<String> {
+    const PATH_FLAGS: &[&str] = &["-m", "--model", "--mmproj", "--ple"];
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let token = &args[i];
+        if let Some((flag, val)) = token.split_once('=') {
+            let lower = flag.to_ascii_lowercase();
+            if PATH_FLAGS.contains(&lower.as_str()) {
+                out.push(format!("{flag}={}", absolutize_arg_path(val)));
+                i += 1;
+                continue;
+            }
+        }
+        let lower = token.to_ascii_lowercase();
+        if PATH_FLAGS.contains(&lower.as_str()) {
+            out.push(token.clone());
+            if let Some(next) = args.get(i + 1) {
+                out.push(absolutize_arg_path(next));
+                i += 2;
+                continue;
+            }
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    out
+}
+
 struct OwnedProcess {
     child: Child,
     pid: u32,
@@ -275,6 +332,9 @@ struct OwnedProcess {
 
 struct RuntimeState {
     config: LlamaRuntimeConfig,
+    /// Actual bound port when launched (kept separate from `config.port` so `auto_port`
+    /// never permanently mutates the user's configured port).
+    active_port: Option<u16>,
     process: Option<OwnedProcess>,
     is_owned_process: bool,
     existing_server_active: bool,
@@ -327,6 +387,7 @@ impl LlamaCppRuntime {
         Self {
             state: Arc::new(Mutex::new(RuntimeState {
                 config,
+                active_port: None,
                 process: None,
                 is_owned_process: false,
                 existing_server_active: false,
@@ -359,7 +420,8 @@ impl LlamaCppRuntime {
 
     pub fn get_api_base(&self) -> String {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        format!("http://{}:{}/v1", guard.config.host, guard.config.port)
+        let port = guard.active_port.unwrap_or(guard.config.port);
+        format!("http://{}:{port}/v1", guard.config.host)
     }
 
     pub fn get_status(&self) -> RuntimeStatus {
@@ -373,12 +435,13 @@ impl LlamaCppRuntime {
             guard.existing_server_active
         };
         let pid = guard.process.as_ref().map(|p| p.pid);
+        let port = guard.active_port.unwrap_or(guard.config.port);
         RuntimeStatus {
             is_running: running,
             is_ready: running && guard.existing_server_active,
             pid,
-            port: guard.config.port,
-            api_base: format!("http://{}:{}/v1", guard.config.host, guard.config.port),
+            port,
+            api_base: format!("http://{}:{port}/v1", guard.config.host),
             model_alias: guard.config.model_alias.clone(),
             model_path: guard.config.model_path.clone(),
             config: guard.config.clone(),
@@ -421,12 +484,11 @@ impl LlamaCppRuntime {
 
     /// Checks whether a compatible healthy server is already listening on `host:port`.
     pub async fn check_existing_server(&self) -> bool {
-        let (host, port, managed, alias, req_ctx, auto_port) = {
+        let (host, port, alias, req_ctx, auto_port) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (
                 guard.config.host.clone(),
-                guard.config.port,
-                guard.config.managed.unwrap_or(false),
+                guard.active_port.unwrap_or(guard.config.port),
                 guard.config.model_alias.clone(),
                 guard.config.context_size,
                 guard.config.auto_port,
@@ -467,7 +529,7 @@ impl LlamaCppRuntime {
             self.set_existing_active(false);
             return false;
         };
-        if managed && first_id != alias {
+        if !alias.is_empty() && first_id != alias {
             self.set_existing_active(false);
             return false;
         }
@@ -520,7 +582,7 @@ impl LlamaCppRuntime {
     pub fn kill_process_on_port(&self, port: u16) {
         let should_stop = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.is_owned_process && guard.config.port == port
+            guard.is_owned_process && guard.active_port.unwrap_or(guard.config.port) == port
         };
         if should_stop {
             self.stop();
@@ -599,7 +661,10 @@ impl LlamaCppRuntime {
                 .map(sanitize_extra_args)
                 .map(|s| s.args)
                 .unwrap_or_default();
-            if !kv_args.is_empty() && !safe_extra.iter().any(|a| a == "-fa" || a == "--flash-attn")
+            if !kv_args.is_empty()
+                && flags.supports_flash_attn
+                && cfg.flash_attention
+                && !has_flash_attn_flag(&safe_extra)
             {
                 kv_args.push("-fa".to_string());
                 kv_args.push("on".to_string());
@@ -663,9 +728,13 @@ impl LlamaCppRuntime {
             args.push("--flash-attn".to_string());
             args.push("on".to_string());
         }
-        if flags.supports_turbo4 {
+        if flags.supports_cache_type_k && (!is_turbo_kv(cfg.cache_type_k) || flags.supports_turbo4)
+        {
             args.push("--cache-type-k".to_string());
             args.push(kv_type_str(cfg.cache_type_k).to_string());
+        }
+        if flags.supports_cache_type_v && (!is_turbo_kv(cfg.cache_type_v) || flags.supports_turbo4)
+        {
             args.push("--cache-type-v".to_string());
             args.push(kv_type_str(cfg.cache_type_v).to_string());
         }
@@ -718,7 +787,7 @@ impl LlamaCppRuntime {
             if let Some(cb) = on_progress {
                 cb(&format!(
                     "Existing healthy llama-server detected on port {}. Reusing.",
-                    self.get_config().port
+                    self.get_status().port
                 ));
             }
             return Ok(EnsureReadyResult {
@@ -726,6 +795,9 @@ impl LlamaCppRuntime {
                 reused: true,
             });
         }
+
+        // Stop any previously owned child before locating/spawning a replacement.
+        self.stop_and_wait(Duration::from_secs(5)).await;
 
         // 3. Locate binary.
         if let Some(cb) = on_progress {
@@ -746,8 +818,8 @@ impl LlamaCppRuntime {
             guard.flag_support = Some(probed_flags);
         }
 
-        // 5. Port allocation.
-        if cfg.auto_port {
+        // 5. Port allocation (stored in `active_port`, never mutating configured `config.port`).
+        let bind_port = if cfg.auto_port {
             let port = self.find_available_port(cfg.port).await?;
             if port != cfg.port {
                 if let Some(cb) = on_progress {
@@ -756,8 +828,14 @@ impl LlamaCppRuntime {
                         cfg.port
                     ));
                 }
-                self.update_config(|c| c.port = port);
             }
+            port
+        } else {
+            cfg.port
+        };
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active_port = Some(bind_port);
         }
 
         // 6. Spawn with bounded flag-relaxation retries.
@@ -778,27 +856,38 @@ impl LlamaCppRuntime {
                 current_flags.supports_flash_attn = false;
             }
 
-            let args = self.build_args(&current_flags);
+            let mut launch_cfg = self.get_config();
+            launch_cfg.port = bind_port;
+            let args = Self::build_args_for_config(&launch_cfg, &current_flags);
             if let Some(cb) = on_progress {
                 let name = server_binary
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("llama-server");
                 cb(&format!(
-                    "Launching llama-server: {name} on port {}...",
-                    self.get_config().port
+                    "Launching llama-server: {name} on port {bind_port}..."
                 ));
             }
 
             if cancel.is_cancelled() {
+                self.stop_and_wait(Duration::from_secs(5)).await;
                 return Err(RuntimeError::Aborted);
+            }
+
+            // Re-assert `active_port` on every attempt (previous retry's `stop_and_wait` clears it).
+            {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.active_port = Some(bind_port);
             }
 
             let spawn_res = self
                 .spawn_server_process(&server_binary, &args, on_progress)
                 .await;
             let ready_res = match spawn_res {
-                Ok(()) => self.wait_for_readiness(on_progress, cancel).await,
+                Ok(()) => {
+                    self.wait_for_readiness(bind_port, on_progress, cancel)
+                        .await
+                }
                 Err(e) => Err(e),
             };
 
@@ -810,6 +899,7 @@ impl LlamaCppRuntime {
                         guard.existing_server_active = true;
                         guard.startup_time_ms = elapsed;
                         guard.is_owned_process = true;
+                        guard.active_port = Some(bind_port);
                     }
                     if let Some(cb) = on_progress {
                         cb(&format!(
@@ -824,7 +914,7 @@ impl LlamaCppRuntime {
                 }
                 Err(err) => {
                     last_error = err.to_string();
-                    self.stop();
+                    self.stop_and_wait(Duration::from_secs(5)).await;
                     if cancel.is_cancelled() {
                         return Err(RuntimeError::Aborted);
                     }
@@ -854,8 +944,9 @@ impl LlamaCppRuntime {
             guard.existing_server_active = false;
         }
 
+        let abs_args = absolutize_path_args(args);
         let mut cmd = Command::new(server_binary);
-        cmd.args(args)
+        cmd.args(&abs_args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -895,26 +986,32 @@ impl LlamaCppRuntime {
             });
         }
 
-        {
+        let replaced = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = guard.process.take();
             guard.process = Some(OwnedProcess {
                 child,
                 pid,
                 _job: job,
             });
             guard.is_owned_process = true;
+            prev
+        };
+        if let Some(mut old) = replaced {
+            let _ = old.child.start_kill();
         }
         Ok(())
     }
 
     async fn wait_for_readiness(
         &self,
+        port: u16,
         on_progress: Option<&(dyn Fn(&str) + Send + Sync)>,
         cancel: &CancelSignal,
     ) -> Result<(), RuntimeError> {
         let start = Instant::now();
         let cfg = self.get_config();
-        let url = format!("http://{}:{}/v1/models", cfg.host, cfg.port);
+        let url = format!("http://{}:{port}/v1/models", cfg.host);
         let managed = cfg.managed == Some(true);
         let alias = cfg.model_alias.clone();
 
@@ -985,6 +1082,7 @@ impl LlamaCppRuntime {
         let owned = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.existing_server_active = false;
+            guard.active_port = None;
             if !guard.is_owned_process {
                 return;
             }
@@ -1002,6 +1100,7 @@ impl LlamaCppRuntime {
         let owned = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.existing_server_active = false;
+            guard.active_port = None;
             if !guard.is_owned_process {
                 guard.process = None;
                 return;
@@ -1041,7 +1140,19 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn all_flags() -> BinaryFlagSupport {
-        BinaryFlagSupport::default()
+        BinaryFlagSupport {
+            supports_turbo4: true,
+            supports_cache_type_k: true,
+            supports_cache_type_v: true,
+            supports_cpu_moe: true,
+            supports_flash_attn: true,
+            supports_no_mmap: true,
+            supports_mlock: true,
+            supports_jinja: true,
+            supports_cache_reuse: true,
+            supports_fit_off: true,
+            supports_reasoning_format: true,
+        }
     }
 
     async fn spawn_mock_http(
@@ -1169,6 +1280,8 @@ mod tests {
 
         let limited = BinaryFlagSupport {
             supports_turbo4: false,
+            supports_cache_type_k: false,
+            supports_cache_type_v: false,
             supports_cpu_moe: false,
             supports_flash_attn: false,
             supports_no_mmap: false,
@@ -1244,6 +1357,7 @@ mod tests {
 
         let rt = LlamaCppRuntime::new(Some(LlamaRuntimeOverrides {
             port: Some(port),
+            model_alias: Some("demo-model".to_string()),
             context_size: Some(4096),
             managed: Some(false),
             auto_port: Some(true),
@@ -1257,6 +1371,16 @@ mod tests {
         rt.kill_process_on_port(port);
         assert!(rt.check_existing_server().await);
 
+        // Unmanaged mode with mismatched alias must NOT hijack unrelated server.
+        let rt_unmanaged_mismatch = LlamaCppRuntime::new(Some(LlamaRuntimeOverrides {
+            port: Some(port),
+            model_alias: Some("other-alias".to_string()),
+            context_size: Some(4096),
+            managed: Some(false),
+            ..Default::default()
+        }));
+        assert!(!rt_unmanaged_mismatch.check_existing_server().await);
+
         // Managed mode with mismatched alias rejects reuse.
         let rt_managed = LlamaCppRuntime::new(Some(LlamaRuntimeOverrides {
             port: Some(port),
@@ -1269,6 +1393,7 @@ mod tests {
         // Smaller context with auto_port rejects reuse so caller picks a new port.
         let rt_big_ctx = LlamaCppRuntime::new(Some(LlamaRuntimeOverrides {
             port: Some(port),
+            model_alias: Some("demo-model".to_string()),
             context_size: Some(16384),
             managed: Some(false),
             auto_port: Some(true),
@@ -1315,5 +1440,120 @@ mod tests {
             "http://127.0.0.1:8080/v1/chat/completions"
         );
         assert_eq!(chat_completions_url("   "), "");
+    }
+
+    #[test]
+    fn managed_flash_attn_respects_capabilities_config_and_extra_args() {
+        let base_overrides = |flash_attention: bool, extra: Vec<String>| LlamaRuntimeOverrides {
+            managed: Some(true),
+            model_path: Some("C:\\m.gguf".to_string()),
+            model_alias: Some("local".to_string()),
+            cache_type_k: Some(KvType::Q8_0),
+            cache_type_v: Some(KvType::Q8_0),
+            flash_attention: Some(flash_attention),
+            extra_args: Some(extra),
+            ..Default::default()
+        };
+
+        // Capability false suppresses -fa on.
+        let mut no_fa_caps = all_flags();
+        no_fa_caps.supports_flash_attn = false;
+        let args = LlamaCppRuntime::new(Some(base_overrides(true, vec![]))).build_args(&no_fa_caps);
+        assert!(!args.iter().any(|a| a == "-fa" || a == "--flash-attn"));
+
+        // cfg.flash_attention == false suppresses -fa on (disables retries cleanly).
+        let args =
+            LlamaCppRuntime::new(Some(base_overrides(false, vec![]))).build_args(&all_flags());
+        assert!(!args.iter().any(|a| a == "-fa" || a == "--flash-attn"));
+
+        // Explicit -fa=off / --flash-attn=off in extra_args prevents injecting -fa on.
+        for form in ["-fa=off", "--flash-attn=off"] {
+            let args = LlamaCppRuntime::new(Some(base_overrides(true, vec![form.to_string()])))
+                .build_args(&all_flags());
+            assert_eq!(
+                args.iter()
+                    .filter(|a| a.to_ascii_lowercase().starts_with("-fa")
+                        || a.to_ascii_lowercase().starts_with("--flash-attn"))
+                    .count(),
+                1,
+                "unexpected duplicate FA flag for {form}: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unmanaged_cache_type_decoupled_from_turbo4_and_path_args_absolutized() {
+        let stock_flags = BinaryFlagSupport {
+            supports_turbo4: false,
+            supports_cache_type_k: true,
+            supports_cache_type_v: true,
+            ..Default::default()
+        };
+        let q8_args = LlamaCppRuntime::new(Some(LlamaRuntimeOverrides {
+            managed: Some(false),
+            cache_type_k: Some(KvType::Q8_0),
+            cache_type_v: Some(KvType::Q4_0),
+            ..Default::default()
+        }))
+        .build_args(&stock_flags);
+        assert!(q8_args.contains(&"--cache-type-k".to_string()));
+        assert!(q8_args.contains(&"q8_0".to_string()));
+        assert!(q8_args.contains(&"--cache-type-v".to_string()));
+        assert!(q8_args.contains(&"q4_0".to_string()));
+
+        // Turbo KV is still gated on supports_turbo4.
+        let turbo_args = LlamaCppRuntime::new(Some(LlamaRuntimeOverrides {
+            managed: Some(false),
+            cache_type_k: Some(KvType::Turbo4),
+            cache_type_v: Some(KvType::Turbo3),
+            ..Default::default()
+        }))
+        .build_args(&stock_flags);
+        assert!(!turbo_args.contains(&"--cache-type-k".to_string()));
+        assert!(!turbo_args.contains(&"--cache-type-v".to_string()));
+
+        // Relative model/mmproj/--ple args are absolutized before spawning in binary dir.
+        let abs = absolutize_path_args(&[
+            "-m".to_string(),
+            "models/foo.gguf".to_string(),
+            "--mmproj".to_string(),
+            "models/mm.gguf".to_string(),
+            "--ple=models/ple.gguf".to_string(),
+            "--ple".to_string(),
+            "".to_string(),
+        ]);
+        assert!(Path::new(&abs[1]).is_absolute());
+        assert!(Path::new(&abs[3]).is_absolute());
+        assert!(Path::new(abs[4].strip_prefix("--ple=").expect("ple=")).is_absolute());
+        assert_eq!(abs[6], "");
+    }
+
+    #[tokio::test]
+    async fn wait_for_readiness_uses_explicit_bind_port_after_stop_clears_active_port() {
+        let (bind_port, _hit, srv) = spawn_mock_http(
+            r#"{"object":"list","data":[{"id":"demo-model"}]}"#,
+            r#"{"default_generation_settings":{"n_ctx":8192}}"#,
+        )
+        .await;
+        // Configured port is intentionally different from `bind_port` (auto_port scenario).
+        let rt = LlamaCppRuntime::new(Some(LlamaRuntimeOverrides {
+            port: Some(1),
+            model_alias: Some("demo-model".to_string()),
+            managed: Some(true),
+            auto_port: Some(true),
+            ..Default::default()
+        }));
+        rt.state.lock().expect("lock").active_port = Some(bind_port);
+        // Simulate retry cleanup clearing `active_port`.
+        rt.stop_and_wait(Duration::from_secs(1)).await;
+        assert_eq!(rt.state.lock().expect("lock").active_port, None);
+        // `config.port` must remain unchanged.
+        assert_eq!(rt.get_config().port, 1);
+
+        let cancel = CancelSignal::new();
+        rt.wait_for_readiness(bind_port, None, &cancel)
+            .await
+            .expect("readiness polls explicit bind_port");
+        srv.abort();
     }
 }

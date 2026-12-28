@@ -171,6 +171,17 @@ fn looks_like_moe_name(model: &CatalogModel) -> bool {
     model.id == "muse-glimmer-30b"
 }
 
+fn effective_unified_budget(hardware: &DiscoveryHardware) -> f64 {
+    if hardware.free_vram_mb > 0.0 && hardware.available_ram_mb > 0.0 {
+        hardware.free_vram_mb.min(hardware.available_ram_mb)
+    } else if hardware.free_vram_mb > 0.0 {
+        hardware.free_vram_mb
+    } else {
+        hardware.available_ram_mb
+    }
+    .max(0.0)
+}
+
 pub fn evaluate_fit(
     size: u64,
     hardware: &DiscoveryHardware,
@@ -179,9 +190,19 @@ pub fn evaluate_fit(
 ) -> FitEvaluation {
     let preset = preset_for_mode(mode);
     let free = if hardware.is_unified_memory {
-        0.0
+        effective_unified_budget(hardware)
     } else {
         hardware.free_vram_mb.max(0.0)
+    };
+    let total_vram = if hardware.is_unified_memory {
+        if hardware.total_vram_mb > 0.0 {
+            hardware.total_vram_mb
+        } else {
+            hardware.total_ram_mb
+        }
+        .max(0.0)
+    } else {
+        hardware.total_vram_mb.max(0.0)
     };
     let cap = arch
         .and_then(|a| a.context_length)
@@ -218,11 +239,7 @@ pub fn evaluate_fit(
             total_ram_mb: hardware.total_ram_mb,
             available_ram_mb: hardware.available_ram_mb,
             commit_free_mb: hardware.commit_free_mb,
-            total_vram_mb: Some(if free > 0.0 {
-                hardware.total_vram_mb
-            } else {
-                0.0
-            }),
+            total_vram_mb: Some(if free > 0.0 { total_vram } else { 0.0 }),
             free_vram_mb: Some(free),
             is_unified_memory: Some(hardware.is_unified_memory),
         };
@@ -252,13 +269,23 @@ pub fn evaluate_fit(
             estimate = estimate_load_memory(&input);
         }
 
-        let gpu = free > 0.0 && estimate.effective_layers > 0;
-        let offload = if !gpu {
-            OffloadTier::Cpu
-        } else if estimate.strategy == OffloadStrategy::FullGpu {
-            OffloadTier::Gpu
+        let offload = if hardware.is_unified_memory {
+            if free > 0.0 && estimate.cpu_required_mb <= free && estimate.fits_ram {
+                OffloadTier::Gpu
+            } else if free > 0.0 && estimate.cpu_required_mb <= free {
+                OffloadTier::Partial
+            } else {
+                OffloadTier::Cpu
+            }
         } else {
-            OffloadTier::Partial
+            let gpu = free > 0.0 && estimate.effective_layers > 0;
+            if !gpu {
+                OffloadTier::Cpu
+            } else if estimate.strategy == OffloadStrategy::FullGpu {
+                OffloadTier::Gpu
+            } else {
+                OffloadTier::Partial
+            }
         };
         let risk = estimate.risk;
         let fit = if matches!(risk, MemoryRisk::Oom | MemoryRisk::High) {
@@ -308,6 +335,8 @@ fn score_variant(
     let predicted_tps = estimate_tokens_per_second(quant.size, eval.offload, eval.estimate.is_moe);
     let vram_headroom = if eval.offload == OffloadTier::Cpu {
         f64::INFINITY
+    } else if hardware.is_unified_memory {
+        effective_unified_budget(hardware) - eval.estimate.cpu_required_mb
     } else {
         hardware.free_vram_mb - eval.estimate.gpu_required_mb
     };
@@ -414,13 +443,20 @@ pub fn rank_quants(
                 .collect();
 
             variants.sort_by(|a, b| {
-                b.score.cmp(&a.score).then_with(|| {
-                    if a.fit == QuantFit::Heavy {
-                        a.size_bytes.cmp(&b.size_bytes)
-                    } else {
-                        b.size_bytes.cmp(&a.size_bytes)
-                    }
-                })
+                b.score
+                    .cmp(&a.score)
+                    .then_with(|| {
+                        let a_heavy = a.fit == QuantFit::Heavy;
+                        let b_heavy = b.fit == QuantFit::Heavy;
+                        a_heavy.cmp(&b_heavy)
+                    })
+                    .then_with(|| {
+                        if a.fit == QuantFit::Heavy {
+                            a.size_bytes.cmp(&b.size_bytes)
+                        } else {
+                            b.size_bytes.cmp(&a.size_bytes)
+                        }
+                    })
             });
 
             let best = variants[0].clone();
@@ -512,5 +548,35 @@ mod tests {
         assert_eq!(limited.len(), 3);
         assert!(limited[0].score >= limited[1].score);
         assert!(limited[1].score >= limited[2].score);
+    }
+
+    #[test]
+    fn unified_memory_uses_unified_budget_and_rank_comparator_is_strict_weak_order() {
+        let apple = DiscoveryHardware {
+            total_ram_mb: 32768.0,
+            available_ram_mb: 24000.0,
+            commit_free_mb: None,
+            total_vram_mb: 0.0,
+            free_vram_mb: 0.0,
+            is_unified_memory: true,
+        };
+        let eval = evaluate_fit(
+            2 * 1024 * 1024 * 1024,
+            &apple,
+            None,
+            OptimizationMode::Balanced,
+        );
+        assert_eq!(eval.offload, OffloadTier::Gpu);
+        assert!(eval.context >= 16384);
+
+        let ranked = rank_quants(&apple, OptimizationMode::Balanced, None);
+        assert!(ranked.iter().any(|m| m.best.offload == OffloadTier::Gpu));
+        // Headroom on unified memory must be bounded by available_ram_mb (never infinite for GPU tier).
+        let gpu_rec = ranked
+            .iter()
+            .find(|m| m.best.offload == OffloadTier::Gpu)
+            .expect("gpu rec");
+        assert!(gpu_rec.best.headroom_mb.is_finite());
+        assert!(gpu_rec.best.headroom_mb <= apple.available_ram_mb);
     }
 }

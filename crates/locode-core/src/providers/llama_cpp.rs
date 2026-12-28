@@ -226,8 +226,10 @@ impl LlamaCppTurboQuantProvider {
                     Some("high".to_string())
                 } else if effort == "minimal" && caps.effort_levels.iter().any(|l| l == "low") {
                     Some("low".to_string())
-                } else if effort == "medium" && caps.effort_levels.iter().any(|l| l == "low") {
+                } else if effort == "medium" {
                     if caps.effort_levels.iter().any(|l| l == "high") {
+                        Some("high".to_string())
+                    } else if caps.effort_levels.iter().any(|l| l == "low") {
                         Some("low".to_string())
                     } else {
                         caps.effort_levels.first().cloned()
@@ -1333,7 +1335,7 @@ mod tests {
             json!({ "enable_thinking": true })
         );
         assert_eq!(captured[1]["reasoning_effort"], "high");
-        assert_eq!(captured[2]["reasoning_effort"], "low");
+        assert_eq!(captured[2]["reasoning_effort"], "high");
         assert!(reasoned.lock().expect("lock").contains("Step 1. "));
     }
 

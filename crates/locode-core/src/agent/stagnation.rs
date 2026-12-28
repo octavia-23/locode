@@ -1124,7 +1124,7 @@ fn normalize_rel_path(raw: &str) -> String {
     s.strip_prefix("./").unwrap_or(&s).to_string()
 }
 
-fn command_arg(args: &Map<String, Value>) -> Option<&str> {
+pub(crate) fn command_arg(args: &Map<String, Value>) -> Option<&str> {
     args.get("command")
         .or_else(|| args.get("cmd"))
         .and_then(Value::as_str)
@@ -1284,7 +1284,7 @@ fn split_shell_clauses_neutralizing_quotes(
     }
 }
 
-fn is_read_only_shell_command(command: &str) -> bool {
+pub(crate) fn is_read_only_shell_command(command: &str) -> bool {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return false;

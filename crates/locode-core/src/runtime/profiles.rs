@@ -420,7 +420,7 @@ pub fn local_conservative_profile() -> HarnessExecutionProfile {
         mode: ProfileMode::Local,
         safety_ceiling: 60,
         max_exploration_reads: 12,
-        force_mutation_after_reads: false,
+        force_mutation_after_reads: true,
         allow_parallel_tools: false,
         enable_thinking: false,
         privacy_policy: PrivacyPolicy {
@@ -687,7 +687,7 @@ mod tests {
         let lc = local_conservative_profile();
         assert_eq!(lc.safety_ceiling, 60);
         assert_eq!(lc.max_exploration_reads, 12);
-        assert!(!lc.force_mutation_after_reads);
+        assert!(lc.force_mutation_after_reads);
         assert!(!lc.allow_parallel_tools);
 
         let lt = local_turbo_profile();

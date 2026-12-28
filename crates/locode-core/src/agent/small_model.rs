@@ -116,9 +116,36 @@ static WANTS_PLAN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(make a plan|write a plan|create a plan|propose a plan|plan out|plan the|step[- ]by[- ]step plan|design doc|roadmap|just plan)\b")
         .expect("static regex")
 });
-static FORBIDS_EDIT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(without editing|do not edit|don't edit|no edits?)\b").expect("static regex")
+static FORBIDS_EDIT_CLAUSE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:without editing|do not edit|don't edit)\b([^,.;!?\n]*)")
+        .expect("static regex")
 });
+static GLOBAL_NO_EDITS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bno edits?\b(?:\s*(?:$|[,.;!?\n]|at all\b|please\b|for now\b))")
+        .expect("static regex")
+});
+static GLOBAL_EDIT_TARGET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(?:(?:any|the|my|all)\s+)?(?:files?|anything|code|repo|repository|codebase|project|it|this file|at all|please)(?:\s+(?:yet|for now|please|at all|yet|here))?$",
+    )
+    .expect("static regex")
+});
+
+/// Returns true only when the user globally forbids editing (e.g. "without editing",
+/// "do not edit any files", "no edits"), NOT when they specify a scoped exclusion
+/// like "do not edit any tests" or "don't edit package.json".
+fn forbids_all_edits(text: &str) -> bool {
+    if GLOBAL_NO_EDITS_RE.is_match(text) {
+        return true;
+    }
+    for caps in FORBIDS_EDIT_CLAUSE_RE.captures_iter(text) {
+        let rest = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        if rest.is_empty() || GLOBAL_EDIT_TARGET_RE.is_match(rest) {
+            return true;
+        }
+    }
+    false
+}
 static WANTS_REVIEW_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(review|code review|audit|critique|find bugs?|look for (?:issues|bugs)|spot issues?|check for vulnerabilities|security audit|pr review|inspect diff)\b")
         .expect("static regex")
@@ -227,7 +254,7 @@ pub fn infer_task_mode(request: &str) -> AgentTaskMode {
 
     let wants_web = WEB_RESEARCH_RE.is_match(text);
     let wants_plan = WANTS_PLAN_RE.is_match(text);
-    let forbids_edit = FORBIDS_EDIT_RE.is_match(text);
+    let forbids_edit = forbids_all_edits(text);
     let wants_review = WANTS_REVIEW_RE.is_match(text);
     let wants_refactor = WANTS_REFACTOR_RE.is_match(text);
     let wants_test = WANTS_TEST_RE.is_match(text);
@@ -1174,6 +1201,27 @@ mod tests {
         assert_eq!(
             infer_task_mode("mode: review check diff"),
             AgentTaskMode::Review
+        );
+        // Scoped exclusions must NOT downgrade coding tasks into read-only Plan mode.
+        assert_eq!(
+            infer_task_mode("Fix the failing tests in src/lib.rs. Do not edit any tests. Run cargo test."),
+            AgentTaskMode::Debug
+        );
+        assert_eq!(
+            infer_task_mode("Fix bug in src/auth.rs without editing package.json"),
+            AgentTaskMode::Debug
+        );
+        assert_eq!(
+            infer_task_mode("Refactor parser.rs, don't edit the public API"),
+            AgentTaskMode::Refactor
+        );
+        assert_eq!(
+            infer_task_mode("Add logging, do not edit unrelated files"),
+            AgentTaskMode::Build
+        );
+        assert_eq!(
+            infer_task_mode("Add caching, no edits to existing tests"),
+            AgentTaskMode::Build
         );
         assert_eq!(infer_task_mode(""), AgentTaskMode::Build);
     }

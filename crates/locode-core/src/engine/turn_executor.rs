@@ -5,7 +5,9 @@
 //! Faithful port of `src/engine/turn-executor.ts` (`FP-S24`).
 
 use crate::agent::context::ContextEngine;
-use crate::agent::stagnation::{SignalHistoryRecord, StagnationDetector, TestOutcome};
+use crate::agent::stagnation::{
+    command_arg, is_read_only_shell_command, SignalHistoryRecord, StagnationDetector, TestOutcome,
+};
 use crate::agent::verifier::CodeVerifier;
 use crate::engine::recovery_controller::{
     BreakerTripReason, CircuitBreakerState, FileHashOptions, RecoveryController,
@@ -1373,7 +1375,10 @@ impl TurnExecutor {
             let is_error = durable.is_error;
             let file_content_changed = durable.file_changes.as_ref().is_some_and(|fc| fc.changed);
 
-            if is_passive_tool(tool_name) {
+            let is_passive_shell_probe = tool_name == "run_command"
+                && !file_content_changed
+                && command_arg(&call.arguments).is_some_and(is_read_only_shell_command);
+            if is_passive_tool(tool_name) || is_passive_shell_probe {
                 read_step_count += 1;
             }
             if file_content_changed {
@@ -2204,6 +2209,167 @@ mod tests {
             out_edit.safety_ceiling >= 30,
             "safety_ceiling must never shrink from 30, got {}",
             out_edit.safety_ceiling
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn read_only_shell_probes_advance_read_step_count_and_trigger_action_gate() {
+        let tmp = std::env::temp_dir().join(format!(
+            "locode_passive_shell_gate_{}_{}",
+            std::process::id(),
+            next_call_id(0)
+        ));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        fs::write(tmp.join("a.txt"), "hello").expect("write");
+        let ctx = AgentContext {
+            fast_local: None,
+            demo_file: None,
+            session_dir: None,
+            file_checkpoints_only: None,
+            thinking_level: None,
+            cwd: tmp.to_string_lossy().into_owned(),
+            auto_approve: true,
+            allow_test_edits: None,
+            model: "test".to_string(),
+            ollama_host: "http://127.0.0.1:11434".to_string(),
+            provider: Some(crate::types::ProviderType::Llamacpp),
+            api_base: None,
+            api_key: None,
+            num_ctx: None,
+            interactive: Some(false),
+            trust_project_mcp: None,
+            hardware_profile: None,
+            architect_model: None,
+            mode: None,
+            llama_config: None,
+            stagnation_thresholds: None,
+            max_output_tokens: None,
+            reasoning_budget: None,
+            command_timeout_ms: None,
+        };
+        let registry = Arc::new(Mutex::new(crate::tools::index::ToolRegistry::new()));
+        let dispatcher = Arc::new(ToolDispatcher::new(&tmp, None, None, None));
+        let mut exec = TurnExecutor::new(dispatcher, registry, None, None);
+        let mut profile = crate::runtime::profiles::local_conservative_profile();
+        profile.max_exploration_reads = 2;
+
+        // 1. Read-only shell probe increments read_step_count.
+        let mut ls_args = Map::new();
+        ls_args.insert("command".to_string(), json!("ls"));
+        let ls_call = vec![NormalizedToolCallItem {
+            id: "ls1".to_string(),
+            call_type: "function".to_string(),
+            name: "run_command".to_string(),
+            arguments: ls_args,
+            thought_signature: None,
+            thought_signature_snake: None,
+        }];
+        let out1 = exec
+            .execute_turn_batch(
+                &ls_call,
+                &ctx,
+                &mut TurnBatchExecutionOptions {
+                    profile: Some(&profile),
+                    progress: None,
+                    step_count: 1,
+                    user_input: "build a hello world app",
+                    has_modified_code: false,
+                    read_step_count: 0,
+                    safety_ceiling: 30,
+                    cancel: None,
+                    usage: None,
+                    stop_reason: None,
+                    allow_parallel_tools: Some(false),
+                    auto_approve: Some(true),
+                    allow_network: None,
+                    checkpoint_manager: None,
+                    stagnation_detector: None,
+                    recovery_controller: None,
+                    context_engine: None,
+                    hooks: None,
+                },
+            )
+            .await;
+        assert_eq!(out1.read_step_count, 1, "read-only shell probe must count");
+
+        // 2. Non-read-only command does NOT increment read_step_count.
+        let mut mut_args = Map::new();
+        mut_args.insert("command".to_string(), json!("echo hi > b.txt"));
+        let mut_call = vec![NormalizedToolCallItem {
+            id: "m1".to_string(),
+            call_type: "function".to_string(),
+            name: "run_command".to_string(),
+            arguments: mut_args,
+            thought_signature: None,
+            thought_signature_snake: None,
+        }];
+        let out_mut = exec
+            .execute_turn_batch(
+                &mut_call,
+                &ctx,
+                &mut TurnBatchExecutionOptions {
+                    profile: Some(&profile),
+                    progress: None,
+                    step_count: 2,
+                    user_input: "build a hello world app",
+                    has_modified_code: false,
+                    read_step_count: out1.read_step_count,
+                    safety_ceiling: 30,
+                    cancel: None,
+                    usage: None,
+                    stop_reason: None,
+                    allow_parallel_tools: Some(false),
+                    auto_approve: Some(true),
+                    allow_network: None,
+                    checkpoint_manager: None,
+                    stagnation_detector: None,
+                    recovery_controller: None,
+                    context_engine: None,
+                    hooks: None,
+                },
+            )
+            .await;
+        assert_eq!(
+            out_mut.read_step_count, 1,
+            "mutating shell command must not count as passive read"
+        );
+
+        // 3. Once read_step_count reaches max_exploration_reads, another read-only probe is blocked.
+        let out2 = exec
+            .execute_turn_batch(
+                &ls_call,
+                &ctx,
+                &mut TurnBatchExecutionOptions {
+                    profile: Some(&profile),
+                    progress: None,
+                    step_count: 3,
+                    user_input: "build a hello world app",
+                    has_modified_code: false,
+                    read_step_count: 2,
+                    safety_ceiling: 30,
+                    cancel: None,
+                    usage: None,
+                    stop_reason: None,
+                    allow_parallel_tools: Some(false),
+                    auto_approve: Some(true),
+                    allow_network: None,
+                    checkpoint_manager: None,
+                    stagnation_detector: None,
+                    recovery_controller: None,
+                    context_engine: None,
+                    hooks: None,
+                },
+            )
+            .await;
+        assert!(
+            out2.results[0].is_error
+                && out2.results[0]
+                    .output
+                    .contains("[EXECUTION BLOCKED - ACTION REQUIRED]"),
+            "expected action gate to block read-only shell probe, got: {}",
+            out2.results[0].output
         );
 
         let _ = fs::remove_dir_all(&tmp);

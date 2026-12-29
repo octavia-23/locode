@@ -1204,7 +1204,9 @@ mod tests {
         );
         // Scoped exclusions must NOT downgrade coding tasks into read-only Plan mode.
         assert_eq!(
-            infer_task_mode("Fix the failing tests in src/lib.rs. Do not edit any tests. Run cargo test."),
+            infer_task_mode(
+                "Fix the failing tests in src/lib.rs. Do not edit any tests. Run cargo test."
+            ),
             AgentTaskMode::Debug
         );
         assert_eq!(

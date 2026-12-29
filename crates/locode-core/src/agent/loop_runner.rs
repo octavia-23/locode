@@ -481,6 +481,7 @@ impl AgentLoop {
             blocked_commands: Vec::new(),
             auto_approve: Some(context.auto_approve),
             allow_test_edits: context.allow_test_edits,
+            allow_global_mutations: None,
         });
 
         let adapter: Arc<dyn PromptHandler> = Arc::new(LoopPromptAdapter {

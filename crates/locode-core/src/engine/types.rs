@@ -137,6 +137,8 @@ pub struct ToolDispatchOptions {
     pub interactive: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorized_for_cloud: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_global_mutations: Option<bool>,
 }
 
 #[cfg(test)]

@@ -6,8 +6,8 @@
 use crate::engine::types::{PermissionEvaluation, ToolDispatchOptions};
 use crate::secret_redactor::is_unredactable_sensitive_file;
 use crate::security::{
-    classify_command_security, is_mutating_read_only_command, is_ssrf_safe_url, resolve_safe_path,
-    CommandSecurityDecision,
+    classify_command_security, classify_global_system_mutation, is_mutating_read_only_command,
+    is_ssrf_safe_url, resolve_safe_path, CommandSecurityDecision,
 };
 use crate::types::{AgentContext, ProviderType};
 use regex::Regex;
@@ -24,6 +24,7 @@ pub struct PermissionPolicy {
     pub blocked_commands: Vec<Regex>,
     pub auto_approve: Option<bool>,
     pub allow_test_edits: Option<bool>,
+    pub allow_global_mutations: Option<bool>,
 }
 
 /// Evaluates permissions before any tool execution can begin.
@@ -60,6 +61,9 @@ impl PermissionEngine {
         }
         if update.allow_test_edits.is_some() {
             self.policy.allow_test_edits = update.allow_test_edits;
+        }
+        if update.allow_global_mutations.is_some() {
+            self.policy.allow_global_mutations = update.allow_global_mutations;
         }
     }
 
@@ -286,6 +290,33 @@ impl PermissionEngine {
                         "Permission Denied: Command \"{cmd}\" is not permitted by policy allowed_commands."
                     )),
                 };
+            }
+
+            // HARD POLICY: Global toolchain/package/OS mutations are NEVER silently
+            // auto-approved in autonomous (-y) mode.
+            let allow_global_mutations = options
+                .and_then(|o| o.allow_global_mutations)
+                .or(self.policy.allow_global_mutations)
+                .unwrap_or(false);
+            if !allow_global_mutations {
+                if let Some(reason) = classify_global_system_mutation(&cmd) {
+                    if is_auto_approve || !is_approval_available {
+                        return PermissionEvaluation {
+                            allowed: false,
+                            requires_prompt: Some(false),
+                            reason: Some(format!(
+                                "Permission Denied (Global System Mutation Guard): \"{cmd}\" triggers {reason}. Autonomous mode (-y) cannot modify global toolchains, system packages, or OS settings. Use the already-installed environment or ask the user to run it manually."
+                            )),
+                        };
+                    }
+                    return PermissionEvaluation {
+                        allowed: true,
+                        requires_prompt: Some(true),
+                        reason: Some(format!(
+                            "{reason} requires explicit user confirmation (never auto-approved)."
+                        )),
+                    };
+                }
             }
 
             // ASK: High-risk commands requiring explicit approval unless auto-approval is enabled.
@@ -855,5 +886,65 @@ mod tests {
         );
         assert!(allowed.allowed);
         assert_eq!(allowed.requires_prompt, Some(false));
+    }
+
+    #[test]
+    fn global_mutations_blocked_in_auto_approve_and_prompt_when_interactive() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let mut ctx = test_ctx(&cwd);
+        ctx.auto_approve = true;
+        ctx.interactive = Some(true);
+        let engine = PermissionEngine::default();
+
+        // Blocked even with auto_approve=true!
+        let denied = engine.evaluate(
+            "run_command",
+            true,
+            &obj(json!({ "command": "rustup update nightly" })),
+            &ctx,
+            None,
+        );
+        assert!(!denied.allowed);
+        assert_eq!(denied.requires_prompt, Some(false));
+        assert!(denied
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("Global System Mutation Guard")));
+
+        // Read-only rustup query stays allowed under auto_approve=true.
+        let read_ok = engine.evaluate(
+            "run_command",
+            true,
+            &obj(json!({ "command": "rustup show" })),
+            &ctx,
+            None,
+        );
+        assert!(read_ok.allowed);
+
+        // Explicit interactive mode (auto_approve=false) prompts the user instead of silent block.
+        ctx.auto_approve = false;
+        let prompt = engine.evaluate(
+            "run_command",
+            true,
+            &obj(json!({ "command": "cargo install ripgrep" })),
+            &ctx,
+            None,
+        );
+        assert!(prompt.allowed);
+        assert_eq!(prompt.requires_prompt, Some(true));
+
+        // Explicit opt-in allows it.
+        ctx.auto_approve = true;
+        let opt_in = engine.evaluate(
+            "run_command",
+            true,
+            &obj(json!({ "command": "rustup update nightly" })),
+            &ctx,
+            Some(&ToolDispatchOptions {
+                allow_global_mutations: Some(true),
+                ..Default::default()
+            }),
+        );
+        assert!(opt_in.allowed);
     }
 }

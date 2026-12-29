@@ -2,10 +2,14 @@
 //!
 //! Faithful port of `src/tools/index.ts` (`FP-S53`).
 
+use crate::tools::diagnostics::get_diagnostics_schema;
 use crate::tools::semantic_search::semantic_search_schema;
 use crate::tools::subagent::delegate_task_schema;
 use crate::tools::terminal::run_command_schema;
 use crate::tools::web::{fetch_web_schema, search_web_schema};
+use crate::tools::worktree::{
+    worktree_create_schema, worktree_list_schema, worktree_remove_schema,
+};
 use crate::types::{ToolDefinitionSchema, ToolParameterProperty, ToolParameters};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -339,7 +343,7 @@ pub fn search_code_schema() -> ToolDefinitionSchema {
     }
 }
 
-/// Returns the 12 canonical built-in tool schemas in deterministic order matching `src/tools/index.ts`.
+/// Returns the 16 canonical built-in tool schemas in deterministic order.
 pub fn canonical_tool_schemas() -> Vec<ToolDefinitionSchema> {
     vec![
         view_file_schema(),
@@ -354,6 +358,10 @@ pub fn canonical_tool_schemas() -> Vec<ToolDefinitionSchema> {
         fetch_web_schema(),
         search_web_schema(),
         delegate_task_schema(),
+        get_diagnostics_schema(),
+        worktree_create_schema(),
+        worktree_list_schema(),
+        worktree_remove_schema(),
     ]
 }
 
@@ -379,7 +387,7 @@ impl Default for ToolRegistry {
 }
 
 impl ToolRegistry {
-    /// Creates a registry populated with all 12 canonical tools in deterministic order.
+    /// Creates a registry populated with all 16 canonical tools in deterministic order.
     pub fn new() -> Self {
         let mut reg = Self {
             tools: Vec::new(),
@@ -469,11 +477,15 @@ mod tests {
             "fetch_web",
             "search_web",
             "delegate_task",
+            "get_diagnostics",
+            "worktree_create",
+            "worktree_list",
+            "worktree_remove",
         ];
         let reg = ToolRegistry::new();
         let actual: Vec<&str> = reg.all_tools().iter().map(|t| t.name.as_str()).collect();
         assert_eq!(actual, expected);
-        assert_eq!(reg.len(), 12);
+        assert_eq!(reg.len(), 16);
     }
 
     #[test]
@@ -491,16 +503,16 @@ mod tests {
         };
         reg.register_dynamic_tool(mcp_a);
         reg.register_dynamic_tool(mcp_b);
-        assert_eq!(reg.len(), 14);
-        assert_eq!(reg.all_tools()[12].name, "mcp_alpha");
-        assert_eq!(reg.all_tools()[13].name, "mcp_beta");
+        assert_eq!(reg.len(), 18);
+        assert_eq!(reg.all_tools()[16].name, "mcp_alpha");
+        assert_eq!(reg.all_tools()[17].name, "mcp_beta");
 
         reg.register_dynamic_tool(ToolDefinitionSchema {
             name: "mcp_alpha".to_string(),
             description: "alpha v2".to_string(),
             parameters: ToolParameters::default(),
         });
-        assert_eq!(reg.len(), 14);
+        assert_eq!(reg.len(), 18);
         assert_eq!(
             reg.get("mcp_alpha").map(|t| t.description.as_str()),
             Some("alpha v2")
@@ -509,10 +521,10 @@ mod tests {
         assert!(reg.unregister_dynamic_tool("mcp_alpha"));
         assert!(!reg.unregister_dynamic_tool("mcp_alpha"));
         assert!(!reg.contains("mcp_alpha"));
-        assert_eq!(reg.all_tools()[12].name, "mcp_beta");
+        assert_eq!(reg.all_tools()[16].name, "mcp_beta");
 
         reg.unregister_dynamic_tools(&["mcp_beta", "delegate_task"]);
-        assert_eq!(reg.len(), 11);
+        assert_eq!(reg.len(), 15);
         assert!(!reg.contains("mcp_beta"));
         assert!(!reg.contains("delegate_task"));
     }
@@ -520,7 +532,7 @@ mod tests {
     #[test]
     fn get_ollama_tools_wraps_function_schemas() {
         let ollama = get_ollama_tools();
-        assert_eq!(ollama.len(), 12);
+        assert_eq!(ollama.len(), 16);
         assert_eq!(ollama[0].tool_type, "function");
         assert_eq!(ollama[0].function.name, "view_file");
         let val = serde_json::to_value(&ollama[0]).expect("serialize ollama tool");

@@ -1447,6 +1447,148 @@ pub fn evaluate_command_for_mode(command: &str, read_only: bool) -> CommandSecur
     base
 }
 
+static GLOBAL_MUTATION_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
+    vec![
+        (
+            "Global Rust toolchain mutation (rustup)",
+            Regex::new(
+                r"(?i)^(?:sudo\s+)?rustup(?:\.exe)?\s+(?:update|install|default|self\s+update|toolchain\s+(?:install|add|remove|uninstall)|target\s+(?:add|remove)|component\s+(?:add|remove))\b",
+            )
+            .expect("static regex"),
+        ),
+        (
+            "Global Cargo binary install (cargo install)",
+            Regex::new(r"(?i)^(?:sudo\s+)?cargo(?:\.exe)?\s+install\b").expect("static regex"),
+        ),
+        (
+            "Global Node package manager mutation",
+            Regex::new(
+                r"(?i)^(?:sudo\s+)?(?:npm(?:\.cmd)?\s+(?:i|install|add|uninstall|rm|update)\b[^\r\n]*(?:\s|^)(?:-g|--global)(?:\s|$)|pnpm(?:\.cmd)?\s+(?:add|install|remove|update)\b[^\r\n]*(?:\s|^)(?:-g|--global)(?:\s|$)|yarn(?:\.cmd)?\s+global\s+(?:add|remove|upgrade)\b)",
+            )
+            .expect("static regex"),
+        ),
+        (
+            "Global/system Python package mutation",
+            Regex::new(
+                r"(?i)^(?:sudo\s+pip3?(?:\.exe)?\s+install\b|pip3?(?:\.exe)?\s+install\b[^\r\n]*(?:--break-system-packages|--system)\b|python3?(?:\.exe)?\s+-m\s+pip\s+install\b[^\r\n]*(?:--break-system-packages|--system)\b)",
+            )
+            .expect("static regex"),
+        ),
+        (
+            "OS package manager mutation",
+            Regex::new(
+                r"(?i)^(?:sudo\s+)?(?:winget|choco|scoop|brew|apt|apt-get|dnf|yum|zypper|apk)(?:\.exe)?\s+(?:install|upgrade|update|uninstall|remove|purge|autoremove)\b",
+            )
+            .expect("static regex"),
+        ),
+        (
+            "Pacman system package mutation",
+            Regex::new(r"(?i)^(?:sudo\s+)?pacman\s+-[SRU][^\r\n]*").expect("static regex"),
+        ),
+        (
+            "Windows system/registry/service mutation",
+            Regex::new(
+                r"(?i)^(?:reg(?:\.exe)?\s+(?:add|delete|import|restore)\b|setx(?:\.exe)?\b|sc(?:\.exe)?\s+(?:config|create|delete|stop|start)\b|schtasks(?:\.exe)?\s+/(?:create|delete|change)\b|bcdedit(?:\.exe)?\b|diskpart(?:\.exe)?\b)",
+            )
+            .expect("static regex"),
+        ),
+        (
+            "PowerShell system policy or global package mutation",
+            Regex::new(
+                r"(?i)^(?:set-executionpolicy|install-module|uninstall-module|install-package|uninstall-package)\b",
+            )
+            .expect("static regex"),
+        ),
+    ]
+});
+
+fn check_single_global_mutation(segment: &str) -> Option<&'static str> {
+    let trimmed = segment.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    // Strip harmless env-var assignments prefixed to a command (e.g. FOO=1 rustup update).
+    let mut rest = trimmed;
+    while let Some((first, tail)) = rest.split_once(char::is_whitespace) {
+        if first.contains('=')
+            && !first.starts_with('-')
+            && !first.starts_with('"')
+            && !first.starts_with('\'')
+            && first.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+        {
+            rest = tail.trim_start();
+        } else {
+            break;
+        }
+    }
+    // Strip leading PowerShell call operator `& `
+    if let Some(after_amp) = rest.strip_prefix('&') {
+        rest = after_amp.trim_start();
+    }
+    // Note: Git config pattern needs no lookahead in Rust regex — handle explicitly.
+    if rest.to_ascii_lowercase().starts_with("git ")
+        || rest.to_ascii_lowercase().starts_with("git.exe ")
+    {
+        let lower = rest.to_ascii_lowercase();
+        let tokens: Vec<&str> = lower.split_whitespace().collect();
+        if tokens.get(1) == Some(&"config") {
+            let is_global = tokens.contains(&"--global") || tokens.contains(&"--system");
+            let is_read = tokens.iter().any(|t| {
+                matches!(
+                    *t,
+                    "--get" | "--get-all" | "--get-regexp" | "--list" | "-l" | "--show-origin"
+                )
+            });
+            if is_global && !is_read {
+                return Some("Global or system Git config mutation");
+            }
+        }
+    }
+    for (reason, re) in GLOBAL_MUTATION_PATTERNS.iter() {
+        if re.is_match(rest) {
+            return Some(*reason);
+        }
+    }
+    None
+}
+
+/// Detects unrequested global toolchain, package-manager, registry, or OS-level
+/// mutations that must never be silently auto-approved in autonomous (`-y`) mode.
+///
+/// Evaluates compound segments (`&&`, `||`, `;`, `|`), command substitutions
+/// (`$(...)`, backticks), and inline scripts so wrappers cannot bypass policy,
+/// while avoiding false positives on quoted echo strings or read-only queries.
+pub fn classify_global_system_mutation(command: &str) -> Option<&'static str> {
+    fn visit(cmd: &str, depth: usize) -> Option<&'static str> {
+        if depth > 4 {
+            return None;
+        }
+        let trimmed = cmd.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        for sub in extract_command_substitutions(trimmed) {
+            if let Some(reason) = visit(&sub, depth + 1) {
+                return Some(reason);
+            }
+        }
+        for script in extract_inline_scripts(trimmed) {
+            if let Some(reason) = visit(&script, depth + 1) {
+                return Some(reason);
+            }
+        }
+        for seg in split_compound_commands(trimmed) {
+            if let Some(reason) = check_single_global_mutation(&seg) {
+                return Some(reason);
+            }
+        }
+        None
+    }
+    visit(command, 0)
+}
+
 // ============================================================================
 // SSRF & IP Validation
 // ============================================================================
@@ -2350,5 +2492,57 @@ mod tests {
             normalize_lexical(Path::new("../../foo/bar/../baz")),
             PathBuf::from("../../foo/baz")
         );
+    }
+
+    #[test]
+    fn classifies_global_system_mutations_without_false_positives() {
+        let blocked = [
+            "rustup update nightly",
+            "rustup target add x86_64-pc-windows-msvc --toolchain nightly",
+            "rustup component add clippy",
+            "cargo install ripgrep",
+            "cargo check && rustup update",
+            "npm install -g typescript",
+            "pnpm add --global prettier",
+            "pip install --break-system-packages numpy",
+            "winget install Git.Git",
+            "choco install ffmpeg",
+            "scoop update git",
+            "apt-get install -y build-essential",
+            "pacman -S gcc",
+            "reg add HKCU\\Software\\Foo /v Bar /d 1",
+            "setx PATH foo",
+            "Set-ExecutionPolicy Bypass",
+            "git config --global user.name Evil",
+            "FOO=1 rustup default nightly",
+            "echo $(rustup update)",
+        ];
+        for cmd in blocked {
+            assert!(
+                classify_global_system_mutation(cmd).is_some(),
+                "expected global mutation block for: {cmd}"
+            );
+        }
+
+        let allowed = [
+            "rustup show",
+            "rustup toolchain list",
+            "cargo check",
+            "cargo test --workspace",
+            "npm install",
+            "npm list -g --depth=0",
+            "pip install -r requirements.txt",
+            "winget list",
+            "git config --global --get user.name",
+            "git config --list --global",
+            "echo \"never run rustup update nightly\"",
+            "echo cargo install foo",
+        ];
+        for cmd in allowed {
+            assert!(
+                classify_global_system_mutation(cmd).is_none(),
+                "unexpected global mutation block for: {cmd}"
+            );
+        }
     }
 }

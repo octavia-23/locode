@@ -56,7 +56,14 @@ impl AgentTaskMode {
     pub fn allowlist(self) -> &'static [&'static str] {
         match self {
             Self::Ask | Self::Plan => &["view_file", "list_dir", "search_code"],
-            Self::Review => &["view_file", "list_dir", "search_code", "run_command"],
+            Self::Review => &[
+                "view_file",
+                "list_dir",
+                "search_code",
+                "run_command",
+                "get_diagnostics",
+                "worktree_list",
+            ],
             Self::Research => &[
                 "view_file",
                 "list_dir",
@@ -71,6 +78,10 @@ impl AgentTaskMode {
                 "edit_file",
                 "write_file",
                 "run_command",
+                "get_diagnostics",
+                "worktree_create",
+                "worktree_list",
+                "worktree_remove",
             ],
         }
     }
@@ -100,8 +111,130 @@ fn short_description(name: &str) -> Option<&'static str> {
         "search_web" => Some("Search the live web."),
         "fetch_web" => Some("Fetch content from a URL."),
         "delegate_task" => Some("Delegate an isolated subtask."),
+        "get_diagnostics" => {
+            Some("Get compiler/syntax/type diagnostics (Rust, TS/JS, JSON, Py, Go).")
+        }
+        "worktree_create" => Some("Create isolated git worktree under .locode/worktrees/."),
+        "worktree_list" => Some("List git worktrees."),
+        "worktree_remove" => Some("Remove worktree under .locode/worktrees/."),
         _ => None,
     }
+}
+
+fn camel_to_snake(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    for (i, ch) in name.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if i > 0 {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn shorten_prop_description(desc: &str) -> String {
+    let trimmed = desc.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let first_sentence = trimmed.split('.').next().unwrap_or(trimmed).trim();
+    if first_sentence.chars().count() <= 64 {
+        first_sentence.to_string()
+    } else {
+        let mut s: String = first_sentence.chars().take(61).collect();
+        if let Some(ws) = s.rfind(' ') {
+            if ws >= 32 {
+                s.truncate(ws);
+            }
+        }
+        s.push_str("...");
+        s
+    }
+}
+
+/// Produces ultra-lean tool schemas for local/compact models while preserving every
+/// required parameter, type, enum, item schema, and `path` hint intact.
+///
+/// Specifically:
+/// - Applies concise tool descriptions (or first sentence <= 64 chars for dynamic/MCP tools).
+/// - Removes non-required camelCase alias duplicates when the snake_case sibling exists
+///   (e.g. `validateSyntax` alongside `validate_syntax`).
+/// - Trims verbose property descriptions to short single-line hints.
+pub fn compact_tool_schemas(tools: &[ToolDefinitionSchema]) -> Vec<ToolDefinitionSchema> {
+    tools
+        .iter()
+        .cloned()
+        .map(|mut tool| {
+            tool.description = short_description(&tool.name)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| shorten_prop_description(&tool.description));
+
+            let required_set: HashSet<String> = tool
+                .parameters
+                .required
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let existing_keys: HashSet<String> =
+                tool.parameters.properties.keys().cloned().collect();
+
+            let mut new_props = BTreeMap::new();
+            for (key, mut prop) in tool.parameters.properties {
+                // Drop redundant camelCase alias when canonical snake_case exists and alias isn't required.
+                if key.chars().any(|c| c.is_ascii_uppercase()) && !required_set.contains(&key) {
+                    let snake = camel_to_snake(&key);
+                    if snake != key && existing_keys.contains(&snake) {
+                        continue;
+                    }
+                }
+                if key != "path" {
+                    let is_self_explanatory = matches!(
+                        key.as_str(),
+                        "start_line"
+                            | "end_line"
+                            | "outline"
+                            | "depth"
+                            | "limit"
+                            | "force"
+                            | "include_warnings"
+                            | "max_diagnostics"
+                            | "timeout_secs"
+                            | "timeout"
+                            | "base_ref"
+                            | "branch"
+                            | "name"
+                            | "shell"
+                            | "role"
+                            | "validate_syntax"
+                            | "max_steps"
+                    );
+                    if is_self_explanatory {
+                        prop.description = None;
+                    } else {
+                        prop.description = prop
+                            .description
+                            .as_deref()
+                            .map(shorten_prop_description)
+                            .filter(|s| !s.is_empty());
+                    }
+                } else {
+                    prop.description = prop
+                        .description
+                        .as_deref()
+                        .map(shorten_prop_description)
+                        .filter(|s| !s.is_empty());
+                }
+                new_props.insert(key, prop);
+            }
+            tool.parameters.properties = new_props;
+            tool
+        })
+        .collect()
 }
 
 static EXPLICIT_MODE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -385,27 +518,34 @@ pub fn request_tools(
     } else {
         selected
     };
-    if context.fast_local != Some(true) {
-        return allowed;
+    if context.fast_local == Some(true) {
+        return allowed
+            .into_iter()
+            .map(|mut tool| {
+                if let Some(short_desc) = short_description(&tool.name) {
+                    tool.description = short_desc.to_string();
+                    let mut new_props = BTreeMap::new();
+                    for (key, mut prop) in tool.parameters.properties {
+                        if key != "path" {
+                            prop.description = Some(String::new());
+                        }
+                        new_props.insert(key, prop);
+                    }
+                    tool.parameters.properties = new_props;
+                }
+                tool
+            })
+            .collect();
+    }
+
+    // All local providers (llama.cpp, Ollama, LM Studio, vLLM) get ultra-lean schemas
+    // to cut per-turn prompt-eval overhead while keeping full JSON Schema validity.
+    let is_local_provider = context.provider.is_some_and(|p| !p.is_cloud());
+    if is_local_provider {
+        return compact_tool_schemas(&allowed);
     }
 
     allowed
-        .into_iter()
-        .map(|mut tool| {
-            if let Some(short_desc) = short_description(&tool.name) {
-                tool.description = short_desc.to_string();
-                let mut new_props = BTreeMap::new();
-                for (key, mut prop) in tool.parameters.properties {
-                    if key != "path" {
-                        prop.description = Some(String::new());
-                    }
-                    new_props.insert(key, prop);
-                }
-                tool.parameters.properties = new_props;
-            }
-            tool
-        })
-        .collect()
 }
 
 // ============================================================================
@@ -1226,6 +1366,41 @@ mod tests {
             AgentTaskMode::Build
         );
         assert_eq!(infer_task_mode(""), AgentTaskMode::Build);
+    }
+
+    #[test]
+    fn compact_tool_schemas_shrinks_payload_and_preserves_required_fields() {
+        let full = crate::tools::index::canonical_tool_schemas();
+        let lean = compact_tool_schemas(&full);
+        assert_eq!(lean.len(), full.len());
+
+        let full_bytes = serde_json::to_string(&full).expect("ser full").len();
+        let lean_bytes = serde_json::to_string(&lean).expect("ser lean").len();
+        assert!(
+            lean_bytes < full_bytes * 70 / 100,
+            "expected >=30% schema reduction, got full={full_bytes} lean={lean_bytes}"
+        );
+
+        for (orig, comp) in full.iter().zip(lean.iter()) {
+            assert_eq!(orig.name, comp.name);
+            assert_eq!(orig.parameters.required, comp.parameters.required);
+            if let Some(ref reqs) = orig.parameters.required {
+                for r in reqs {
+                    assert!(
+                        comp.parameters.properties.contains_key(r),
+                        "required field {r} missing from compacted {}",
+                        comp.name
+                    );
+                }
+            }
+        }
+        // Redundant camelCase alias validateSyntax is dropped when validate_syntax exists.
+        let multi = lean
+            .iter()
+            .find(|t| t.name == "multi_edit_file")
+            .expect("multi_edit_file");
+        assert!(multi.parameters.properties.contains_key("validate_syntax"));
+        assert!(!multi.parameters.properties.contains_key("validateSyntax"));
     }
 
     #[test]

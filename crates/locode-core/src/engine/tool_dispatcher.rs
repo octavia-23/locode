@@ -22,6 +22,7 @@ use crate::agent::subagents::{
 };
 use crate::agent::vector_index::LocalVectorIndexOptions;
 use crate::engine::assertion_guard::TestAssertionGuard;
+use crate::engine::hooks::{load_hooks_config, run_matching_hooks, HookEvent};
 use crate::engine::permission_engine::PermissionEngine;
 use crate::engine::schema_validator::ToolSchemaValidator;
 use crate::engine::types::{
@@ -36,6 +37,7 @@ use crate::journal::{
 use crate::mcp::McpManager;
 use crate::providers::types::LlmProvider;
 use crate::secret_redactor::redact_secrets;
+use crate::tools::diagnostics::{self, GetDiagnosticsArgs};
 use crate::tools::edit_engine::MultiStrategyEditEngine;
 use crate::tools::file_ops::{
     self, BatchReadFilesArgs, EditFileArgs, FileOpsContext, MultiEditFileArgs, ViewFileArgs,
@@ -52,6 +54,7 @@ use crate::tools::subagent::{
 };
 use crate::tools::terminal::{self, CancellationToken, RunCommandArgs, RunCommandRuntime};
 use crate::tools::web::{self, fetch_web_needs_approval, FetchWebArgs, SearchWebArgs};
+use crate::tools::worktree;
 use crate::types::{AgentContext, CommandProgress, ProviderType, ToolDefinitionSchema, ToolResult};
 use crate::util::sha256_hex;
 use serde_json::{Map, Value};
@@ -86,7 +89,7 @@ pub trait PromptHandler: Send + Sync {
 pub fn tool_needs_approval(tool_name: &str, args: &Map<String, Value>) -> bool {
     match tool_name {
         "view_file" | "batch_read_files" | "list_dir" | "search_code" | "semantic_search"
-        | "search_web" => false,
+        | "search_web" | "get_diagnostics" | "worktree_list" => false,
         "fetch_web" => args
             .get("url")
             .and_then(Value::as_str)
@@ -116,6 +119,8 @@ pub fn is_read_only_tool_name(tool_name: &str) -> bool {
             | "find_by_name"
             | "grep_search"
             | "file_search"
+            | "get_diagnostics"
+            | "worktree_list"
     )
 }
 
@@ -428,6 +433,12 @@ impl SubagentToolExecutor for DispatcherSubagentExecutor {
                         serde_json::from_value(args_val).map_err(|e| e.to_string())?;
                     web::search_web(&parsed).await
                 }
+                "get_diagnostics" => match serde_json::from_value::<GetDiagnosticsArgs>(args_val) {
+                    Ok(parsed) => {
+                        diagnostics::get_diagnostics(&parsed, &cwd, cancel.as_ref()).await
+                    }
+                    Err(e) => err_result(format!("Invalid get_diagnostics arguments: {e}")),
+                },
                 other => {
                     return Err(format!("Subagent cannot execute tool \"{other}\"."));
                 }
@@ -927,6 +938,68 @@ impl ToolDispatcher {
             }
         }
 
+        // STEP 3.6: Deterministic lifecycle hooks (pre_tool) from .locode/hooks.json
+        let hooks_cfg = match load_hooks_config(cwd_path) {
+            Ok(cfg) => cfg,
+            Err(msg) => {
+                let duration_ms = started.elapsed().as_millis() as u64;
+                self.record_execution_completed(
+                    call_id,
+                    tool_name,
+                    ToolExecutionStatus::PermissionDenied,
+                    true,
+                    duration_ms,
+                    &msg,
+                );
+                return DurableToolResult {
+                    call_id: call_id.to_string(),
+                    tool_name: tool_name.to_string(),
+                    arguments: clean_args,
+                    status: DurableToolStatus::Blocked,
+                    output: format!("[HOOK CONFIG ERROR] {msg}"),
+                    is_error: true,
+                    duration_ms,
+                    file_changes: None,
+                };
+            }
+        };
+        let pre_hook_file = clean_args.get("path").and_then(Value::as_str);
+        if let Some(ref cfg) = hooks_cfg {
+            let pre_results =
+                run_matching_hooks(cfg, cwd_path, HookEvent::PreTool, tool_name, pre_hook_file)
+                    .await;
+            if let Some(failed) = pre_results.into_iter().find(|r| !r.passed) {
+                let msg = format!(
+                    "[PRE-TOOL HOOK BLOCKED: {}] {}",
+                    failed.name,
+                    if failed.output.is_empty() {
+                        format!("exited with {:?}", failed.exit_code)
+                    } else {
+                        failed.output
+                    }
+                );
+                let duration_ms = started.elapsed().as_millis() as u64;
+                self.record_execution_completed(
+                    call_id,
+                    tool_name,
+                    ToolExecutionStatus::PermissionDenied,
+                    true,
+                    duration_ms,
+                    &msg,
+                );
+                return DurableToolResult {
+                    call_id: call_id.to_string(),
+                    tool_name: tool_name.to_string(),
+                    arguments: clean_args,
+                    status: DurableToolStatus::Blocked,
+                    output: msg,
+                    is_error: true,
+                    duration_ms,
+                    file_changes: None,
+                };
+            }
+        }
+
         // STEP 4: Pre-execution File Snapshots & Checkpoint Hook
         let mutation_paths = extract_mutation_paths(tool_name, &clean_args);
         let mut pre_snapshots: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
@@ -983,7 +1056,7 @@ impl ToolDispatcher {
 
         let is_cloud = context.provider.is_some_and(ProviderType::is_cloud);
         let raw_output = exec_result.result;
-        let output = if is_cloud {
+        let mut output = if is_cloud {
             redact_secrets(&raw_output)
         } else {
             raw_output
@@ -1034,6 +1107,49 @@ impl ToolDispatcher {
         let duration_ms = started.elapsed().as_millis() as u64;
         for (p, bh, ah) in &recorded_changes {
             self.record_file_change(call_id, p, bh.as_deref(), ah.as_deref(), true);
+        }
+
+        // STEP 6.5: Deterministic post_edit / on_failure lifecycle hooks
+        if let Some(ref cfg) = hooks_cfg {
+            if !recorded_changes.is_empty() && !is_error {
+                for (changed_path, _, _) in &recorded_changes {
+                    let post_res = run_matching_hooks(
+                        cfg,
+                        cwd_path,
+                        HookEvent::PostEdit,
+                        tool_name,
+                        Some(changed_path.as_str()),
+                    )
+                    .await;
+                    for r in post_res {
+                        if !r.passed {
+                            output.push_str(&format!(
+                                "\n[POST-EDIT HOOK FAILED: {}] {}",
+                                r.name,
+                                if r.output.is_empty() {
+                                    format!("exited with {:?}", r.exit_code)
+                                } else {
+                                    r.output
+                                }
+                            ));
+                        }
+                    }
+                }
+            } else if is_error {
+                let fail_res = run_matching_hooks(
+                    cfg,
+                    cwd_path,
+                    HookEvent::OnFailure,
+                    tool_name,
+                    pre_hook_file,
+                )
+                .await;
+                for r in fail_res {
+                    if !r.output.is_empty() {
+                        output.push_str(&format!("\n[ON-FAILURE HOOK: {}] {}", r.name, r.output));
+                    }
+                }
+            }
         }
 
         let was_cancelled = cancel.is_some_and(CancellationToken::is_cancelled) && is_error;
@@ -1244,6 +1360,13 @@ impl ToolDispatcher {
                     result: format_subagent_outcome(&tool_outcome),
                     is_error: if outcome.success { None } else { Some(true) },
                 }
+            }
+            "get_diagnostics" => match serde_json::from_value::<GetDiagnosticsArgs>(args_val) {
+                Ok(parsed) => diagnostics::get_diagnostics(&parsed, cwd, cancel).await,
+                Err(e) => err_result(format!("Invalid get_diagnostics arguments: {e}")),
+            },
+            name if worktree::is_worktree_tool(name) => {
+                worktree::dispatch_worktree_tool(name, args_val, cwd)
             }
             other => {
                 if let Some(mcp) = &self.mcp_manager {

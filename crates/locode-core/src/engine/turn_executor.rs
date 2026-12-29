@@ -609,6 +609,7 @@ impl TurnExecutor {
             approval_available: context.interactive,
             interactive: context.interactive,
             authorized_for_cloud: None,
+            allow_global_mutations: None,
         };
 
         if can_parallel {
@@ -1281,6 +1282,7 @@ impl TurnExecutor {
                 approval_available: context.interactive,
                 interactive: context.interactive,
                 authorized_for_cloud: None,
+                allow_global_mutations: None,
             };
             let args_val = Value::Object(call.arguments.clone());
             let durable = self

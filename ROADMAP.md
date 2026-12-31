@@ -8,9 +8,25 @@ Locode's goal is to get the **best possible performance and reliability out of A
 
 ---
 
-## Current Release: `v0.6.0` *(Native Rust Core)*
+## Current Release: `v0.7.0` *(Diagnostics, Worktrees, Hooks & Hardening)*
 
-See the [v0.6.0 release](https://github.com/octavia-23/locode/releases/tag/v0.6.0) for the sidecar-free installer, standalone `locode.exe`, and checksums, and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full reproducible benchmark methodology and results. The legacy TypeScript/Node `v0.5.0` codebase is preserved on branch [`backup/typescript-v0.5.0`](https://github.com/octavia-23/locode/tree/backup/typescript-v0.5.0).
+See the [v0.7.0 release](https://github.com/octavia-23/locode/releases/tag/v0.7.0) for the Windows NSIS installer, standalone `locode.exe`, and checksums, and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full reproducible `v0.6.0` benchmark methodology and results. The legacy TypeScript/Node `v0.5.0` codebase is preserved on branch [`backup/typescript-v0.5.0`](https://github.com/octavia-23/locode/tree/backup/typescript-v0.5.0).
+
+### Shipped in `v0.7.0`
+- **Structured diagnostics tool (`get_diagnostics`):** Fast, zero-daemon diagnostics across JS/TS/JSX/TSX (`oxc_parser` + optional `tsc --noEmit`), Rust (`cargo check --message-format=json`), JSON (`serde_json`), Python (`python -m py_compile`), and Go (`go vet`), with path validation, bounded timeouts, Job Object kill-on-close, and error-first capped output.
+- **Git worktree isolation tools (`worktree_create`, `worktree_list`, `worktree_remove`):** Creates, lists, and safely removes isolated Git worktrees confined to `.locode/worktrees/` with strict branch/name validation, explicit `git` argv calls, and dirty-worktree guards.
+- **Deterministic lifecycle hooks (`.locode/hooks.json`):** Non-LLM `pre_tool` (non-zero blocks execution), `post_edit` (appends structured feedback), and `on_failure` hooks with env-var-only context passing, sanitized child environments, clamped timeouts (`100–60,000 ms`), and Job Object kill-on-close.
+- **Global system mutation guard:** `classify_global_system_mutation` prevents silent auto-approval in `--auto` mode for global toolchain, package manager, registry/service, execution-policy, and global/system `git config` writes across compound commands, command substitutions, and inline scripts.
+- **Lean local tool schemas (`compact_tool_schemas`):** Drops redundant camelCase alias siblings and trims verbose descriptions for local/compact models while preserving required fields, types, enums, and `path` hints (16 canonical built-in tools).
+- **Hardening across core, runtime, CLI & desktop (12 commits since `v0.6.0`):** `sliding_window_pattern` KV cache accounting and LKG degradation checks; unified stagnation detector with loop/snowball guards; OpenAI tool args, Anthropic thinking, repair split-brain, and journal tail replay fixes; Strata and vector deadlock fixes; `chats.json` protection, desktop shutdown/in-flight guards, IPC contract alignment, and UI regressions; GGUF/Strata/mmproj and autotune recovery hardening; llama props cache clearing and API key forwarding; CLI env/context/slash and PDH monitor hardening; scoped plan-mode triggering, local action gate on shell probes, and `medium` → `high` effort mapping.
+
+---
+
+## Previously Shipped
+
+### `v0.6.0` *(Native Rust Core)*
+
+See the [v0.6.0 release](https://github.com/octavia-23/locode/releases/tag/v0.6.0) for the `v0.6.0` installer, CLI binary, and checksums.
 
 ### Verified Benchmarks & Hardware Results (RTX 4050 Laptop, 6 GB VRAM, `i5-13420H`, 16 GB RAM, Windows 11)
 - **Locode vs. OpenCode `v2.2.7`** (`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, `llama-b13598` CUDA 12.4, `-c 65536`, `q4_0` KV, `--n-cpu-moe 34`, thinking strictly **off**):
@@ -49,8 +65,6 @@ See the [v0.6.0 release](https://github.com/octavia-23/locode/releases/tag/v0.6.
 
 ---
 
-## Previously Shipped
-
 ### `v0.4.0`
 - **Lightweight progressive-disclosure `SKILL.md` loader** (REA compatible) to add reusable skills without bloating the default prompt budget.
 - **`ReviewSession` read-only code review mode** and duplicate-read guard.
@@ -85,7 +99,7 @@ See the [v0.6.0 release](https://github.com/octavia-23/locode/releases/tag/v0.6.
 - **MCP management UI:** Visual server discovery, configuration, health status, and per-tool permissions inside the desktop app.
 - **LSP integration:** Go-to-definition, find references, rename, and real-time language diagnostics wired into both the editor and agent loop.
 - **Persistent cross-restart prompt/KV cache & external draft models:** Reuse slot/KV state across app restarts and support optional separate draft models beyond built-in `draft-mtp` / `ngram-mod`.
-- **Git worktrees & PR workflows:** Isolated parallel agent tasks on separate worktrees, PR drafting, and review comment triage.
+- **Git worktree PR workflows & desktop UI:** Build desktop UI panels, PR drafting, and review comment triage on top of the core `worktree_*` tools shipped in `v0.7.0`.
 - **Optional dense neural embeddings:** Plug-in local embedding backends on top of the zero-VRAM hybrid index.
 - **Cross-platform desktop builds:** Linux (Vulkan/ROCm/CUDA) and macOS (Apple Silicon Metal) installers alongside Windows x64.
 - **Multi-model routing:** Automatic delegation between fast local helper models, larger coding/reasoning models, and optional cloud fallbacks based on task complexity and hardware headroom.

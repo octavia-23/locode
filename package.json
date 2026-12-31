@@ -1,6 +1,6 @@
 {
   "name": "locode",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "description": "Local-first AI coding assistant powered by native Rust core, llama.cpp, Ollama, and optional cloud providers",
   "scripts": {

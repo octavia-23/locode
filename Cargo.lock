@@ -1882,7 +1882,7 @@ dependencies = [
 
 [[package]]
 name = "locode-cli"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "clap",
  "locode-core",
@@ -1893,7 +1893,7 @@ dependencies = [
 
 [[package]]
 name = "locode-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -1912,7 +1912,7 @@ dependencies = [
 
 [[package]]
 name = "locode-desktop"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "locode-core",
  "serde",

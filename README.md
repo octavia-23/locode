@@ -4,10 +4,9 @@ Locode is a local-first AI coding agent built around a **native Rust core** (`lo
 
 See **[ROADMAP.md](ROADMAP.md)** for shipped milestones and plans, and **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for full benchmark methodology and raw results.
 
-[![Release](https://img.shields.io/github/v/release/octavia-23/locode?color=ed6231&label=Release)](https://github.com/octavia-23/locode/releases/tag/v0.6.0)
+[![Release](https://img.shields.io/github/v/release/octavia-23/locode?color=ed6231&label=Release)](https://github.com/octavia-23/locode/releases/tag/v0.7.0)
 [![Rust](https://img.shields.io/badge/Core%20%2B%20CLI-Rust-orange.svg)](https://www.rust-lang.org/)
 [![Desktop UI](https://img.shields.io/badge/Desktop%20UI-React%20%2B%20TypeScript-blue.svg)](https://tauri.app/)
-[![Tests: 442 Passing](https://img.shields.io/badge/Tests-442%20Passing-brightgreen.svg)](#testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 <p align="center">
@@ -72,9 +71,18 @@ Locode also works with smaller models when you want faster token speeds or lower
 
 ---
 
+## What's New in `v0.7.0`
+
+- **Structured diagnostics tool (`get_diagnostics`):** In-process `oxc_parser` syntax checks (JS/TS/JSX/TSX) + optional `tsc --noEmit`, `cargo check --message-format=json` (Rust), `serde_json` line/column errors (JSON), `python -m py_compile` (Python), and `go vet` (Go) with sorted, capped output and bounded timeouts.
+- **Git worktree isolation tools (`worktree_create`, `worktree_list`, `worktree_remove`):** Strictly validated branch/worktree names confined to `.locode/worktrees/` for parallel or risky edits without mutating the primary working tree.
+- **Deterministic lifecycle hooks (`.locode/hooks.json`):** Non-LLM `pre_tool` (non-zero exit blocks), `post_edit` (appends feedback), and `on_failure` hooks with env-var-only context passing, sanitized child environments, clamped timeouts (`100–60,000 ms`), and Win32 Job Object kill-on-close.
+- **Global system mutation guard:** Blocks silent auto-approval of global toolchain/package/OS mutations (`rustup`, `cargo install`, global `npm`/`pnpm`/`yarn`, `pip --break-system-packages`, OS package managers, registry/service/execution-policy changes, and global/system `git config` writes) in `--auto` mode, including compound commands and command substitutions.
+- **Lean local tool schemas:** `compact_tool_schemas` drops redundant camelCase alias siblings and trims verbose descriptions for local/compact models while preserving required parameters, types, enums, and `path` hints (16 canonical built-in tools).
+- **Reliability, runtime & desktop hardening:** Accounts for `sliding_window_pattern` KV cache sizing, hardens LKG degradation checks, wires a unified stagnation detector with loop/snowball guards, fixes OpenAI tool args / Anthropic thinking / repair split-brain / journal tail replay, fixes Strata deadlock and vector deadlock, protects `chats.json`, guards desktop shutdown/in-flight state, fixes scoped plan-mode triggering, enforces the local action gate on shell probes, and maps `medium` reasoning effort cleanly.
+
 ## What's Inside
 
-- **Zero-setup local desktop app (Windows x64):** Download [`Locode_0.6.0_x64-setup.exe`](https://github.com/octavia-23/locode/releases/tag/v0.6.0) (`21.97 MiB`) — runs the entire agent core natively in Rust with a pinned Vulkan `llama.cpp` (`b13598`) runtime. No Node.js or Ollama required.
+- **Zero-setup local desktop app (Windows x64):** Download [`Locode_0.7.0_x64-setup.exe`](https://github.com/octavia-23/locode/releases/tag/v0.7.0) — runs the entire agent core natively in Rust with a pinned Vulkan `llama.cpp` (`b13598`) runtime. No Node.js or Ollama required. *(Measured `v0.6.0` installer baseline: `21.97 MiB`; exact `v0.7.0` sizes and hashes are attached to the release.)*
 - **8-model GGUF catalog with multi-quant picker & split-GGUF downloads:** Verified SHA-256 resumable downloads across 8 curated models (`LFM3 1.7B`, `Spark X2.6 4B`, `Qwen3.5 4B`, `Gemma 4 E4B`, `Qwen3.5 9B`, `Inkling 2 Mini`, `Muse Glimmer 1.5 30B`, `Qwen4 35B A3B`) with hardware-aware fit labels (`Fits VRAM`, `Tight VRAM`, `RAM offload`, `Very tight`), multi-part shard support, or **Open GGUF** for any local file.
 - **Vision projector support (`mmproj`):** Auto-detects matching `mmproj*.gguf` files or lets you attach one manually for multimodal prompts in chat.
 - **Adaptive thinking levels:** Queries `llama-server`'s `/props` (`chat_template_caps`) and switches per-request `enable_thinking` and `reasoning_effort` (`Off`, `Min`, `Low`, `Med`, `High`, `XHigh`, `Max`) with zero server reload. Streams live reasoning cleanly and automatically disables thinking for one recovery turn if a model exhausts its output budget inside reasoning.
@@ -131,10 +139,10 @@ Locode runs local-first with the bundled **llama.cpp** runtime (`.gguf` models w
 
 ### Desktop App & CLI (Windows x64)
 
-Download pre-built binaries from [GitHub Releases (`v0.6.0`)](https://github.com/octavia-23/locode/releases/tag/v0.6.0):
+Download pre-built binaries from [GitHub Releases (`v0.7.0`)](https://github.com/octavia-23/locode/releases/tag/v0.7.0):
 
-- **Desktop installer:** `Locode_0.6.0_x64-setup.exe` (`21.97 MiB`)
-- **Standalone CLI:** `locode.exe` (`12.51 MiB`)
+- **Desktop installer:** `Locode_0.7.0_x64-setup.exe`
+- **Standalone CLI:** `locode.exe`
 - **Checksums:** `SHA256SUMS.txt` attached to every release
 
 See [desktop/README.md](desktop/README.md) for building the desktop app from source.
@@ -277,7 +285,7 @@ See **[docs/PRIVACY.md](docs/PRIVACY.md)** for the complete privacy and security
 # Full CI-matching verification (fmt, check, clippy -D warnings, tests, desktop build)
 npm run verify
 
-# Rust workspace tests individually (442 passed, 0 failed)
+# Rust workspace tests individually
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
